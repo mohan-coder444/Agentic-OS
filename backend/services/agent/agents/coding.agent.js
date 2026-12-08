@@ -5,19 +5,22 @@ import { AgentError } from "../utils/agentError.js";
 
 export const codingAgent = async (state) => {
   const prompt = state.prompt || "";
+  const modelChoice = findModel(state.model);
   // Intent classification (as per Part 2 Hour 1)
   let intent = "code-generation";
-  try {
-    const intentLlm = getOpenRouterCoding() || (await import("../config/llm.js").then((m) => m.getGroq()))?.();
-    // Use a cheap model for intent
-    if (intentLlm?.invoke) {
-      const res = await track("coding", "intent", "intent-classify", () => intentLlm.invoke(`You are an intent classifier. Return ONLY one of: code-generation, code-review, code-explanation, debugging, optimization, conversion, documentation. Request: ${prompt}`));
-      const raw = (res.content || res.choices?.[0]?.message?.content || "").trim().toLowerCase();
-      if (["code-generation", "code-review", "code-explanation", "debugging", "optimization", "conversion", "documentation"].includes(raw)) {
-        intent = raw;
+  if (modelChoice.provider !== "local") {
+    try {
+      const intentLlm = getOpenRouterCoding() || (await import("../config/llm.js").then((m) => m.getGroq()))?.();
+      // Use a cheap model for intent
+      if (intentLlm?.invoke) {
+        const res = await track("coding", "intent", "intent-classify", () => intentLlm.invoke(`You are an intent classifier. Return ONLY one of: code-generation, code-review, code-explanation, debugging, optimization, conversion, documentation. Request: ${prompt}`));
+        const raw = (res.content || res.choices?.[0]?.message?.content || "").trim().toLowerCase();
+        if (["code-generation", "code-review", "code-explanation", "debugging", "optimization", "conversion", "documentation"].includes(raw)) {
+          intent = raw;
+        }
       }
-    }
-  } catch {}
+    } catch {}
+  }
   console.log(`[coding] intent=${intent} for "${prompt.slice(0,30)}"`);
 
   // If not code-generation, return markdown explanation (no artifacts)
@@ -89,48 +92,36 @@ FORBIDDEN:
 
 User request: ${prompt}`;
 
-  // ---- Explicit model requested? Try it first. ----
-  // The frontend model dropdown sends state.model (e.g. "claude-3-haiku").
-  // "auto" or absent falls through to the existing chain below.
-  //
-  // The strategy: attempt ONLY the chosen model. If it fails, fall through
-  // to the auto chain rather than surfacing the error — users typically want
-  // "generate a site" more than "generate a site using this specific model".
-  // The auto chain is the same safety net that has kept the app working
-  // through OpenRouter credit exhaustion.
-  const modelChoice = state.model && state.model !== "auto" ? findModel(state.model) : null;
-  if (modelChoice && modelChoice.provider !== "auto") {
-    console.log(`[coding] explicit model=${modelChoice.id} provider=${modelChoice.provider}`);
-    // Local Ollama model (Cookbook-managed). Uses the HTML-fence pattern like
-    // the Mistral/Groq fallbacks — robust for small local models that can't
-    // reliably emit strict JSON.
-    if (modelChoice.provider === "local") {
-      try {
-        const { localChat, resolveLocalModel } = await import("../agents/local.agent.js");
-        const lm = await resolveLocalModel(state.model);
-        if (lm) {
-          const { content } = await localChat([
-            {
-              role: "system",
-              content:
-                systemPrompt +
-                "\n\nOUTPUT OVERRIDE for this call: instead of the JSON format above, output ONE complete runnable HTML file with embedded <style> and <script>, wrapped in a ```html code block. Nothing before or after the fence.",
-            },
-            { role: "user", content: prompt },
-          ], { temperature: 0.3, maxTokens: 8000, model: lm, ledgerAgent: "coding" });
-          const match = content.match(/```html\s*([\s\S]*?)```/i) || content.match(/```\s*([\s\S]*?)```/);
-          const html = (match ? match[1] : content).trim();
-          if (html && html.length > 200) {
-            return {
-              aiResponse: "code generated successfully",
-              artifacts: [{ id: Date.now(), type: "project", files: [{ name: "index.html", content: html }], modelUsed: `local:${lm}` }],
-            };
-          }
-        }
-      } catch (e) {
-        console.warn(`[coding] local model failed, falling through to auto:`, e.message?.slice(0, 200));
+  // Keep local selections local, including model resolution and failure.
+  if (modelChoice.provider === "local") {
+    try {
+      const { localChat } = await import("./local.agent.js");
+      const { content, model } = await localChat([
+        {
+          role: "system",
+          content:
+            systemPrompt +
+            "\n\nOUTPUT OVERRIDE for this call: instead of the JSON format above, output ONE complete runnable HTML file with embedded <style> and <script>, wrapped in a ```html code block. Nothing before or after the fence.",
+        },
+        { role: "user", content: prompt },
+      ], { temperature: 0.3, maxTokens: 8000, model: modelChoice.id, ledgerAgent: "coding" });
+      const match = content.match(/```html\s*([\s\S]*?)```/i) || content.match(/```\s*([\s\S]*?)```/);
+      const html = (match ? match[1] : content).trim();
+      if (html.length > 200) {
+        return {
+          aiResponse: "code generated successfully",
+          artifacts: [{ id: Date.now(), type: "project", files: [{ name: "index.html", content: html }], modelUsed: `local:${model}` }],
+        };
       }
+    } catch {
+      console.warn("[coding] local model request failed");
     }
+    throw new AgentError("LOCAL_MODEL_NOT_RUNNING", "The local model did not return a usable build. Check the selected model in Cookbook and try again.");
+  }
+
+  // Explicit hosted models retain the existing automatic fallback on failure.
+  if (modelChoice.provider !== "auto") {
+    console.log(`[coding] explicit model=${modelChoice.id} provider=${modelChoice.provider}`);
     try {
       let client = null;
       if (modelChoice.provider === "bedrock") client = getBedrockForModel(modelChoice.modelId);

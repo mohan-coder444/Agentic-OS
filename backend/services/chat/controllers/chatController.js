@@ -1,25 +1,18 @@
 import Conversation from "../models/Conversation.js";
 import Message from "../models/Message.js";
-import jwt from "jsonwebtoken";
+import { fail } from "../../../shared/http/errors.mjs";
 
-// helper: get user from JWT cookie (stateless, shared via JWT_SECRET)
+// Identity comes only from the gateway, which verifies the session and sets
+// x-user-id (spec §3). This service is reachable only on the Docker network.
 async function getUserFromSession(req) {
-  const headerUserId = req.headers["x-user-id"];
-  if (headerUserId) return { userId: headerUserId };
-  const token = req.cookies?.sessionId;
-  if (!token) return null;
-  try {
-    const payload = jwt.verify(token, process.env.JWT_SECRET);
-    return payload; // { userId, name, email, avatar }
-  } catch {
-    return null;
-  }
+  const userId = req.headers["x-user-id"];
+  return userId ? { userId: String(userId) } : null;
 }
 
 // GET /conversations — list user's conversations
 export const listConversations = async (req, res) => {
   const session = await getUserFromSession(req);
-  if (!session) return res.status(401).json({ message: "Not authenticated" });
+  if (!session) return fail(res, "NOT_AUTHENTICATED");
   const conversations = await Conversation.find({ userId: session.userId }).sort({ updatedAt: -1 });
   res.json({ conversations });
 };
@@ -27,8 +20,8 @@ export const listConversations = async (req, res) => {
 // POST /conversations — create new chat
 export const createConversation = async (req, res) => {
   const session = await getUserFromSession(req);
-  if (!session) return res.status(401).json({ message: "Not authenticated" });
-  const { title } = req.body;
+  if (!session) return fail(res, "NOT_AUTHENTICATED");
+  const { title } = req.valid.body;
   const conv = await Conversation.create({ userId: session.userId, title: title || "New chat" });
   res.status(201).json({ conversation: conv });
 };
@@ -36,9 +29,9 @@ export const createConversation = async (req, res) => {
 // GET /conversations/:id/messages — get messages for a conversation
 export const getMessages = async (req, res) => {
   const session = await getUserFromSession(req);
-  if (!session) return res.status(401).json({ message: "Not authenticated" });
+  if (!session) return fail(res, "NOT_AUTHENTICATED");
   const conv = await Conversation.findOne({ _id: req.params.id, userId: session.userId });
-  if (!conv) return res.status(404).json({ message: "Conversation not found" });
+  if (!conv) return fail(res, "NOT_FOUND", "Conversation not found");
   const messages = await Message.find({ conversationId: conv._id }).sort({ createdAt: 1 });
   res.json({ messages });
 };
@@ -49,9 +42,9 @@ export const getMessages = async (req, res) => {
 // expire on its own (24h TTL) if the delete-cache endpoint is unreachable.
 export const deleteConversation = async (req, res) => {
   const session = await getUserFromSession(req);
-  if (!session) return res.status(401).json({ message: "Not authenticated" });
+  if (!session) return fail(res, "NOT_AUTHENTICATED");
   const conv = await Conversation.findOne({ _id: req.params.id, userId: session.userId });
-  if (!conv) return res.status(404).json({ message: "Conversation not found" });
+  if (!conv) return fail(res, "NOT_FOUND", "Conversation not found");
 
   // Delete messages first so a partial failure leaves fewer orphans than the
   // other order would (orphaned messages beat orphaned conversation shells
@@ -62,34 +55,39 @@ export const deleteConversation = async (req, res) => {
   res.json({ message: "Deleted", conversationId: conv._id });
 };
 
-// POST /conversations/:id/messages — add user message (and stub assistant reply)
-// If x-from-agent header is present, only save user msg (agent will handle assistant via LLM)
+// Only the agent service may write a message. The gateway strips
+// `x-from-agent` from every browser request, so a signed-in browser cannot
+// forge it (sub-project 1). A browser that posts here gets 403 instead of
+// a fabricated assistant reply.
+export function isAgentWrite(req) {
+  return Boolean(req.headers["x-from-agent"]);
+}
+
+// POST /conversations/:id/messages — the agent service writes messages here,
+// first the user's message, then the assistant's.
 export const addMessage = async (req, res) => {
   const session = await getUserFromSession(req);
-  if (!session) return res.status(401).json({ message: "Not authenticated" });
-  const conv = await Conversation.findOne({ _id: req.params.id, userId: session.userId });
-  if (!conv) return res.status(404).json({ message: "Conversation not found" });
-  const { content } = req.body;
-  if (!content) return res.status(400).json({ message: "content is required" });
-
-  const role = req.headers["x-role"] || "user";
-  const artifacts = req.body.artifacts || [];
-  const userMsg = await Message.create({ conversationId: conv._id, role, content, artifacts });
-  if (req.headers["x-from-agent"]) {
-    conv.updatedAt = new Date();
-    if (conv.title === "New chat" && content.length < 50 && role === "user") conv.title = content.slice(0, 50);
-    await conv.save();
-    return res.status(201).json({ userMsg });
+  if (!session) return fail(res, "NOT_AUTHENTICATED");
+  if (!isAgentWrite(req)) {
+    return fail(res, "FORBIDDEN", "Messages are sent through /agent/run.");
   }
-  // Stub assistant reply (for direct chat calls without agent)
-  const assistantMsg = await Message.create({
-    conversationId: conv._id,
-    role: "assistant",
-    content: `Echo: ${content} (wire LangChain here)`,
-  });
-  // bump conversation updatedAt
+  const role = req.headers["x-role"] ?? "user";
+  if (role !== "user" && role !== "assistant") {
+    return res.status(400).json({
+      message: "x-role must be user or assistant",
+      code: "INVALID_INPUT",
+      retryable: false,
+      issues: [{ path: "x-role", message: "must be user or assistant" }],
+    });
+  }
+
+  const conv = await Conversation.findOne({ _id: req.params.id, userId: session.userId });
+  if (!conv) return fail(res, "NOT_FOUND", "Conversation not found");
+  const { content } = req.valid.body;
+  const artifacts = req.valid.body.artifacts || [];
+  const userMsg = await Message.create({ conversationId: conv._id, role, content, artifacts });
   conv.updatedAt = new Date();
-  if (conv.title === "New chat" && content.length < 50) conv.title = content.slice(0, 50);
+  if (conv.title === "New chat" && content.length < 50 && role === "user") conv.title = content.slice(0, 50);
   await conv.save();
-  res.status(201).json({ userMsg, assistantMsg });
+  return res.status(201).json({ userMsg });
 };

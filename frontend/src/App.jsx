@@ -1,25 +1,153 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useSelector, useDispatch } from "react-redux";
 import { GoogleAuthProvider, signInWithPopup } from "firebase/auth";
-import { FcGoogle } from "react-icons/fc";
+import { AnimatePresence, motion } from "framer-motion";
+import {
+  HiOutlineArrowRightStartOnRectangle,
+  HiOutlineBars3,
+  HiOutlineChatBubbleLeftRight,
+  HiOutlineCpuChip,
+} from "react-icons/hi2";
 import { auth } from "./firebase";
 import api from "./axios";
 import { setUserData, clearUserData } from "./slices/userSlice";
 import Chat from "./components/Chat";
+import Cookbook from "./components/Cookbook";
+import ErrorBoundary from "./components/ErrorBoundary";
+import AuthScreen from "./components/AuthScreen";
+import ServicesGate from "./components/ServicesGate";
+import { Wordmark, Avatar } from "./brand";
+import { Segmented, IconButton, Skeleton } from "./ui/primitives";
+import { isDesktop } from "./ui/desktopBridge";
+import ThemeToggle from "./ui/ThemeToggle";
+import { useToast } from "./ui/toast";
+
+const TABS = [
+  { value: "chat", label: "Chat", icon: HiOutlineChatBubbleLeftRight },
+  { value: "cookbook", label: "Cookbook", icon: HiOutlineCpuChip },
+];
+
+function BootScreen() {
+  return (
+    <div className="relative grid min-h-[100dvh] place-items-center overflow-hidden bg-bg">
+      <div className="ambient" aria-hidden="true" />
+      <div className="relative z-10 flex flex-col items-center gap-6">
+        <Wordmark size="lg" />
+        <Skeleton className="h-[3px] w-40 rounded-full" />
+        <p className="micro">Restoring session</p>
+      </div>
+    </div>
+  );
+}
+
+function IdentityMenu({ user, onLogout }) {
+  const [open, setOpen] = useState(false);
+  const ref = useRef(null);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const onDown = (event) => {
+      if (ref.current && !ref.current.contains(event.target)) setOpen(false);
+    };
+    const onKey = (event) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const name = user?.name || user?.email || "Account";
+
+  return (
+    <div className="relative" ref={ref}>
+      <button
+        type="button"
+        onClick={() => setOpen((value) => !value)}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label="Account menu"
+        className="flex items-center gap-2 rounded-full border border-transparent p-0.5 pl-2 transition-colors duration-150 hover:border-line hover:bg-surface"
+      >
+        <span className="hidden text-right leading-tight xl:block">
+          <span className="block max-w-[170px] truncate text-[12px] font-medium text-ink">{name}</span>
+          <span className="block max-w-[170px] truncate text-[10.5px] text-subtle">{user?.email}</span>
+        </span>
+        <Avatar user={user} size={30} />
+      </button>
+
+      <AnimatePresence>
+        {open && (
+          <motion.div
+            role="menu"
+            initial={{ opacity: 0, y: -6, scale: 0.985 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -4, scale: 0.99 }}
+            transition={{ duration: 0.16, ease: [0.22, 0.61, 0.36, 1] }}
+            className="absolute right-0 top-[calc(100%+8px)] z-50 w-64 overflow-hidden rounded-xl border border-line bg-elev p-1 shadow-float"
+          >
+            <div className="px-3 py-2.5">
+              <p className="truncate text-[12.5px] font-medium text-ink">{name}</p>
+              {user?.email && <p className="mt-0.5 truncate text-[11px] text-subtle">{user.email}</p>}
+            </div>
+            <div className="my-1 h-px bg-line" />
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setOpen(false);
+                onLogout();
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-[12.5px] text-muted transition-colors duration-150 hover:bg-surface2 hover:text-danger"
+            >
+              <HiOutlineArrowRightStartOnRectangle className="h-4 w-4" aria-hidden="true" />
+              Log out
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
 
 function App() {
   const user = useSelector((state) => state.user.userData);
   const dispatch = useDispatch();
-  const [loading, setLoading] = useState(true);
+  const toast = useToast();
+  const [booting, setBooting] = useState(true);
   const [loggingIn, setLoggingIn] = useState(false);
+  const [tab, setTab] = useState("chat");
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  // In a browser build there is no desktop bridge, so the gate is skipped and
+  // the app goes straight to its own session check.
+  const [servicesReady, setServicesReady] = useState(!isDesktop());
+
+  // Memoised so the gate's own effect does not re-fire on every render of App.
+  const handleServicesReady = useCallback(() => setServicesReady(true), []);
 
   useEffect(() => {
+    // Desktop: wait until the gateway answers before asking who the user is.
+    // A failure here with the stack down means "unreachable", not "signed out".
+    if (!servicesReady) return;
+    let cancelled = false;
     api
       .get("/auth/me")
-      .then((r) => dispatch(setUserData(r.data.user)))
-      .catch(() => dispatch(clearUserData()))
-      .finally(() => setLoading(false));
-  }, [dispatch]);
+      .then((r) => {
+        if (!cancelled) dispatch(setUserData(r.data.user));
+      })
+      .catch(() => {
+        if (!cancelled) dispatch(clearUserData());
+      })
+      .finally(() => {
+        if (!cancelled) setBooting(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [dispatch, servicesReady]);
 
   const handleLogin = async () => {
     if (loggingIn) return; // prevent cancelled-popup-request from double click
@@ -29,11 +157,12 @@ function App() {
       const idToken = await result.user.getIdToken();
       if (!idToken) {
         console.error("login error: empty idToken from Firebase", result.user);
-        alert("Login failed: Firebase returned an empty ID token — try again.");
+        toast.error("Login failed", "Firebase returned an empty ID token — try again.");
         return;
       }
       const res = await api.post("/auth/google", { idToken });
       dispatch(setUserData(res.data.user));
+      toast.success("Signed in", "Your workspace is ready.");
     } catch (err) {
       // ignore cancelled-popup-request (user double-clicked) — Firebase bug with network change is retried silently
       if (err.code === "auth/cancelled-popup-request" || err.code === "auth/popup-closed-by-user") {
@@ -48,10 +177,11 @@ function App() {
       const serverErr = err.response?.data?.error;
       const status = err.response?.status;
       console.error("login error:", { code: err.code, status, serverMsg, serverErr, err });
-      alert(
+      toast.error(
+        serverMsg ? `Login failed (${status})` : "Login failed",
         serverMsg
-          ? `Login failed (${status}): ${serverMsg}${serverErr ? ` — ${serverErr}` : ""}`
-          : `Login failed (${err.code || err.message}) — check popup blocker & network, then try again.`
+          ? `${serverMsg}${serverErr ? ` — ${serverErr}` : ""}`
+          : `Check the popup blocker and your network, then try again. (${err.code || err.message})`
       );
     } finally {
       setLoggingIn(false);
@@ -59,61 +189,82 @@ function App() {
   };
 
   const handleLogout = async () => {
-    await api.post("/auth/logout");
+    try {
+      await api.post("/auth/logout");
+    } catch (err) {
+      console.warn("logout request failed:", err.message);
+    }
     dispatch(clearUserData());
+    setTab("chat");
+    setSidebarOpen(false);
+    toast.info("Signed out", "See you next time.");
   };
 
-  if (loading) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-black text-indigo-400">
-        Loading...
-      </div>
-    );
+  // The gate comes first: while the stack is down there is no session to
+  // restore, and the boot probe would fail and clear the user.
+  if (isDesktop() && !servicesReady) {
+    return <ServicesGate onReady={handleServicesReady} />;
   }
 
-  if (user) {
-    return (
-      <div className="h-screen flex flex-col bg-black">
-        <header className="h-14 bg-zinc-900 border-b border-zinc-800 flex items-center justify-between px-4">
-          <h1 className="font-bold text-indigo-400">AgenticOS</h1>
-          <div className="flex items-center gap-3">
-            {user.avatar && <img src={user.avatar} alt="avatar" className="w-7 h-7 rounded-full" />}
-            <span className="text-sm text-zinc-300">{user.name || user.email}</span>
-            <button onClick={handleLogout} className="text-xs px-3 py-1.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-white transition">
-              Log out
-            </button>
-          </div>
-        </header>
-        <div className="flex-1 overflow-hidden">
-          <Chat />
-        </div>
-      </div>
-    );
-  }
+  if (booting) return <BootScreen />;
+
+  if (!user) return <AuthScreen onLogin={handleLogin} loggingIn={loggingIn} />;
 
   return (
-    <div className="min-h-screen bg-black text-white flex flex-col overflow-hidden">
-      <div className="flex-1 flex flex-col items-center justify-center p-8 gap-4">
-        <h1 className="text-4xl font-bold text-amber-400">Cortex AI</h1>
-        <p className="text-slate-400 text-sm max-w-md text-center">
-          Multi-Agent AI Platform — Chat, Coding, Search, PDF, PPT, Image agents.
-        </p>
-        <p className="text-zinc-600 text-xs">Login to start chatting</p>
-      </div>
-      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
-        <div className="bg-white rounded-2xl p-7 flex flex-col gap-5 w-full max-w-sm shadow-xl">
-          <div className="flex flex-col gap-1">
-            <h2 className="text-[17px] font-bold text-slate-900 tracking-tight">Welcome to Cortex AI</h2>
-            <p className="text-[13px] text-slate-500">Please login to continue using the app</p>
-          </div>
-          <button
-            onClick={handleLogin}
-            disabled={loggingIn}
-            className="w-full flex items-center justify-center gap-3 py-[11px] rounded-xl bg-white border border-slate-200 text-black text-sm font-medium hover:bg-gray-100 active:bg-gray-200 transition-all cursor-pointer disabled:opacity-50"
-          >
-            <FcGoogle size={18} /> {loggingIn ? "Opening Google..." : "Continue with Google"}
-          </button>
-        </div>
+    <div className="relative flex h-[100dvh] flex-col overflow-hidden bg-bg text-ink">
+      <div className="grain" aria-hidden="true" />
+      <div className="ambient" aria-hidden="true" />
+
+      <header
+        className="relative z-30 flex h-14 shrink-0 items-center gap-2 border-b border-line px-2.5 backdrop-blur-xl sm:gap-3 sm:px-4"
+        style={{ background: "color-mix(in srgb, var(--bg-elev) 88%, transparent)" }}
+      >
+        <IconButton
+          label={sidebarOpen ? "Close sidebar" : "Open sidebar"}
+          className="lg:hidden"
+          onClick={() => setSidebarOpen((open) => !open)}
+        >
+          <HiOutlineBars3 className="h-4 w-4" />
+        </IconButton>
+
+        <Wordmark tag />
+
+        <Segmented
+          className="ml-0.5 sm:ml-2"
+          label="Primary"
+          options={TABS}
+          value={tab}
+          onChange={(value) => {
+            setTab(value);
+            setSidebarOpen(false);
+          }}
+          compact
+        />
+
+        <div className="flex-1" />
+
+        <span className="hidden items-center gap-2 rounded-full border border-line bg-surface px-2.5 py-1 text-[11px] text-muted lg:inline-flex">
+          <span className="font-medium text-ink">Nexus</span>
+          <span className="h-2.5 w-px bg-line-strong" aria-hidden="true" />
+          <span className="mono text-[10.5px]">5 services</span>
+        </span>
+
+        <ThemeToggle />
+        <IdentityMenu user={user} onLogout={handleLogout} />
+      </header>
+
+      <div className="relative z-10 min-h-0 flex-1">
+        <ErrorBoundary name={tab === "cookbook" ? "Cookbook" : "Chat"}>
+          {tab === "cookbook" ? (
+            <Cookbook />
+          ) : (
+            <Chat
+              sidebarOpen={sidebarOpen}
+              onSidebarOpenChange={setSidebarOpen}
+              onLogout={handleLogout}
+            />
+          )}
+        </ErrorBoundary>
       </div>
     </div>
   );

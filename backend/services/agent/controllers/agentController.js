@@ -1,35 +1,110 @@
 import { graph } from "../graph/graph.js";
-import jwt from "jsonwebtoken";
 import axios from "axios";
-import { getMemory, addMessage } from "../config/memory.js";
+import { addMessage, getMemory, invalidateMemory, setMemory, MAX_HISTORY_MESSAGES } from "../config/memory.js";
 import { checkAgentLimit } from "../config/agentLimits.js";
+import { AgentError, AGENT_ERROR_CODES } from "../utils/agentError.js";
+import { fail } from "../../../shared/http/errors.mjs";
 
+// The controller's collaborators. Production wires the real ones; the test
+// seam below swaps in fakes so the save order can be asserted without a
+// database, Redis or the network. Each call goes through `deps`.
+const realDeps = { graph, addMessage, getMemory, invalidateMemory, setMemory, axios, checkAgentLimit };
+let deps = { ...realDeps };
+
+// Test-only seam: replaces the collaborators above with fakes. Production
+// code never calls these.
+export function __setControllerDepsForTest(overrides = {}) {
+  deps = { ...realDeps, ...overrides };
+}
+
+// Test-only seam: puts the real collaborators back.
+export function __resetControllerDepsForTest() {
+  deps = { ...realDeps };
+}
+
+// The codes the controller may answer with (spec §3.1): the agent's own codes
+// plus the rate limit the limiter throws. Anything else is INTERNAL.
+const ANSWERABLE_CODES = new Set([...AGENT_ERROR_CODES, "RATE_LIMITED"]);
+
+// The answer for a failure the client cannot act on: a fixed message, no
+// detail from the original error.
+function internalFailure() {
+  return {
+    status: 500,
+    body: {
+      message: "Something went wrong on the server.",
+      code: "INTERNAL",
+      retryable: false,
+    },
+  };
+}
+
+// Identity comes only from the gateway, which verifies the session and sets
+// x-user-id (spec §3). This service is reachable only on the Docker network.
 async function getUser(req) {
-  const headerUserId = req.headers["x-user-id"];
-  if (headerUserId) return { userId: headerUserId };
-  const token = req.cookies?.sessionId;
-  if (!token) return null;
-  try {
-    return jwt.verify(token, process.env.JWT_SECRET);
-  } catch {
-    return null;
+  const userId = req.headers["x-user-id"];
+  return userId ? { userId: String(userId) } : null;
+}
+
+// Turns a failure into the HTTP answer. An AgentError keeps its own status,
+// code and retryable flag; a rate limit keeps its extra fields; anything
+// else becomes a 500 that hides the original message.
+//
+// Only the spec's own vocabulary (spec §3.1) is passed through. An error from
+// a dependency that happens to carry a status and a code is not ours to
+// answer, and an AgentError with a code outside the table is our own
+// mistake — both become INTERNAL.
+export function decideFailure(err) {
+  if (err instanceof AgentError || err?.code === "RATE_LIMITED") {
+    if (err instanceof AgentError && !ANSWERABLE_CODES.has(err.code)) {
+      console.error("agent error:", err);
+      return internalFailure();
+    }
+    const body = {
+      message: err.message,
+      code: err.code,
+      retryable: err.retryable === true,
+    };
+    if (err.resetIn !== undefined) body.resetIn = err.resetIn;
+    if (err.agent !== undefined) body.agent = err.agent;
+    if (err.limit !== undefined) body.limit = err.limit;
+    return { status: err.status ?? 500, body };
   }
+  console.error("agent error:", err);
+  return internalFailure();
+}
+
+// True when this request must store the user's message. A retry re-sends
+// the same prompt after a failure, and the message is already stored.
+export function shouldSaveUserMessage({ retry, conversationId }) {
+  return Boolean(conversationId) && retry !== true;
+}
+
+const CHAT_TIMEOUT_MS = 10_000;
+
+async function readChatHistory(url, headers) {
+  const response = await deps.axios.get(url, { headers, timeout: CHAT_TIMEOUT_MS });
+  const messages = response.data?.messages;
+  if (!Array.isArray(messages)) throw new Error("Chat returned invalid history");
+  return messages.slice(-MAX_HISTORY_MESSAGES).map(({ role, content }) => ({ role, content }));
 }
 
 export const runAgent = async (req, res) => {
   const user = await getUser(req);
-  if (!user) return res.status(401).json({ message: "Not authenticated" });
-  const { prompt, conversationId, agent, fileName, fileType, model, extractedText } = req.body;
-  if (!prompt) return res.status(400).json({ message: "prompt is required" });
+  if (!user) return fail(res, "NOT_AUTHENTICATED");
+  const { prompt, conversationId, agent, fileName, fileType, model, extractedText, retry } = req.valid.body;
+
   // Rate limit on the requested agent. "auto" falls into the chat bucket —
   // generous (20/min) and avoids charging users for routing decisions.
   try {
     const limitAgent = agent && agent !== "auto" ? agent.toLowerCase() : "chat";
-    await checkAgentLimit(limitAgent, user.userId);
+    await deps.checkAgentLimit(limitAgent, user.userId);
   } catch (err) {
     if (err.status === 429) {
       return res.status(429).json({
         message: err.message,
+        code: "RATE_LIMITED",
+        retryable: true,
         resetIn: err.resetIn,
         agent: err.agent,
         limit: err.limit,
@@ -37,23 +112,57 @@ export const runAgent = async (req, res) => {
     }
     console.warn("[agent] rate limit check failed, allowing request:", err.message);
   }
+
   try {
-    // Save user msg to chat DB (for persistence) + to Redis memory (for LLM history)
+    let history = [];
+    let cacheHistory = false;
     if (conversationId) {
+      const url = `${process.env.CHAT_SERVICE_URL}/conversations/${conversationId}/messages`;
+      const headers = { "x-user-id": user.userId };
+      const saveUserMessage = shouldSaveUserMessage({ retry, conversationId });
       try {
-        await axios.post(
-          `${process.env.CHAT_SERVICE_URL}/conversations/${conversationId}/messages`,
-          { content: prompt },
-          { headers: { "x-user-id": user.userId, "x-from-agent": "true" } }
-        );
-      } catch (e) {
-        console.warn("save user msg to chat failed:", e.message);
+        // Chat checks ownership on both routes. A retry uses authoritative
+        // history without posting the prompt again or consulting the cache.
+        if (saveUserMessage) {
+          await deps.axios.post(url, { content: prompt }, {
+            headers: { ...headers, "x-from-agent": "true" },
+            timeout: CHAT_TIMEOUT_MS,
+          });
+        } else {
+          history = await readChatHistory(url, headers);
+        }
+      } catch (err) {
+        if (err.response?.status === 404) return fail(res, "NOT_FOUND", "Conversation not found");
+        console.warn("[agent] chat storage unavailable:", err.response?.status ?? err.code ?? "unknown");
+        return fail(res, "SERVICE_UNAVAILABLE");
       }
-      await addMessage(conversationId, "user", prompt);
+
+      if (saveUserMessage) {
+        const cached = await deps.getMemory(conversationId, user.userId);
+        const userMessage = { role: "user", content: prompt };
+        cacheHistory = true;
+        if (cached !== null) {
+          history = [...cached, userMessage].slice(-MAX_HISTORY_MESSAGES);
+        } else {
+          try {
+            // On an initial cold turn, chat already included the saved prompt.
+            history = await readChatHistory(url, headers);
+          } catch (err) {
+            if (err.response?.status === 404) return fail(res, "NOT_FOUND", "Conversation not found");
+            // The prompt is already saved. Keep going without caching partial
+            // context or returning a pre-save 503 that would repeat the write.
+            cacheHistory = false;
+            history = [userMessage];
+            console.warn("[agent] chat history unavailable after saving prompt");
+          }
+        }
+        if (cacheHistory) {
+          await deps.setMemory(conversationId, user.userId, history);
+        }
+      }
     }
-    const history = conversationId ? await getMemory(conversationId, user.userId) : [];
     console.log(`[agent] history len=${history.length} agent=${agent || "auto"} conv ${conversationId} file=${fileName || "-"}`);
-    const result = await graph.invoke({ prompt, history, conversationId, agent: agent?.toLowerCase(), fileName, fileType, model, extractedText, userId: user.userId });
+    const result = await deps.graph.invoke({ prompt, history, conversationId, agent: agent?.toLowerCase(), fileName, fileType, model, extractedText, userId: user.userId });
 
     // Auto-save Build sessions. Trigger: coding agent + artifacts produced +
     // NO conversationId (means the request came from the Build view, not the
@@ -63,7 +172,7 @@ export const runAgent = async (req, res) => {
     const isBuildRequest = agent?.toLowerCase() === "coding" && !conversationId;
     if (isBuildRequest && result.artifacts?.[0]?.files?.length) {
       try {
-        const saveRes = await axios.post(
+        const saveRes = await deps.axios.post(
           `${process.env.CHAT_SERVICE_URL}/builds`,
           {
             prompt,
@@ -81,22 +190,33 @@ export const runAgent = async (req, res) => {
     }
 
     if (conversationId) {
-      await addMessage(conversationId, "assistant", result.aiResponse);
       try {
-        await axios.post(
+        await deps.axios.post(
           `${process.env.CHAT_SERVICE_URL}/conversations/${conversationId}/messages`,
           { content: result.aiResponse, artifacts: result.artifacts || [] },
-          { headers: { "x-user-id": user.userId, "x-from-agent": "true", "x-role": "assistant" } }
+          {
+            headers: { "x-user-id": user.userId, "x-from-agent": "true", "x-role": "assistant" },
+            timeout: CHAT_TIMEOUT_MS,
+            signal: AbortSignal.timeout(CHAT_TIMEOUT_MS),
+          }
         );
         console.log("[agent] saved assistant to chat DB with", (result.artifacts?.[0]?.files?.length || 0), "files");
+        if (retry === true) {
+          // The retry's history predates inference. A concurrent turn may
+          // have landed since, so let the next cache miss read Chat again.
+          await deps.invalidateMemory(conversationId, user.userId);
+        } else if (cacheHistory) {
+          await deps.addMessage(conversationId, user.userId, "assistant", result.aiResponse, history);
+        }
       } catch (e) {
         console.warn("save assistant to chat failed:", e.message);
       }
     }
     res.json({ prompt, ...result, userId: user.userId, ...(savedBuildId ? { buildId: savedBuildId } : {}) });
   } catch (err) {
-    console.error("agent error:", err);
-    res.status(500).json({ message: "Agent error", error: err.message });
+    // A graph failure can leave a saved prompt, but no assistant or build output.
+    const { status, body } = decideFailure(err);
+    return res.status(status).json(body);
   }
 };
 

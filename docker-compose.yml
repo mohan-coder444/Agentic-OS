@@ -2,8 +2,10 @@ version: "3.8"
 services:
   redis:
     image: redis:7-alpine
+    # Loopback only: Redis holds sessions, memory and rate limits (spec §4.5).
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?Set REDIS_PASSWORD in the root .env}"]
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     restart: unless-stopped
@@ -13,30 +15,40 @@ services:
       context: ./backend
       dockerfile: ./gateway/Dockerfile
     ports:
-      - "8000:8000"
+      # Host 8000 (kiro-gateway-acp) and 8080 (a local uvicorn app) are taken on
+      # this machine, so the gateway publishes on 8005. Keep frontend/.env in sync.
+      - "8005:8000"
     env_file: ./backend/gateway/.env
     environment:
-      - REDIS_URL=redis://redis:6379
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in the root .env}@redis:6379
       - AUTH_SERVICE_URL=http://auth:8001
       - CHAT_SERVICE_URL=http://chat:8002
       - AGENT_SERVICE_URL=http://agent:8003
-      # Comma-separated CORS allowlist. Default keeps local dev working; add the
-      # deployed frontend origin to serve both at once, e.g.
-      #   FRONTEND_URLS=http://localhost:5173,https://your-app.vercel.app
-      - FRONTEND_URLS=${FRONTEND_URLS:-http://localhost:5173}
+      - COOKBOOK_SERVICE_URL=http://cookbook:8004
+      # Comma-separated CORS allowlist. The default covers local dev (Vite on
+      # 5173) and the desktop app (its local interface server on 4321); add the
+      # deployed frontend origin to serve all of them at once, e.g.
+      #   FRONTEND_URLS=http://localhost:5173,http://localhost:4321,https://your-app.vercel.app
+      - FRONTEND_URLS=${FRONTEND_URLS:-http://localhost:5173,http://localhost:4321}
     depends_on:
       - redis
       - auth
       - chat
       - agent
+      - cookbook
     restart: unless-stopped
 
+  # auth, chat, agent and cookbook publish NO host ports on purpose. They trust
+  # the internal `x-user-id` header from each other, so they must only be
+  # reachable over the Docker network; the gateway (which strips that header
+  # from browser requests) is the single public entry point. Defect S1.
+  # For debugging, add `ports: ["127.0.0.1:8001:8001"]` temporarily.
   auth:
     build:
       context: ./backend
       dockerfile: ./services/auth/Dockerfile
-    ports:
-      - "8001:8001"
+    expose:
+      - "8001"
     env_file: ./backend/services/auth/.env
     volumes:
       # Firebase service account key is mounted at runtime, never COPYed into the
@@ -45,7 +57,7 @@ services:
       # ship to anyone who pulls the image. Read-only: the app only reads it.
       - ./backend/services/auth/serviceAccountKey.json:/app/serviceAccountKey.json:ro
     environment:
-      - REDIS_URL=redis://redis:6379
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in the root .env}@redis:6379
       # Set true ONLY when the frontend is on a different site than the API
       # (e.g. vercel.app -> trycloudflare.com). Emits sameSite=none; Secure,
       # which browsers require for cross-site cookies but which also demands
@@ -59,11 +71,11 @@ services:
     build:
       context: ./backend
       dockerfile: ./services/chat/Dockerfile
-    ports:
-      - "8002:8002"
+    expose:
+      - "8002"
     env_file: ./backend/services/chat/.env
     environment:
-      - REDIS_URL=redis://redis:6379
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in the root .env}@redis:6379
     depends_on:
       - redis
     restart: unless-stopped
@@ -72,16 +84,63 @@ services:
     build:
       context: ./backend
       dockerfile: ./services/agent/Dockerfile
-    ports:
-      - "8003:8003"
+    expose:
+      - "8003"
     env_file: ./backend/services/agent/.env
     environment:
-      - REDIS_URL=redis://redis:6379
+      - REDIS_URL=redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in the root .env}@redis:6379
       - CHAT_SERVICE_URL=http://chat:8002
+      - COOKBOOK_SERVICE_URL=http://cookbook:8004
+      - LOCAL_LLM_URL=http://host.docker.internal:11434/v1
+      - CHROMA_URL=http://chromadb:8000
     depends_on:
       - redis
       - chat
+      - chromadb
+    restart: unless-stopped
+
+  chromadb:
+    image: chromadb/chroma:latest
+    ports:
+      - "127.0.0.1:8100:8000"
+    volumes:
+      # Persist vectors across restarts — the memory layer depends on this.
+      - chroma_data:/data
+    restart: unless-stopped
+
+  cookbook:
+    build:
+      context: ./backend
+      dockerfile: ./services/cookbook/Dockerfile
+    expose:
+      - "8004"
+    env_file: ./backend/services/cookbook/.env
+    volumes:
+      # Persist HuggingFace downloads across restarts
+      - cookbook_models:/root/.cache/huggingface
+      # Persist serve registry + active-model selection across rebuilds
+      - cookbook_data:/app/data
+      # Host Ollama store (read-write) so Delete can wipe blob bytes +
+      # manifests from the laptop. Ollama itself is untouched otherwise.
+      # Adjust the host path if your .ollama lives elsewhere.
+      - C:/Users/mohan/.ollama/models:/ollama-models:rw
+    environment:
+      - OLLAMA_STORE_DIR=/ollama-models
+    # GPU passthrough: lets the hardware probe see the host NVIDIA GPU
+    # (needs an NVIDIA driver on the host + WSL2 backend on Docker Desktop).
+    # Without it the probe falls back to CPU-only. Remove this block on
+    # machines without an NVIDIA GPU.
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
     restart: unless-stopped
 
 volumes:
   redis_data:
+  cookbook_models:
+  cookbook_data:
+  chroma_data:

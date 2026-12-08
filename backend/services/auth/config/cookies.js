@@ -6,7 +6,7 @@
 //
 // Two modes:
 //   local  (default)  -> sameSite:"lax",  secure:false
-//                        Works for localhost:5173 -> localhost:8000 (same-site,
+//                        Works for localhost:5173 -> localhost:8005 (same-site,
 //                        different port). No HTTPS needed.
 //   cross-site        -> sameSite:"none", secure:true
 //                        Required when the frontend is on a different site than

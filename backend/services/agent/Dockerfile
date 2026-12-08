@@ -1,4 +1,4 @@
-FROM node:20-alpine
+FROM node:22-alpine
 WORKDIR /app
 RUN apk add --no-cache python3 make g++
 ENV NODE_PATH=/app/node_modules:/shared/node_modules

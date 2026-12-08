@@ -31,7 +31,7 @@ Vercel needs a **redeploy**, not just an env edit.
 Leave this terminal open for the whole session.
 
 ```bash
-cloudflared tunnel --url http://localhost:8000
+cloudflared tunnel --url http://localhost:8005
 ```
 
 Copy the assigned URL from the output:
@@ -51,7 +51,7 @@ Make sure the stack is actually running first:
 
 ```bash
 docker compose up -d
-curl http://localhost:8000/api   # expect {"msg":"gateway"}
+curl http://localhost:8005/api   # expect {"msg":"gateway"}
 ```
 
 ---
@@ -164,6 +164,28 @@ is not sent over `http://`. Local dev needs it `false`.
 
 ---
 
+## Desktop app vs. deployed app
+
+The desktop application is local-only. It always talks to the gateway on
+`http://localhost:8005` and can start the Docker stack itself. It does not use
+the Vercel deployment or the Cloudflare Tunnel, and nothing in this document
+changes for it. For anyone without Docker on their machine, use the deployed
+URL instead. See `SETUP.md` → *Desktop application* for building and running it.
+
+The desktop app serves its UI from `http://localhost:4321`, which is plain HTTP
+on localhost. It therefore has the same cookie requirement as local dev:
+`CROSS_SITE_COOKIES` must be `false`. With it set to `true`, the session cookie
+becomes `Secure`, is never sent over `http://`, and the desktop app signs in
+and immediately appears signed out. The deployed pair and the desktop app
+cannot share one running stack in cross-site mode. Switch the stack back to
+local mode before using the desktop app.
+
+Keep `http://localhost:4321` in `FRONTEND_URLS` when you edit the root `.env`.
+Without it the gateway omits the CORS header for the desktop origin and every
+API call from the app is blocked.
+
+---
+
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
@@ -186,6 +208,9 @@ docker logs 1cortexai-gateway-1 --tail 30
 
 ## Known limits
 
+- **Sessions live in Redis.** Restarting Redis or deleting its volume signs
+  everyone out. Redis and ChromaDB are loopback-only; a tunnel exposes only
+  the gateway.
 - **Not always-on.** Tunnel and Docker must be running.
 - **Tunnel URL is ephemeral.** New URL per restart, so a redeploy per restart.
 - **Single machine.** No redundancy, no scaling.

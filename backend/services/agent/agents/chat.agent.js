@@ -1,4 +1,6 @@
 import { getGroq } from "../config/llm.js";
+import { track } from "../config/ledger.js";
+import { AgentError } from "../utils/agentError.js";
 
 export const chatAgent = async (state) => {
   const prompt = state.prompt || "";
@@ -9,19 +11,23 @@ export const chatAgent = async (state) => {
   if (!history.length || history[history.length - 1]?.content !== prompt) {
     messages.push({ role: "user", content: prompt });
   }
-  try {
-    const groq = getGroq();
-    if (groq) {
-      const res = await groq.chat.completions.create({
-        model: "openai/gpt-oss-20b",
-        messages: [{ role: "system", content: "You are Cortex AI, a helpful AI assistant. Use conversation history to answer." }, ...messages],
-        temperature: 0.7,
-        max_tokens: 600,
-      });
-      return { aiResponse: res.choices[0]?.message?.content || `[chat] Echo: ${prompt}` };
-    }
-  } catch (e) {
-    console.warn("chat groq failed:", e.message);
+  const groq = getGroq();
+  if (!groq) {
+    throw new AgentError("MODEL_UNAVAILABLE", "The chat model is not configured on this server.");
   }
-  return { aiResponse: `[chat] Echo: ${prompt} (stub — groq error)` };
+  try {
+    const res = await track("chat", "groq", "openai/gpt-oss-20b", () => groq.chat.completions.create({
+      model: "openai/gpt-oss-20b",
+      messages: [{ role: "system", content: "You are Nexus AI, a helpful AI assistant. Use conversation history to answer." }, ...messages],
+      temperature: 0.7,
+      max_tokens: 600,
+    }));
+    const content = res.choices[0]?.message?.content;
+    if (!content) throw new AgentError("MODEL_UNAVAILABLE", "The chat model returned an empty answer.");
+    return { aiResponse: content };
+  } catch (e) {
+    if (e instanceof AgentError) throw e;
+    console.warn("chat groq failed:", e.message);
+    throw new AgentError("MODEL_UNAVAILABLE", "The chat model is unavailable right now.");
+  }
 };

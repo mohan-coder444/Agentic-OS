@@ -1,15 +1,39 @@
-import { useEffect, useState, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useSelector, useDispatch } from "react-redux";
-import { FiMessageSquare, FiPlus, FiPaperclip, FiMic, FiSend, FiZap, FiGlobe, FiCode, FiFileText, FiImage, FiMenu, FiX, FiTrash2, FiCpu } from "react-icons/fi";
-import { setBuilds, removeBuild, setActiveBuildId } from "../slices/builderSlice";
-import { MdOutlineCoPresent } from "react-icons/md";
+import {
+  HiOutlineArrowDownTray,
+  HiOutlineArrowRightStartOnRectangle,
+  HiOutlineArrowUp,
+  HiOutlineChatBubbleLeftRight,
+  HiOutlineChevronDown,
+  HiOutlineCodeBracket,
+  HiOutlineCodeBracketSquare,
+  HiOutlineCpuChip,
+  HiOutlineDocumentText,
+  HiOutlineEllipsisHorizontal,
+  HiOutlineGlobeAlt,
+  HiOutlineMicrophone,
+  HiOutlinePaperClip,
+  HiOutlinePhoto,
+  HiOutlinePlus,
+  HiOutlinePresentationChartBar,
+  HiOutlineSparkles,
+  HiOutlineTrash,
+  HiOutlineXMark,
+} from "react-icons/hi2";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { setBuilds, removeBuild, setActiveBuildId } from "../slices/builderSlice";
 import CodePreview from "./CodePreview";
 import ArtifactPanel from "./ArtifactPanel";
 import LoadingAnimation from "./LoadingAnimation";
 import BuildView from "./BuildView";
 import api from "../axios";
+import { describeAgentError } from "../agentError";
+import { Avatar, Mark } from "../brand";
+import { Button, Dot, IconButton, Pill, Segmented, cx } from "../ui/primitives";
+import { useToast } from "../ui/toast";
+import { useConfirm } from "../ui/confirm";
 import {
   setConversations,
   setActiveId,
@@ -19,51 +43,130 @@ import {
   updateConversationTitle,
   removeConversation,
   setView,
+  setError,
+  clearError,
 } from "../slices/chatSlice";
 
-export default function Chat() {
+const AGENTS = [
+  { id: "auto", label: "Auto", icon: HiOutlineSparkles },
+  { id: "chat", label: "Chat", icon: HiOutlineChatBubbleLeftRight },
+  { id: "local", label: "Local", icon: HiOutlineCpuChip },
+  { id: "search", label: "Search", icon: HiOutlineGlobeAlt },
+  { id: "coding", label: "Coding", icon: HiOutlineCodeBracket },
+  { id: "pdf", label: "PDF", icon: HiOutlineDocumentText },
+  { id: "ppt", label: "PPT", icon: HiOutlinePresentationChartBar },
+  { id: "image", label: "Image", icon: HiOutlinePhoto },
+];
+
+const SUGGESTIONS = [
+  { label: "Build", text: "Write a Netflix clone landing page" },
+  { label: "Explain", text: "Explain Redis persistence like I'm new to it" },
+  { label: "Draft", text: "Draft a project review deck outline" },
+];
+
+function timeOf(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+function shortModel(name) {
+  return (name || "").replace(/^local:/, "");
+}
+
+// Agents throw instead of returning an empty answer, so a 200 without text is
+// a contract violation. Surface it as a failure rather than printing a stand-in
+// into an assistant bubble (spec §3.5 removed the "No response" fallback).
+function requireReply(data) {
+  const reply = data?.aiResponse;
+  if (typeof reply === "string" && reply.trim()) return reply;
+  const err = new Error("The service answered without a reply.");
+  err.response = {
+    status: 502,
+    data: {
+      message: "The service answered without a reply.",
+      code: "MODEL_UNAVAILABLE",
+      retryable: true,
+    },
+  };
+  throw err;
+}
+
+export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
   const dispatch = useDispatch();
-  const { conversations, activeId, messages, view } = useSelector((s) => s.chat);
+  const toast = useToast();
+  const confirm = useConfirm();
+  const { conversations, activeId, messages, view, errors } = useSelector((s) => s.chat);
   const { builds, activeBuildId } = useSelector((s) => s.builder);
   const user = useSelector((s) => s.user.userData);
+
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
-  const fileInputRef = useRef(null);
   const [attachedFile, setAttachedFile] = useState(null);
   const [previewUrl, setPreviewUrl] = useState(null);
-  const [mobileOpen, setMobileOpen] = useState(false);
   const [selectedAgent, setSelectedAgent] = useState("auto");
-  const agents = [
-    { id: "auto", level: "Auto", icon: FiZap },
-    { id: "chat", level: "Chat", icon: FiMessageSquare },
-    { id: "search", level: "Search", icon: FiGlobe },
-    { id: "coding", level: "Coding", icon: FiCode },
-    { id: "pdf", level: "PDF", icon: FiFileText },
-    { id: "ppt", level: "PPT", icon: MdOutlineCoPresent },
-    { id: "image", level: "Image", icon: FiImage },
-  ];
+  const [localModels, setLocalModels] = useState([]);
+  const [selectedLocalModel, setSelectedLocalModel] = useState("auto");
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
+
+  const fileInputRef = useRef(null);
+  const textareaRef = useRef(null);
+  const threadRef = useRef(null);
+  const modelMenuRef = useRef(null);
 
   const activeMessages = messages[activeId] || [];
+  const activeConversation = conversations.find((c) => c._id === activeId);
+  const activeError = errors[activeId];
+
+  // Rendered in both the empty and the populated branch below. A request
+  // refused before the agent ran leaves no stored message, so reselecting the
+  // thread empties the transcript while the error is still what the user needs
+  // to see; inside the populated branch alone it would vanish.
+  function errorPanel() {
+    if (!activeError) return null;
+    return (
+      <div className="mx-auto flex max-w-thread gap-3">
+        <Mark size={27} />
+        <div className="min-w-0 flex-1 rounded-xl border border-[color:var(--danger-line)] bg-[color:var(--danger-soft)] px-4 py-3">
+          <p className="text-[13px] leading-relaxed text-ink">{activeError.text}</p>
+          {activeError.retryable && (
+            <button
+              type="button"
+              onClick={handleRetry}
+              disabled={sending}
+              className="mt-2 text-[12px] font-medium text-danger underline underline-offset-2 disabled:opacity-50"
+            >
+              Retry
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   // Object URL for the image thumbnail — revoked on change/unmount so blobs don't leak.
-  // Keyed on the File itself so the upload-complete state update doesn't recreate it.
   const attachedRaw = attachedFile?.file;
   useEffect(() => {
     if (!attachedRaw || !attachedRaw.type?.startsWith("image/")) {
       setPreviewUrl(null);
-      return;
+      return undefined;
     }
     const url = URL.createObjectURL(attachedRaw);
     setPreviewUrl(url);
     return () => URL.revokeObjectURL(url);
   }, [attachedRaw]);
 
-  const clearAttachedFile = () => {
-    setAttachedFile(null);
-    if (fileInputRef.current) fileInputRef.current.value = "";
-  };
+  // Load local (Cookbook-served) models for the Local pill's model switcher.
+  useEffect(() => {
+    if (selectedAgent !== "local" && localModels.length > 0) return;
+    api
+      .get("/cookbook/serve/models")
+      .then((r) => setLocalModels(r.data.models || []))
+      .catch(() => {});
+  }, [selectedAgent]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Load conversations on mount
+  // Load conversations on mount.
   useEffect(() => {
     api
       .get("/chat/conversations")
@@ -79,7 +182,7 @@ export default function Chat() {
       .catch(() => {});
   }, [dispatch]);
 
-  // Load messages when active changes
+  // Load messages when active changes.
   useEffect(() => {
     if (!activeId || messages[activeId]) return;
     api
@@ -88,561 +191,854 @@ export default function Chat() {
       .catch(() => {});
   }, [activeId, messages, dispatch]);
 
+  // Auto-grow the composer up to a ceiling; scroll the thread to the latest turn.
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
+  }, [input, attachedFile]);
+
+  useEffect(() => {
+    const el = threadRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [activeId, activeMessages.length, sending]);
+
+  // Close the model popover on outside click.
+  useEffect(() => {
+    if (!modelMenuOpen) return undefined;
+    const onDown = (event) => {
+      if (modelMenuRef.current && !modelMenuRef.current.contains(event.target)) setModelMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [modelMenuOpen]);
+
+  const clearAttachedFile = () => {
+    setAttachedFile(null);
+    if (fileInputRef.current) fileInputRef.current.value = "";
+  };
+
   const handleNewChat = async () => {
     try {
       const res = await api.post("/chat/conversations", { title: "New chat" });
       dispatch(addConversation(res.data.conversation));
+      onSidebarOpenChange?.(false);
     } catch (e) {
       console.error("new chat failed:", e.response?.data || e.message);
-      alert(`New chat failed: ${e.response?.data?.message || e.message} — please re-login (cookie SameSite was fixed to lax)`);
+      toast.error(
+        "Could not start a chat",
+        e.response?.data?.message || e.message || "Check that the chat service is reachable."
+      );
     }
   };
 
-  // Delete a conversation from the sidebar. Optimistic — we remove from Redux
-  // BEFORE the API call so the UI feels instant, then restore on failure.
-  // This is the pattern ChatGPT uses; a spinner on every delete would feel
-  // laggy for the common-case happy path.
-  const handleDeleteConversation = async (e, conversation) => {
-    e.stopPropagation(); // don't trigger the row's "switch to this convo" click
-    e.preventDefault();
+  // Optimistic delete: drop from Redux first so the row disappears instantly,
+  // then restore by refetching if the server rejects it.
+  const handleDeleteConversation = async (event, conversation) => {
+    event.stopPropagation();
+    event.preventDefault();
     const label = conversation.title || "this chat";
-    if (!window.confirm(`Delete “${label}”? This cannot be undone.`)) return;
+    const ok = await confirm({
+      title: "Delete conversation?",
+      body: `“${label}” and its messages will be removed permanently.`,
+      confirmLabel: "Delete",
+      tone: "danger",
+    });
+    if (!ok) return;
 
-    // Optimistic remove
     dispatch(removeConversation(conversation._id));
     try {
       await api.delete(`/chat/conversations/${conversation._id}`);
+      toast.success("Conversation deleted");
     } catch (err) {
       console.error("delete conversation failed:", err.response?.data || err.message);
-      alert(`Delete failed: ${err.response?.data?.message || err.message}`);
-      // Restore on failure by re-fetching the list (simpler than caching
-      // the removed conversation locally and reinserting at the right spot)
+      toast.error("Delete failed", err.response?.data?.message || err.message);
       try {
         const r = await api.get("/chat/conversations");
         dispatch(setConversations(r.data.conversations));
       } catch {
-        /* if refetch also fails, the sidebar will re-hydrate on next page load */
+        /* sidebar re-hydrates on next page load */
       }
     }
   };
 
-  // Delete a build session. Same optimistic + refetch-on-failure pattern as
-  // handleDeleteConversation, adapted for /chat/builds.
-  const handleDeleteBuild = async (e, build) => {
-    e.stopPropagation();
-    e.preventDefault();
+  const handleDeleteBuild = async (event, build) => {
+    event.stopPropagation();
+    event.preventDefault();
     const label = build.title || "this build";
-    if (!window.confirm(`Delete “${label}”? This cannot be undone.`)) return;
+    const ok = await confirm({
+      title: "Delete build?",
+      body: `“${label}” and its generated files will be removed permanently.`,
+      confirmLabel: "Delete",
+      tone: "danger",
+    });
+    if (!ok) return;
 
     dispatch(removeBuild(build._id));
     try {
       await api.delete(`/chat/builds/${build._id}`);
+      toast.success("Build deleted");
     } catch (err) {
       console.error("delete build failed:", err.response?.data || err.message);
-      alert(`Delete failed: ${err.response?.data?.message || err.message}`);
+      toast.error("Delete failed", err.response?.data?.message || err.message);
       try {
         const r = await api.get("/chat/builds");
         dispatch(setBuilds(r.data.builds || []));
-      } catch {}
+      } catch {
+        /* ignored */
+      }
     }
   };
 
   const handleSend = async () => {
     if (!input.trim() || !activeId) return;
     const content = input.trim();
-    // If a file was uploaded, route to the matching analyzer agent
+    // If a file was uploaded, route to the matching analyzer agent.
     const upload = attachedFile?.fileName ? attachedFile : null;
     const agent = upload ? (upload.fileType === "pdf" ? "pdf-rag" : "image-analyzer") : selectedAgent.toLowerCase();
     setInput("");
     clearAttachedFile();
     setSending(true);
+    const body = {
+      prompt: content,
+      conversationId: activeId,
+      agent,
+      ...(upload ? { fileName: upload.fileName, fileType: upload.fileType } : {}),
+    };
+    if (agent === "local" && selectedLocalModel !== "auto") body.model = selectedLocalModel;
     try {
-      const agentRes = await api.post("/agent/run", { prompt: content, conversationId: activeId, agent, ...(upload ? { fileName: upload.fileName, fileType: upload.fileType } : {}) });
-      const realContent = agentRes.data.aiResponse || "No response";
+      const agentRes = await api.post("/agent/run", body);
+      const realContent = requireReply(agentRes.data);
       const artifacts = agentRes.data.artifacts || [];
       const userMsg = { _id: `u-${Date.now()}`, role: "user", content, createdAt: new Date().toISOString() };
-      const assistantMsg = { _id: `a-${Date.now() + 1}`, role: "assistant", content: realContent, artifacts, createdAt: new Date().toISOString() };
+      const assistantMsg = {
+        _id: `a-${Date.now() + 1}`,
+        role: "assistant",
+        content: realContent,
+        artifacts,
+        createdAt: new Date().toISOString(),
+      };
       dispatch(addMessages({ conversationId: activeId, userMsg, assistantMsg }));
+      // This turn succeeded, so an earlier failure for this thread is stale.
+      dispatch(clearError(activeId));
       const activeConv = conversations.find((c) => c._id === activeId);
       if (activeConv?.title === "New chat") {
         dispatch(updateConversationTitle({ id: activeId, title: content.slice(0, 50) }));
       }
     } catch (e) {
       console.error("agent error:", e);
-      // Surface the server's message (rate limit, auth, upstream failure) instead
-      // of a generic "agent unavailable" — users need to know when to retry.
-      const serverMsg = e.response?.data?.message;
-      const status = e.response?.status;
-      const resetIn = e.response?.data?.resetIn;
-      let text = serverMsg || "Error: agent unavailable. Check console.";
-      if (status === 429 && resetIn) text = `${serverMsg} (wait ${resetIn}s)`;
-      const userMsg = { _id: `u-${Date.now()}`, role: "user", content };
-      const assistantMsg = { _id: `a-${Date.now() + 1}`, role: "assistant", content: text };
-      dispatch(addMessages({ conversationId: activeId, userMsg, assistantMsg }));
+      // Keep the user's message on screen. The agent stores it before it runs,
+      // so for a model failure it already exists in the transcript; for a
+      // request refused before that (400/403/413/429) it was never stored, so
+      // the bubble is local only. The reply is never shown as an assistant
+      // answer. `status` is kept because a rate-limited retry must store the
+      // prompt the first refusal skipped.
+      const info = describeAgentError(e);
+      dispatch(addMessages({
+        conversationId: activeId,
+        userMsg: { _id: `u-${Date.now()}`, role: "user", content, createdAt: new Date().toISOString() },
+      }));
+      dispatch(setError({
+        conversationId: activeId,
+        error: {
+          text: info.text,
+          retryable: info.retryable,
+          code: info.code,
+          status: info.status,
+          stored: info.stored,
+          prompt: content,
+          agent,
+          model: body.model,
+          fileName: body.fileName,
+          fileType: body.fileType,
+        },
+      }));
+      toast.error("Request failed", info.text);
     } finally {
       setSending(false);
     }
   };
 
+  const handleRetry = async () => {
+    const error = errors[activeId];
+    if (!error) return;
+    setSending(true);
+    try {
+      // `/agent/run` stores the prompt unless `retry: true`. Skip the write
+      // if any earlier attempt already stored it.
+      const res = await api.post("/agent/run", {
+        prompt: error.prompt,
+        conversationId: activeId,
+        agent: error.agent,
+        ...(error.model ? { model: error.model } : {}),
+        ...(error.fileName ? { fileName: error.fileName, fileType: error.fileType } : {}),
+        ...(error.stored ? { retry: true } : {}),
+      });
+      const assistantMsg = {
+        _id: `a-${Date.now()}`,
+        role: "assistant",
+        content: requireReply(res.data),
+        artifacts: res.data.artifacts || [],
+        createdAt: new Date().toISOString(),
+      };
+      dispatch(addMessages({ conversationId: activeId, assistantMsg }));
+      dispatch(clearError(activeId));
+      const messages = await api.get(`/chat/conversations/${activeId}/messages`).catch(() => null);
+      if (messages?.data?.messages) {
+        dispatch(setMessages({ conversationId: activeId, messages: messages.data.messages }));
+      }
+    } catch (e) {
+      const info = describeAgentError(e);
+      dispatch(setError({
+        conversationId: activeId,
+        error: { ...error, text: info.text, retryable: info.retryable, code: info.code, status: info.status, stored: error.stored || info.stored },
+      }));
+      toast.error("Retry failed", info.text);
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleUpload = async (event) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    const meta = { name: file.name, file, size: file.size, type: file.type };
+    setAttachedFile({ ...meta, uploading: true });
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      const res = await api.post("/agent/upload", form);
+      const { fileName, fileType } = res.data;
+      setAttachedFile({ ...meta, fileName, fileType });
+      // Chip shows the file, so only seed a prompt when the box is empty.
+      setInput((prev) => prev || (fileType === "pdf" ? "Summarize this PDF" : "Describe this image"));
+    } catch (err) {
+      console.error("upload failed:", err.response?.data || err.message);
+      toast.error("Upload failed", err.response?.data?.message || err.message);
+      clearAttachedFile();
+    }
+  };
+
+  const handleDownloadPdf = async (message) => {
+    const s3Match =
+      message.content.match(/https:\/\/[^\s]+\.pdf[^\s]*/i) || message.content.match(/https:\/\/mock-s3[^\s]*/i);
+    const s3Url = s3Match ? s3Match[0] : null;
+
+    if (s3Url && s3Url.includes("s3.amazonaws.com")) {
+      window.open(s3Url, "_blank");
+      try {
+        const res = await fetch(s3Url);
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = s3Url.split("/").pop().split("?")[0];
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        return;
+      } catch {
+        /* fall through to local generation */
+      }
+    }
+
+    try {
+      const { PDFDocument, StandardFonts, rgb } = await import("pdf-lib");
+      const pdfDoc = await PDFDocument.create();
+      let page = pdfDoc.addPage([595, 842]);
+      const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
+      const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+      const sanitized = message.content.replace(/[^\x00-\x7F]/g, "");
+      const lines = sanitized.split("\n");
+      let y = 750;
+      page.drawText("Nexus AI — PDF", { x: 50, y, size: 14, font: fontBold, color: rgb(0.2, 0.2, 0.8) });
+      y -= 20;
+      page.drawText("Generated by Nexus AI", { x: 50, y, size: 8, font, color: rgb(0.5, 0.5, 0.5) });
+      y -= 20;
+      for (const line of lines) {
+        if (y < 30) {
+          page = pdfDoc.addPage([595, 842]);
+          y = 780;
+        }
+        try {
+          page.drawText(line.slice(0, 90), { x: 50, y, size: 8, font, color: rgb(0, 0, 0) });
+        } catch {
+          /* skip unencodable glyph */
+        }
+        y -= 10;
+      }
+      const bytes = await pdfDoc.save();
+      const blob = new Blob([bytes], { type: "application/pdf" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "Nexus-AI.pdf";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      console.error("PDF gen failed:", err);
+      toast.error("PDF generation failed", err.message);
+    }
+  };
+
+  const isChats = view === "chats";
+  const modelLabel =
+    selectedAgent === "local" && selectedLocalModel !== "auto"
+      ? shortModel(selectedLocalModel)
+      : "auto · best fit";
+  const canSend = !!input.trim() && !sending;
+
   return (
-    <div className="flex h-full bg-black text-white">
-      {/* Mobile backdrop — tap outside to close the drawer */}
-      {mobileOpen && (
+    <div className="flex h-full min-h-0">
+      {sidebarOpen && (
         <div
-          onClick={() => setMobileOpen(false)}
+          onClick={() => onSidebarOpenChange?.(false)}
           aria-hidden="true"
-          className="fixed inset-0 z-30 bg-black/60 backdrop-blur-sm lg:hidden"
+          className="fixed inset-0 top-14 z-30 bg-black/55 backdrop-blur-[2px] lg:hidden"
         />
       )}
 
-      {/* Sidebar — indigo style, Hour 8: slides in as a drawer under lg */}
-      <div
-        className={`w-[280px] bg-zinc-900 border-r border-zinc-800 flex flex-col fixed inset-y-0 left-0 z-40 transition-transform duration-200 lg:static lg:z-auto lg:translate-x-0 ${
-          mobileOpen ? "translate-x-0" : "-translate-x-full"
-        }`}
+      {/* ── sidebar ── */}
+      <aside
+        aria-label="Workspace"
+        className={cx(
+          "fixed bottom-0 left-0 top-14 z-40 flex w-[288px] flex-col border-r border-line bg-elev transition-transform duration-200 ease-out lg:static lg:z-auto lg:translate-x-0",
+          sidebarOpen ? "translate-x-0 shadow-float" : "-translate-x-full"
+        )}
       >
-        <div className="p-3 flex items-center justify-between">
-          <span className="font-bold text-white">AgenticOS</span>
-          <div className="flex items-center gap-1">
-            {view === "chats" && (
-              <button
-                onClick={handleNewChat}
-                title="New chat"
-                className="p-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-white transition"
-              >
-                <FiPlus size={16} />
-              </button>
-            )}
+        <div className="flex flex-col gap-2.5 px-3 pb-2.5 pt-3.5">
+          {isChats ? (
             <button
-              onClick={() => setMobileOpen(false)}
-              aria-label="Close sidebar"
-              title="Close sidebar"
-              className="lg:hidden flex items-center justify-center w-7 h-7 rounded-lg text-slate-500 hover:text-slate-200 hover:bg-white/[0.05] transition-colors duration-150 bg-transparent border-none cursor-pointer"
+              type="button"
+              onClick={handleNewChat}
+              className="flex h-[38px] items-center justify-center gap-2 rounded-[10px] bg-brass text-[13px] font-semibold text-brass-ink shadow-[0_1px_0_rgba(255,255,255,.18)_inset,0_8px_18px_-12px_var(--accent)] transition-colors hover:bg-brass-hover active:translate-y-px"
             >
-              <FiX size={16} />
+              <HiOutlinePlus className="h-4 w-4" aria-hidden="true" />
+              New chat
             </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                dispatch(setActiveBuildId(null));
+                onSidebarOpenChange?.(false);
+              }}
+              className="flex h-[38px] items-center justify-center gap-2 rounded-[10px] bg-brass text-[13px] font-semibold text-brass-ink shadow-[0_1px_0_rgba(255,255,255,.18)_inset,0_8px_18px_-12px_var(--accent)] transition-colors hover:bg-brass-hover active:translate-y-px"
+            >
+              <HiOutlinePlus className="h-4 w-4" aria-hidden="true" />
+              New build
+            </button>
+          )}
+
+          <div className="grid grid-cols-2 gap-0.5 rounded-[10px] border border-line bg-surface2 p-[3px]">
+            {[
+              { id: "chats", label: "Chats", icon: HiOutlineChatBubbleLeftRight },
+              { id: "build", label: "Build", icon: HiOutlineCodeBracketSquare },
+            ].map((item) => {
+              const Icon = item.icon;
+              const active = view === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => {
+                    dispatch(setView(item.id));
+                    onSidebarOpenChange?.(false);
+                  }}
+                  className={cx(
+                    "flex h-[27px] items-center justify-center gap-1.5 rounded-[7px] text-[12px] font-medium transition-colors",
+                    active
+                      ? "border border-line bg-surface text-ink shadow-[0_1px_2px_rgba(0,0,0,.18)]"
+                      : "border border-transparent text-muted hover:text-ink"
+                  )}
+                >
+                  <Icon className={cx("h-3.5 w-3.5", active && "text-brass")} aria-hidden="true" />
+                  {item.label}
+                </button>
+              );
+            })}
           </div>
         </div>
 
-        {/* Menu bar — view switcher. Each tab persists via Redux so switching
-            back doesn't reset state, and mobile closes the drawer after tap. */}
-        <div className="px-2.5 pb-2 flex items-center gap-1">
-          {[
-            { id: "chats", label: "Chats", icon: FiMessageSquare },
-            { id: "build", label: "Build", icon: FiCpu },
-          ].map((v) => {
-            const Icon = v.icon;
-            const isActive = view === v.id;
-            return (
-              <button
-                key={v.id}
-                onClick={() => {
-                  dispatch(setView(v.id));
-                  setMobileOpen(false);
-                }}
-                className={`flex-1 flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border transition-colors duration-150 cursor-pointer ${
-                  isActive
-                    ? "bg-indigo-600 border-indigo-500 text-white"
-                    : "bg-transparent border-white/5 text-slate-400 hover:bg-white/[0.05] hover:text-slate-200"
-                }`}
-              >
-                <Icon size={13} /> {v.label}
-              </button>
-            );
-          })}
-        </div>
-
-        {view === "chats" && (
-          <>
-            <div className="px-3 pb-2">
-              <button
-                onClick={handleNewChat}
-                className="w-full py-2.5 rounded-xl bg-indigo-600 text-white font-semibold hover:bg-indigo-500 transition flex items-center justify-center gap-2"
-              >
-                <FiPlus size={16} /> New chat
-              </button>
-            </div>
-
-            {conversations.length === 0 ? (
-              <div className="px-5 pt-4 pb-1.5 text-[10.5px] font-semibold uppercase tracking-widest text-slate-600">
-                No recent conversations
-              </div>
-            ) : (
-              <div className="px-5 pt-4 pb-1.5 text-[10.5px] font-semibold uppercase tracking-widest text-slate-600">Recent</div>
-            )}
-
-            <div className="flex-1 overflow-y-auto px-2.5 pb-2 space-y-0.5" style={{ scrollbarWidth: "none" }}>
-              {conversations.map((c) => {
-                const isActive = activeId === c._id;
-                // Row is a div, not a button, so we can nest the delete button
-                // inside it without invalid HTML (button-in-button) and without
-                // click bubbling from the delete icon triggering the row's onClick.
-                const activate = () => {
-                  dispatch(setActiveId(c._id));
-                  setMobileOpen(false);
-                };
-                return (
-                  <div
-                    key={c._id}
-                    onClick={activate}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        activate();
-                      }
-                    }}
-                    role="button"
-                    tabIndex={0}
-                    className={`group w-full flex items-center gap-2.5 px-3 py-2.5 rounded-[10px] border text-left transition-colors duration-150 cursor-pointer ${
-                      isActive ? "bg-indigo-600 border-indigo-500 text-white" : "bg-transparent border-transparent text-zinc-400 hover:bg-zinc-800 hover:text-white"
-                    }`}
-                  >
-                    <div
-                      className={`flex items-center justify-center shrink-0 w-7 h-7 rounded-lg transition-colors ${isActive ? "bg-white text-indigo-600" : "bg-zinc-800 text-zinc-400"}`}
-                    >
-                      <FiMessageSquare size={13} />
-                    </div>
-                    <span className="text-[13px] truncate flex-1">{c.title || "New chat"}</span>
-                    <button
-                      onClick={(e) => handleDeleteConversation(e, c)}
-                      aria-label={`Delete conversation: ${c.title || "New chat"}`}
-                      title="Delete conversation"
-                      className={`shrink-0 w-6 h-6 rounded flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity duration-150 border-none bg-transparent cursor-pointer ${
-                        isActive ? "text-white/70 hover:text-white hover:bg-white/10" : "text-zinc-500 hover:text-red-400 hover:bg-white/[0.08]"
-                      }`}
-                    >
-                      <FiTrash2 size={13} />
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          </>
-        )}
-
-        {view === "build" && (
-          <>
-            <div className="px-3 pb-2">
-              <button
-                onClick={() => {
-                  dispatch(setActiveBuildId(null));
-                  setMobileOpen(false);
-                }}
-                className="w-full py-2.5 rounded-xl bg-indigo-600 text-white font-semibold hover:bg-indigo-500 transition flex items-center justify-center gap-2"
-              >
-                <FiPlus size={16} /> New build
-              </button>
-            </div>
-
-            {builds.length === 0 ? (
-              <div className="px-5 pt-4 pb-1.5 text-[10.5px] font-semibold uppercase tracking-widest text-slate-600">
-                No saved builds
-              </div>
-            ) : (
-              <div className="px-5 pt-4 pb-1.5 text-[10.5px] font-semibold uppercase tracking-widest text-slate-600">Recent builds</div>
-            )}
-
-            <div className="flex-1 overflow-y-auto px-2.5 pb-2 space-y-0.5" style={{ scrollbarWidth: "none" }}>
-              {builds.map((b) => {
-                const isActive = activeBuildId === b._id;
-                const activate = () => {
-                  dispatch(setActiveBuildId(b._id));
-                  setMobileOpen(false);
-                };
-                return (
-                  <div
-                    key={b._id}
-                    onClick={activate}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        activate();
-                      }
-                    }}
-                    role="button"
-                    tabIndex={0}
-                    className={`group w-full flex items-center gap-2.5 px-3 py-2.5 rounded-[10px] border text-left transition-colors duration-150 cursor-pointer ${
-                      isActive ? "bg-indigo-600 border-indigo-500 text-white" : "bg-transparent border-transparent text-zinc-400 hover:bg-zinc-800 hover:text-white"
-                    }`}
-                  >
-                    <div
-                      className={`flex items-center justify-center shrink-0 w-7 h-7 rounded-lg transition-colors ${isActive ? "bg-white text-indigo-600" : "bg-zinc-800 text-zinc-400"}`}
-                    >
-                      <FiCpu size={13} />
-                    </div>
-                    <span className="text-[13px] truncate flex-1">{b.title || "Untitled build"}</span>
-                    <button
-                      onClick={(e) => handleDeleteBuild(e, b)}
-                      aria-label={`Delete build: ${b.title || "Untitled"}`}
-                      title="Delete build"
-                      className={`shrink-0 w-6 h-6 rounded flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity duration-150 border-none bg-transparent cursor-pointer ${
-                        isActive ? "text-white/70 hover:text-white hover:bg-white/10" : "text-zinc-500 hover:text-red-400 hover:bg-white/[0.08]"
-                      }`}
-                    >
-                      <FiTrash2 size={13} />
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          </>
-        )}
-
-        <div className="mx-2.5 h-px bg-white/5" />
-        <div className="px-3.5 py-3.5">
-          {user ? (
-            <div className="flex items-center gap-2.5">
-              {user.avatar ? (
-                <img src={user.avatar} alt="avatar" className="w-8 h-8 rounded-full" />
+        <div className="scroll-none min-h-0 flex-1 overflow-y-auto px-2 pb-2.5">
+          {isChats ? (
+            <>
+              <SideLabel text="Recent" count={conversations.length} />
+              {conversations.length === 0 ? (
+                <p className="px-2.5 pb-2 pt-1 text-[11.5px] leading-relaxed text-subtle">
+                  No conversations yet. Start one above.
+                </p>
               ) : (
-                <div className="w-8 h-8 rounded-full bg-indigo-600 flex items-center justify-center text-white text-sm font-bold">
-                  {(user.name || user.email || "U")[0].toUpperCase()}
-                </div>
+                conversations.map((c) => (
+                  <SideRow
+                    key={c._id}
+                    icon={HiOutlineChatBubbleLeftRight}
+                    title={c.title || "New chat"}
+                    active={activeId === c._id}
+                    onActivate={() => {
+                      dispatch(setActiveId(c._id));
+                      onSidebarOpenChange?.(false);
+                    }}
+                    onDelete={(event) => handleDeleteConversation(event, c)}
+                    deleteLabel={`Delete conversation: ${c.title || "New chat"}`}
+                  />
+                ))
               )}
-              <div className="flex-1 min-w-0">
-                <p className="text-sm font-medium text-white truncate">{user.name || user.email}</p>
-                <p className="text-xs text-zinc-500 truncate">{user.email}</p>
-              </div>
-            </div>
+
+              {builds.length > 0 && (
+                <>
+                  <SideLabel text="Builds" count={builds.length} className="mt-1" />
+                  {builds.map((b) => (
+                    <SideRow
+                      key={b._id}
+                      icon={HiOutlineCodeBracketSquare}
+                      title={b.title || "Untitled build"}
+                      active={activeBuildId === b._id}
+                      onActivate={() => {
+                        dispatch(setActiveBuildId(b._id));
+                        onSidebarOpenChange?.(false);
+                      }}
+                      onDelete={(event) => handleDeleteBuild(event, b)}
+                      deleteLabel={`Delete build: ${b.title || "Untitled"}`}
+                    />
+                  ))}
+                </>
+              )}
+            </>
           ) : (
-            <p className="text-xs text-zinc-600 text-center">Not logged in</p>
+            <>
+              <SideLabel text="Recent builds" count={builds.length} />
+              {builds.length === 0 ? (
+                <p className="px-2.5 pb-2 pt-1 text-[11.5px] leading-relaxed text-subtle">
+                  No saved builds. Describe a site and generate one below.
+                </p>
+              ) : (
+                builds.map((b) => (
+                  <SideRow
+                    key={b._id}
+                    icon={HiOutlineCodeBracketSquare}
+                    title={b.title || "Untitled build"}
+                    active={activeBuildId === b._id}
+                    onActivate={() => {
+                      dispatch(setActiveBuildId(b._id));
+                      onSidebarOpenChange?.(false);
+                    }}
+                    onDelete={(event) => handleDeleteBuild(event, b)}
+                    deleteLabel={`Delete build: ${b.title || "Untitled"}`}
+                  />
+                ))
+              )}
+            </>
           )}
         </div>
-      </div>
 
-      {/* Main — MessageList + ChatInput */}
-      <div className="flex-1 flex flex-col bg-zinc-950 min-w-0">
-        {/* Mobile top bar — hamburger opens the sidebar drawer */}
-        <div className="lg:hidden flex items-center gap-2 px-3 py-2 border-b border-white/5 shrink-0">
-          <button
-            onClick={() => setMobileOpen(true)}
-            aria-label="Open sidebar"
-            title="Open sidebar"
-            className="flex items-center justify-center w-7 h-7 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] transition-colors duration-150 bg-transparent border-none cursor-pointer"
-          >
-            <FiMenu size={16} />
-          </button>
-          <span className="text-xs font-semibold text-slate-400 truncate">AgenticOS</span>
+        <div className="border-t border-line p-2.5">
+          <div className="flex items-center gap-2.5 rounded-[10px] p-1.5 transition-colors hover:bg-surface2">
+            <Avatar user={user} size={30} />
+            <div className="min-w-0 flex-1 leading-tight">
+              <p className="truncate text-[12.5px] font-medium text-ink">{user?.name || user?.email || "Signed in"}</p>
+              <p className="truncate text-[11px] text-subtle">{user?.email}</p>
+            </div>
+            <IconButton label="Log out" size="sm" tone="danger" onClick={onLogout}>
+              <HiOutlineArrowRightStartOnRectangle className="h-4 w-4" />
+            </IconButton>
+          </div>
         </div>
+      </aside>
+
+      {/* ── main ── */}
+      <main className="relative flex min-h-0 min-w-0 flex-1 flex-col">
         {view === "build" ? (
           <BuildView />
-        ) : !activeId ? (
-          <div className="flex-1 flex items-center justify-center text-zinc-500">
-            <div className="text-center">
-              <p className="text-lg">Select or create a conversation</p>
-              <p className="text-xs mt-1 text-zinc-600">Messages are stored per conversation — like ChatGPT</p>
-            </div>
-          </div>
         ) : (
           <>
-            <div className="flex-1 overflow-y-auto p-6 space-y-5" style={{ scrollbarWidth: "none" }}>
-              {activeMessages.length === 0 && !sending ? (
-                <div className="h-full flex flex-col items-center justify-center gap-4 text-center">
-                  <h1 className="text-2xl font-bold tracking-tight text-white">Cortex AI</h1>
-                  <p className="text-[13px] text-slate-600 max-w-[260px] leading-relaxed">How can I help you? Ask me anything — code, ideas, explanations, or just a question.</p>
-                  <div className="flex flex-wrap items-center justify-center gap-2 mt-2">
-                    {["Write a Netflix clone", "Explain Redis", "Build a dashboard"].map((t) => (
+            <div className="relative z-[6] flex h-[53px] shrink-0 items-center border-b border-line bg-bg px-4">
+              <div className="mx-auto flex w-full max-w-thread items-center gap-3">
+                <h1 className="min-w-0 truncate text-[13.5px] font-medium tracking-[-0.005em] text-ink">
+                  {activeConversation?.title || "New chat"}
+                </h1>
+                <span className="hidden items-center gap-1.5 rounded-md border border-line bg-surface px-2 py-[3px] text-[10.5px] text-muted sm:inline-flex">
+                  <Dot tone={sending ? "warn" : "ok"} />
+                  <span className="mono">{selectedAgent === "auto" ? "auto routing" : selectedAgent}</span>
+                </span>
+                <span className="hidden items-center rounded-md border border-line bg-surface px-2 py-[3px] text-[10.5px] text-muted md:inline-flex">
+                  <span className="mono">20-turn memory</span>
+                </span>
+                <div className="flex-1" />
+                {activeId && (
+                  <IconButton
+                    label="Delete this conversation"
+                    size="sm"
+                    tone="danger"
+                    onClick={(event) => {
+                      const conv = conversations.find((c) => c._id === activeId);
+                      if (conv) handleDeleteConversation(event, conv);
+                    }}
+                  >
+                    <HiOutlineEllipsisHorizontal className="h-4 w-4" />
+                  </IconButton>
+                )}
+              </div>
+            </div>
+
+            <div
+              ref={threadRef}
+              className="scroll-none min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4 pb-[210px] pt-6 sm:px-6"
+            >
+              {!activeId ? (
+                <div className="mx-auto flex h-full max-w-thread items-center justify-center">
+                  <div className="flex max-w-sm flex-col items-center gap-3 text-center">
+                    <Mark size={38} />
+                    <h2 className="font-display text-[30px] leading-none text-ink">Nothing open yet</h2>
+                    <p className="text-[13px] leading-relaxed text-muted">
+                      Pick a thread in the sidebar, or start a fresh one.
+                    </p>
+                    <Button variant="primary" icon={HiOutlinePlus} className="mt-1" onClick={handleNewChat}>
+                      New chat
+                    </Button>
+                  </div>
+                </div>
+              ) : activeMessages.length === 0 && !sending ? (
+                <>
+                  {errorPanel()}
+                  <div className="mx-auto flex h-full max-w-thread flex-col items-center justify-center py-10 text-center">
+                  <Mark size={40} />
+                  <h2 className="mt-5 font-display text-[clamp(2rem,4vw,2.6rem)] leading-none tracking-[-0.015em] text-ink">
+                    What should we think about?
+                  </h2>
+                  <p className="mt-3 max-w-sm text-[13px] leading-relaxed text-muted">
+                    Ask for code, a summary, a deck, an image — or take one of these.
+                  </p>
+                  <div className="mt-7 grid w-full max-w-lg gap-2 sm:grid-cols-3">
+                    {SUGGESTIONS.map((s) => (
                       <button
-                        key={t}
-                        onClick={() => setInput(t)}
-                        className="text-xs text-slate-400 bg-white/[0.04] border border-white/7 px-3 py-1.5 rounded-full hover:bg-white/[0.08] hover:text-slate-200 transition-colors cursor-pointer"
+                        key={s.text}
+                        type="button"
+                        onClick={() => setInput(s.text)}
+                        className="group rounded-xl border border-line bg-surface px-3 py-3 text-left transition-colors duration-150 hover:border-line-strong hover:bg-surface2"
                       >
-                        {t}
+                        <span className="micro text-[9.5px]">{s.label}</span>
+                        <span className="mt-1 block text-[12px] leading-snug text-muted group-hover:text-ink">
+                          {s.text}
+                        </span>
                       </button>
                     ))}
                   </div>
                 </div>
+                </>
               ) : (
-                activeMessages.map((m) => {
-                  const isPdf = m.role === "assistant" && /pdf/i.test(m.content);
-                  const s3Match = m.content.match(/https:\/\/[^\s]+\.pdf[^\s]*/i) || m.content.match(/https:\/\/mock-s3[^\s]*/i);
-                  const s3Url = s3Match ? s3Match[0] : null;
-                  const downloadPdf = async (e) => {
-                    e?.preventDefault();
-                    e?.stopPropagation();
-                    console.log("Download PDF clicked, s3Url:", s3Url);
-                    if (s3Url && s3Url.includes("s3.amazonaws.com")) {
-                      // Real S3 presigned URL — open directly
-                      window.open(s3Url, "_blank");
-                      // Also trigger download
-                      try {
-                        const res = await fetch(s3Url);
-                        const blob = await res.blob();
-                        const url = URL.createObjectURL(blob);
-                        const a = document.createElement("a");
-                        a.href = url;
-                        a.download = s3Url.split("/").pop().split("?")[0];
-                        document.body.appendChild(a);
-                        a.click();
-                        a.remove();
-                        setTimeout(() => URL.revokeObjectURL(url), 1000);
-                        return;
-                      } catch {}
+                <div className="mx-auto flex max-w-thread flex-col gap-7">
+                  {activeMessages.map((m) => {
+                    const pdfLike = m.role === "assistant" && /pdf/i.test(m.content);
+                    const artifact = m.artifacts?.[0];
+                    if (m.role === "user") {
+                      return (
+                        <div
+                          key={m._id}
+                          className="rise flex max-w-[min(88%,560px)] flex-col items-end gap-1.5 self-end"
+                        >
+                          <div className="whitespace-pre-wrap rounded-[15px_15px_5px_15px] border border-line-strong bg-surface2 px-3.5 py-2.5 text-[14.5px] leading-relaxed text-ink shadow-[0_1px_0_rgba(255,255,255,.02)_inset]">
+                            {m.content}
+                          </div>
+                          <time className="mono text-[10.5px] text-subtle">{timeOf(m.createdAt)}</time>
+                        </div>
+                      );
                     }
-                    // Fallback: generate PDF locally from markdown (handle long content with multi-pages)
-                    try {
-                      const { PDFDocument, StandardFonts, rgb } = await import("pdf-lib");
-                      const pdfDoc = await PDFDocument.create();
-                      let page = pdfDoc.addPage([595, 842]);
-                      const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
-                      const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
-                      const sanitized = m.content.replace(/[^\x00-\x7F]/g, "");
-                      const lines = sanitized.split("\n");
-                      let y = 750;
-                      page.drawText("Cortex AI — PDF", { x: 50, y, size: 14, font: fontBold, color: rgb(0.2,0.2,0.8) });
-                      y -= 20;
-                      page.drawText("Generated by AgenticOS", { x: 50, y, size: 8, font, color: rgb(0.5,0.5,0.5) });
-                      y -= 20;
-                      for (const line of lines) {
-                        if (y < 30) {
-                          page = pdfDoc.addPage([595, 842]);
-                          y = 780;
-                        }
-                        try {
-                          page.drawText(line.slice(0, 90), { x: 50, y, size: 8, font, color: rgb(0,0,0) });
-                        } catch {}
-                        y -= 10;
-                      }
-                      const bytes = await pdfDoc.save();
-                      const blob = new Blob([bytes], { type: "application/pdf" });
-                      const url = URL.createObjectURL(blob);
-                      const a = document.createElement("a");
-                      a.href = url;
-                      a.download = "AgenticOS.pdf";
-                      document.body.appendChild(a);
-                      a.click();
-                      a.remove();
-                      setTimeout(() => URL.revokeObjectURL(url), 1000);
-                    } catch (err) {
-                      console.error("PDF gen failed:", err);
-                      alert("PDF generation failed: " + err.message);
-                    }
-                  };
-                  return (
-                    <div key={m._id} className={m.role === "user" ? "ml-auto max-w-[80%]" : "mr-auto max-w-[85%]"}>
-                        <div className={`rounded-2xl px-4 py-3 text-sm leading-relaxed ${m.role === "user" ? "bg-indigo-600 text-white whitespace-pre-wrap" : "bg-zinc-800 text-white"}`}>
-                        {m.role === "user" ? (
-                          m.content
-                        ) : (
-                          <div className="prose prose-invert prose-sm max-w-none prose-p:my-1 prose-headings:my-2 prose-table:border prose-table:border-zinc-700 prose-th:bg-zinc-900 prose-th:p-2 prose-th:text-left prose-td:p-2 prose-tr:border-b prose-tr:border-zinc-800 prose-strong:text-white">
+                    return (
+                      <div key={m._id} className="rise flex gap-3">
+                        <Mark size={27} />
+                        <div className="min-w-0 flex-1">
+                          <div className="mb-1.5 flex flex-wrap items-center gap-2">
+                            <b className="text-[12.5px] font-semibold tracking-[-0.005em] text-ink">Nexus</b>
+                            {artifact?.modelUsed && (
+                              <span className="rounded border border-line px-1.5 py-px text-[9.5px] uppercase tracking-[0.08em] text-subtle">
+                                {artifact.modelUsed}
+                              </span>
+                            )}
+                            <time className="mono text-[10.5px] text-subtle">{timeOf(m.createdAt)}</time>
+                          </div>
+                          <div className="prose-cortex">
                             <ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown>
                           </div>
-                        )}
+                          {!m.artifacts?.length && <CodePreview content={m.content} />}
+                          {artifact && <ArtifactPanel artifact={artifact} />}
+                          {pdfLike && (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              icon={HiOutlineArrowDownTray}
+                              className="mt-3"
+                              onClick={() => handleDownloadPdf(m)}
+                            >
+                              Download PDF
+                            </Button>
+                          )}
+                        </div>
                       </div>
-                      {m.role === "assistant" && !m.artifacts?.length && <CodePreview content={m.content} />}
-                      {m.artifacts?.length > 0 && <ArtifactPanel artifact={m.artifacts[0]} />}
-                      {isPdf && (
-                        <button onClick={downloadPdf} className="mt-2 text-xs px-3 py-1.5 rounded-full bg-indigo-600 text-white hover:bg-indigo-500">
-                          Download PDF
-                        </button>
+                    );
+                  })}
+
+                  {errorPanel()}
+                </div>
+              )}
+
+              {sending && (
+                <div className="mx-auto mt-7 flex max-w-thread gap-3">
+                  <Mark size={27} />
+                  <div className="pt-1">
+                    <LoadingAnimation />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* ── composer ── */}
+            <div
+              className="pointer-events-none absolute inset-x-0 bottom-0 z-[5] px-4 pb-3 pt-[58px] sm:px-6"
+              style={{
+                background:
+                  "linear-gradient(to bottom, transparent 0, color-mix(in srgb, var(--bg) 72%, transparent) 24px, var(--bg) 58px)",
+              }}
+            >
+              <div className="pointer-events-auto mx-auto max-w-thread">
+                <div
+                  className="scroll-none mb-2 flex items-center gap-1 overflow-x-auto px-0.5 pb-1"
+                  role="group"
+                  aria-label="Agent"
+                  style={{
+                    WebkitMaskImage: "linear-gradient(to right, #000 92%, transparent)",
+                    maskImage: "linear-gradient(to right, #000 92%, transparent)",
+                  }}
+                >
+                  {AGENTS.map((agent) => (
+                    <Pill
+                      key={agent.id}
+                      icon={agent.icon}
+                      active={selectedAgent === agent.id}
+                      onClick={() => setSelectedAgent(agent.id)}
+                    >
+                      {agent.label}
+                    </Pill>
+                  ))}
+                </div>
+
+                <form
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    handleSend();
+                  }}
+                  className="rounded-2xl border border-line-strong bg-surface px-3 pb-2 pt-2.5 shadow-float transition-colors focus-within:border-brass-line focus-within:ring-[3px] focus-within:ring-brass-soft"
+                >
+                  {attachedFile && (
+                    <div className="mb-2 flex items-center gap-2.5 rounded-lg border border-line bg-surface2 px-2.5 py-2">
+                      {attachedFile.type === "application/pdf" ||
+                      attachedFile.name?.toLowerCase().endsWith(".pdf") ? (
+                        <HiOutlineDocumentText className="h-5 w-5 shrink-0 text-danger" aria-hidden="true" />
+                      ) : previewUrl ? (
+                        <img
+                          src={previewUrl}
+                          alt={attachedFile.name}
+                          className="h-10 w-10 shrink-0 rounded-lg object-cover"
+                        />
+                      ) : (
+                        <HiOutlinePhoto className="h-5 w-5 shrink-0 text-brass" aria-hidden="true" />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-[12px] text-ink">{attachedFile.name}</p>
+                        <p className="mono text-[10px] text-subtle">
+                          {attachedFile.uploading
+                            ? "Uploading…"
+                            : `${Math.ceil((attachedFile.size || 0) / 1024)} KB`}
+                        </p>
+                      </div>
+                      <IconButton label="Remove attached file" size="sm" onClick={clearAttachedFile}>
+                        <HiOutlineXMark className="h-3.5 w-3.5" />
+                      </IconButton>
+                    </div>
+                  )}
+
+                  <textarea
+                    ref={textareaRef}
+                    value={input}
+                    onChange={(event) => setInput(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" && !event.shiftKey) {
+                        event.preventDefault();
+                        handleSend();
+                      }
+                    }}
+                    placeholder={
+                      activeId
+                        ? "Ask anything, or describe what to build…"
+                        : "Start a new chat to begin…"
+                    }
+                    aria-label="Message"
+                    rows={1}
+                    disabled={sending || !activeId}
+                    className="scroll-none block max-h-[140px] min-h-[26px] w-full resize-none bg-transparent px-0.5 pb-2 text-[14.5px] leading-relaxed text-ink outline-none placeholder:text-subtle disabled:opacity-60"
+                  />
+
+                  <div className="flex items-center gap-1">
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept=".pdf,image/*"
+                      className="hidden"
+                      onChange={handleUpload}
+                    />
+                    <IconButton label="Attach a PDF or image" size="md" onClick={() => fileInputRef.current?.click()}>
+                      <HiOutlinePaperClip className="h-4 w-4" />
+                    </IconButton>
+                    <IconButton
+                      label="Voice input"
+                      size="md"
+                      onClick={() => toast.info("Voice input isn't available yet", "Type your prompt for now.")}
+                    >
+                      <HiOutlineMicrophone className="h-4 w-4" />
+                    </IconButton>
+
+                    <div className="flex-1" />
+
+                    <div className="relative" ref={modelMenuRef}>
+                      <button
+                        type="button"
+                        disabled={selectedAgent !== "local" || localModels.length === 0}
+                        onClick={() => setModelMenuOpen((value) => !value)}
+                        title={
+                          selectedAgent === "local"
+                            ? "Choose the local model"
+                            : "Routing is automatic for this agent"
+                        }
+                        className="inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-[7px] border border-line bg-surface2 px-2 text-[10.5px] text-muted transition-colors hover:border-line-strong hover:text-ink disabled:cursor-default disabled:hover:border-line disabled:hover:text-muted"
+                      >
+                        <HiOutlineSparkles className="h-3 w-3 text-brass" aria-hidden="true" />
+                        <span className="mono max-w-[150px] truncate">{modelLabel}</span>
+                        {selectedAgent === "local" && localModels.length > 0 && (
+                          <HiOutlineChevronDown className="h-2.5 w-2.5" aria-hidden="true" />
+                        )}
+                      </button>
+
+                      {modelMenuOpen && (
+                        <div className="absolute bottom-[calc(100%+6px)] right-0 z-30 w-60 overflow-hidden rounded-xl border border-line bg-elev p-1 shadow-float">
+                          <p className="px-2.5 py-1.5 text-[9.5px] uppercase tracking-[0.12em] text-subtle">
+                            Local models
+                          </p>
+                          {[{ name: "auto", label: "Auto · Cookbook default" }, ...localModels].map((m) => {
+                            const value = m.name === "auto" ? "auto" : `local:${m.name}`;
+                            const active = selectedLocalModel === value;
+                            return (
+                              <button
+                                key={value}
+                                type="button"
+                                onClick={() => {
+                                  setSelectedLocalModel(value);
+                                  setModelMenuOpen(false);
+                                }}
+                                className={cx(
+                                  "flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11.5px] transition-colors",
+                                  active ? "bg-brass-soft text-brass" : "text-muted hover:bg-surface2 hover:text-ink"
+                                )}
+                              >
+                                <span className="mono min-w-0 flex-1 truncate">
+                                  {m.label || m.name}
+                                </span>
+                                {active && <Dot tone="ok" />}
+                              </button>
+                            );
+                          })}
+                        </div>
                       )}
                     </div>
-                  );
-                })
-              )}
-              {/* Multi-phase loader — shown until the agent responds */}
-              {sending && <LoadingAnimation />}
-            </div>
-            {/* Agent Selector — Hour 10 */}
-            <div className="px-3 pt-3 flex flex-wrap gap-2">
-              {agents.map((a) => {
-                const isActive = selectedAgent === a.level.toLowerCase() || selectedAgent === a.id;
-                const Icon = a.icon;
-                return (
-                  <button
-                    key={a.id}
-                    onClick={() => setSelectedAgent(a.level.toLowerCase())}
-                    className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-full text-xs font-medium border transition-all cursor-pointer flex-shrink-0 ${isActive ? "bg-gradient-to-br from-indigo-500 to-violet-700 text-white border-transparent shadow" : "bg-white/[0.04] text-slate-400 border-white/10 hover:bg-white/[0.08] hover:text-slate-200"}`}
-                  >
-                    <Icon size={14} className={isActive ? "text-white" : "text-slate-500"} />
-                    {a.level}
-                  </button>
-                );
-              })}
-            </div>
-            {/* ChatInput — Hour 8: textarea + paperclip/mic + gradient Send */}
-            <div className="p-3 m-3 rounded-2xl bg-zinc-900 border border-zinc-800 flex flex-col gap-2">
-              {/* Attached file chip — PDF icon or image thumbnail, name, size, clear */}
-              {attachedFile && (
-                <div className="flex items-center gap-2.5 px-2.5 py-2 rounded-xl bg-white/[0.04] border border-white/10">
-                  {attachedFile.type === "application/pdf" || attachedFile.name?.toLowerCase().endsWith(".pdf") ? (
-                    <FiFileText size={18} className="text-red-500 shrink-0" />
-                  ) : previewUrl ? (
-                    <img src={previewUrl} alt={attachedFile.name} className="w-10 h-10 rounded-lg object-cover shrink-0" />
-                  ) : (
-                    <FiImage size={18} className="text-indigo-400 shrink-0" />
-                  )}
-                  <div className="flex-1 min-w-0">
-                    <p className="text-xs text-slate-200 truncate">{attachedFile.name}</p>
-                    <p className="text-[10px] text-slate-500">
-                      {attachedFile.uploading ? "Uploading..." : `${Math.ceil((attachedFile.size || 0) / 1024)} KB`}
-                    </p>
+
+                    <button
+                      type="submit"
+                      disabled={!canSend}
+                      aria-label="Send message"
+                      className={cx(
+                        "ml-1 grid h-8 w-8 shrink-0 place-items-center rounded-[9px] transition-colors duration-150",
+                        canSend
+                          ? "bg-brass text-brass-ink shadow-[0_1px_0_rgba(255,255,255,.2)_inset,0_6px_14px_-8px_var(--accent)] hover:bg-brass-hover active:translate-y-px"
+                          : "bg-surface2 text-subtle"
+                      )}
+                    >
+                      <HiOutlineArrowUp className="h-4 w-4" />
+                    </button>
                   </div>
-                  <button
-                    onClick={clearAttachedFile}
-                    aria-label="Remove attached file"
-                    title="Remove attached file"
-                    className="ml-2 w-7 h-7 rounded-lg flex items-center justify-center text-slate-500 hover:text-white hover:bg-white/[0.08] transition-colors duration-150 bg-transparent border-none cursor-pointer shrink-0"
-                  >
-                    <FiX size={14} />
-                  </button>
-                </div>
-              )}
-              <textarea
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey) {
-                    e.preventDefault();
-                    handleSend();
-                  }
-                }}
-                placeholder="Ask anything..."
-                rows={1}
-                className="w-full bg-transparent outline-none resize-none text-[14px] text-slate-200 placeholder:text-slate-600 leading-relaxed min-h-[24px] max-h-[120px]"
-                disabled={sending}
-                style={{ scrollbarWidth: "none" }}
-              />
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1">
-                  <input ref={fileInputRef} type="file" accept=".pdf,image/*" className="hidden" onChange={async (e) => {
-                    const f = e.target.files?.[0];
-                    if (!f) return;
-                    const meta = { name: f.name, file: f, size: f.size, type: f.type };
-                    setAttachedFile({ ...meta, uploading: true });
-                    try {
-                      const form = new FormData();
-                      form.append("file", f);
-                      const res = await api.post("/agent/upload", form);
-                      const { fileName, fileType } = res.data;
-                      setAttachedFile({ ...meta, fileName, fileType });
-                      // Chip shows the file, so only seed a prompt when the box is empty
-                      setInput((prev) => prev || (fileType === "pdf" ? "Summarize this PDF" : "Describe this image"));
-                    } catch (err) {
-                      console.error("upload failed:", err.response?.data || err.message);
-                      alert(`Upload failed: ${err.response?.data?.message || err.message}`);
-                      clearAttachedFile();
-                    }
-                  }} />
-                  <button onClick={() => fileInputRef.current?.click()} title="Attach PDF/image" className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10 border border-transparent hover:border-white/10 transition-all cursor-pointer bg-white/[0.04]">
-                    <FiPaperclip size={16} />
-                  </button>
-                  <button onClick={() => alert("Voice input coming soon — for now type your prompt")} title="Voice" className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-600 hover:text-slate-400 hover:bg-white/5 border border-transparent hover:border-white/10 transition-all cursor-pointer">
-                    <FiMic size={16} />
-                  </button>
-                </div>
-                <button
-                  onClick={handleSend}
-                  disabled={sending || !input.trim()}
-                  className={`w-8 h-8 rounded-lg flex items-center justify-center border-none cursor-pointer transition-all ${input.trim() ? "bg-gradient-to-br from-indigo-500 to-violet-700 text-white hover:opacity-90" : "bg-zinc-800 text-zinc-600"} disabled:opacity-50`}
-                >
-                  <FiSend size={15} />
-                </button>
+                </form>
+
+                <p className="mt-2 hidden items-center justify-center gap-1.5 text-[10.5px] text-subtle sm:flex">
+                  <kbd className="mono rounded border border-line border-b-2 bg-surface px-1 text-[9.5px] text-muted">
+                    ↵
+                  </kbd>
+                  send
+                  <span className="opacity-50">·</span>
+                  <kbd className="mono rounded border border-line border-b-2 bg-surface px-1 text-[9.5px] text-muted">
+                    ⇧↵
+                  </kbd>
+                  newline
+                  <span className="opacity-50">·</span>
+                  messages stay in this workspace
+                </p>
               </div>
             </div>
           </>
         )}
-      </div>
+      </main>
+    </div>
+  );
+}
+
+function SideLabel({ text, count, className }) {
+  return (
+    <div className={cx("flex items-center justify-between px-2 pb-1.5 pt-3.5", className)}>
+      <span className="text-[10px] uppercase tracking-[0.12em] text-subtle">{text}</span>
+      <span className="mono text-[10px] text-subtle">{count}</span>
+    </div>
+  );
+}
+
+function SideRow({ icon: Icon, title, active, onActivate, onDelete, deleteLabel }) {
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      onClick={onActivate}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          onActivate();
+        }
+      }}
+      className={cx(
+        "group relative flex h-[38px] cursor-pointer select-none items-center gap-2.5 rounded-lg px-2.5 transition-colors duration-150",
+        active
+          ? "bg-brass-soft text-ink shadow-[inset_2px_0_0_var(--accent)]"
+          : "text-muted hover:bg-surface2 hover:text-ink"
+      )}
+    >
+      <span
+        className={cx(
+          "grid h-[22px] w-[22px] shrink-0 place-items-center rounded-md transition-colors duration-150",
+          active ? "bg-brass text-brass-ink" : "bg-surface2 text-subtle"
+        )}
+      >
+        <Icon className="h-3 w-3" aria-hidden="true" />
+      </span>
+      <span className="min-w-0 flex-1 truncate text-[13px]">{title}</span>
+      <button
+        type="button"
+        onClick={onDelete}
+        aria-label={deleteLabel}
+        title="Delete"
+        className="grid h-[22px] w-[22px] shrink-0 place-items-center rounded-md text-subtle opacity-0 transition-[opacity,background-color,color] duration-150 hover:bg-surface3 hover:text-danger focus:opacity-100 group-hover:opacity-100"
+      >
+        <HiOutlineTrash className="h-3 w-3" />
+      </button>
     </div>
   );
 }

@@ -1,52 +1,48 @@
 import redis from "../../../shared/redis/redis.js";
-import axios from "axios";
 
+export const MAX_HISTORY_MESSAGES = 20;
+
+// Old conversation-only keys have no proven owner. Leave them to expire.
+const memoryKey = (conversationId, userId) =>
+  `agent:conversation:v2:${JSON.stringify([userId, conversationId.toLowerCase()])}`;
+
+// Cache operations only. The caller must establish ownership with chat first.
 export const getMemory = async (conversationId, userId) => {
-  if (!conversationId) return [];
-  const key = `conversation:${conversationId}`;
+  if (!conversationId || !userId) return null;
   try {
-    const cached = await redis.getSession(key);
-    if (cached) {
-      if (Array.isArray(cached)) return cached;
-      if (typeof cached === "string") return JSON.parse(cached);
-      return cached;
-    }
-  } catch {}
-  let messages = [];
-  if (userId) {
-    try {
-      const res = await axios.get(`${process.env.CHAT_SERVICE_URL}/conversations/${conversationId}/messages`, {
-        headers: { "x-user-id": userId },
-      });
-      messages = res.data.messages?.map((m) => ({ role: m.role, content: m.content })) || [];
-      if (messages.length > 20) messages = messages.slice(-20);
-    } catch (e) {
-      console.warn("getMemory fetch failed:", e.message);
-    }
+    const cached = await redis.getSession(memoryKey(conversationId, userId));
+    const messages = typeof cached === "string" ? JSON.parse(cached) : cached;
+    if (Array.isArray(messages)) return messages.slice(-MAX_HISTORY_MESSAGES);
+  } catch {
+    // Treat an unavailable cache as a miss; chat is authoritative.
   }
-  try {
-    await redis.setSession(key, messages, 86400);
-  } catch {}
-  return messages;
+  return null;
 };
 
-export const addMessage = async (conversationId, role, content) => {
-  if (!conversationId) return;
-  const key = `conversation:${conversationId}`;
-  let messages = [];
+export const setMemory = async (conversationId, userId, messages) => {
+  if (!conversationId || !userId) return;
   try {
-    const cached = await redis.getSession(key);
-    if (cached) {
-      messages = Array.isArray(cached) ? cached : JSON.parse(cached);
-    }
+    await redis.setSession(
+      memoryKey(conversationId, userId),
+      messages.slice(-MAX_HISTORY_MESSAGES),
+      86400
+    );
   } catch {
-    messages = [];
+    console.warn("[agent] failed to update conversation cache");
   }
-  messages.push({ role, content });
-  if (messages.length > 20) messages.shift();
+};
+
+export const invalidateMemory = async (conversationId, userId) => {
+  if (!conversationId || !userId) return;
   try {
-    await redis.setSession(key, messages, 86400);
-  } catch (e) {
-    console.warn("addMessage set failed:", e.message);
+    await redis.deleteSession(memoryKey(conversationId, userId));
+  } catch {
+    console.warn("[agent] failed to invalidate conversation cache");
   }
+};
+
+export const addMessage = async (conversationId, userId, role, content, fallback) => {
+  if (!conversationId || !userId) return;
+  const messages = (await getMemory(conversationId, userId)) ?? fallback;
+  await setMemory(conversationId, userId, [...messages, { role, content }]);
 };

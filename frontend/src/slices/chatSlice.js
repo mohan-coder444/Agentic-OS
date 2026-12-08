@@ -6,6 +6,7 @@ const chatSlice = createSlice({
     conversations: [],
     activeId: null,
     messages: {}, // { [conversationId]: [{_id, role, content}] }
+    errors: {}, // { [conversationId]: { text, retryable, code, prompt } }
     loading: false,
     // Which sidebar section is active. "chats" shows conversation list + chat UI.
     // "build" shows the IDE-style website builder view.
@@ -29,7 +30,8 @@ const chatSlice = createSlice({
     addMessages: (state, action) => {
       const { conversationId, userMsg, assistantMsg } = action.payload;
       if (!state.messages[conversationId]) state.messages[conversationId] = [];
-      state.messages[conversationId].push(userMsg, assistantMsg);
+      if (userMsg) state.messages[conversationId].push(userMsg);
+      if (assistantMsg) state.messages[conversationId].push(assistantMsg);
     },
     updateConversationTitle: (state, action) => {
       const { id, title } = action.payload;
@@ -47,13 +49,24 @@ const chatSlice = createSlice({
       state.conversations = state.conversations.filter((c) => c._id !== id);
       if (state.activeId === id) state.activeId = null;
       delete state.messages[id];
+      delete state.errors[id];
     },
     setView: (state, action) => {
       state.view = action.payload;
     },
+    setError: (state, action) => {
+      const { conversationId, error } = action.payload;
+      state.errors[conversationId] = error;
+    },
+    clearError: (state, action) => {
+      // The call site is `dispatch(clearError(activeId))`, so the payload is
+      // the id itself — not an object. A `{ conversationId }` payload would
+      // delete `state.errors[undefined]` and leave the panel on screen.
+      delete state.errors[action.payload];
+    },
   },
 });
 
-export const { setConversations, setActiveId, setMessages, addConversation, addMessages, updateConversationTitle, removeConversation, setView } =
+export const { setConversations, setActiveId, setMessages, addConversation, addMessages, updateConversationTitle, removeConversation, setView, setError, clearError } =
   chatSlice.actions;
 export default chatSlice.reducer;

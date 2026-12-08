@@ -1,5 +1,7 @@
 import { getMistral, getOpenRouterCoding, getModelForIntent, getGroq, getBedrock, getBedrockForModel, getOpenRouterForModel } from "../config/llm.js";
 import { findModel } from "../config/models.js";
+import { track } from "../config/ledger.js";
+import { AgentError } from "../utils/agentError.js";
 
 export const codingAgent = async (state) => {
   const prompt = state.prompt || "";
@@ -9,7 +11,7 @@ export const codingAgent = async (state) => {
     const intentLlm = getOpenRouterCoding() || (await import("../config/llm.js").then((m) => m.getGroq()))?.();
     // Use a cheap model for intent
     if (intentLlm?.invoke) {
-      const res = await intentLlm.invoke(`You are an intent classifier. Return ONLY one of: code-generation, code-review, code-explanation, debugging, optimization, conversion, documentation. Request: ${prompt}`);
+      const res = await track("coding", "intent", "intent-classify", () => intentLlm.invoke(`You are an intent classifier. Return ONLY one of: code-generation, code-review, code-explanation, debugging, optimization, conversion, documentation. Request: ${prompt}`));
       const raw = (res.content || res.choices?.[0]?.message?.content || "").trim().toLowerCase();
       if (["code-generation", "code-review", "code-explanation", "debugging", "optimization", "conversion", "documentation"].includes(raw)) {
         intent = raw;
@@ -23,11 +25,18 @@ export const codingAgent = async (state) => {
     try {
       const llm = getOpenRouterCoding() || getMistral();
       if (llm?.invoke) {
-        const res = await llm.invoke(`You are a coding assistant. Provide a concise markdown explanation for: ${prompt}. Use headings like Overview, Explanation, Best Practices.`);
-        return { aiResponse: res.content || res.choices?.[0]?.message?.content, artifacts: [] };
+        const res = await track("coding", "explain", "explain", () => llm.invoke(`You are a coding assistant. Provide a concise markdown explanation for: ${prompt}. Use headings like Overview, Explanation, Best Practices.`));
+        const content = res.content || res.choices?.[0]?.message?.content;
+        if (!content) throw new AgentError("MODEL_UNAVAILABLE", "The coding model returned an empty answer.");
+        return { aiResponse: content, artifacts: [] };
       }
-    } catch {}
-    return { aiResponse: `**${intent}** for: ${prompt}\n\nThis is a *${intent}* task — not code generation.`, artifacts: [] };
+    } catch (e) {
+      // A model that is there but answers nothing is a failure, not a reason
+      // to fall back to a canned sentence. Any other failure (provider down,
+      // request rejected) is translated below.
+      if (e instanceof AgentError) throw e;
+    }
+    throw new AgentError("MODEL_UNAVAILABLE", "The coding model could not explain this right now.");
   }
 
   // Code generation — return JSON with files. The system prompt below is the
@@ -51,7 +60,7 @@ export const codingAgent = async (state) => {
     console.log(`[coding] reference material attached: ${state.extractedText.length} chars`);
   }
 
-  const systemPrompt = `You are Cortex AI, a senior frontend engineer + designer that ships production-quality single-page websites.
+  const systemPrompt = `You are Nexus AI, a senior frontend engineer + designer that ships production-quality single-page websites.
 
 OUTPUT FORMAT (strict): Return ONLY valid JSON. No prose, no markdown fences.
 {"files":[{"name":"index.html","content":"..."},{"name":"style.css","content":"..."},{"name":"script.js","content":"..."}]}
@@ -92,13 +101,43 @@ User request: ${prompt}`;
   const modelChoice = state.model && state.model !== "auto" ? findModel(state.model) : null;
   if (modelChoice && modelChoice.provider !== "auto") {
     console.log(`[coding] explicit model=${modelChoice.id} provider=${modelChoice.provider}`);
+    // Local Ollama model (Cookbook-managed). Uses the HTML-fence pattern like
+    // the Mistral/Groq fallbacks — robust for small local models that can't
+    // reliably emit strict JSON.
+    if (modelChoice.provider === "local") {
+      try {
+        const { localChat, resolveLocalModel } = await import("../agents/local.agent.js");
+        const lm = await resolveLocalModel(state.model);
+        if (lm) {
+          const { content } = await localChat([
+            {
+              role: "system",
+              content:
+                systemPrompt +
+                "\n\nOUTPUT OVERRIDE for this call: instead of the JSON format above, output ONE complete runnable HTML file with embedded <style> and <script>, wrapped in a ```html code block. Nothing before or after the fence.",
+            },
+            { role: "user", content: prompt },
+          ], { temperature: 0.3, maxTokens: 8000, model: lm, ledgerAgent: "coding" });
+          const match = content.match(/```html\s*([\s\S]*?)```/i) || content.match(/```\s*([\s\S]*?)```/);
+          const html = (match ? match[1] : content).trim();
+          if (html && html.length > 200) {
+            return {
+              aiResponse: "code generated successfully",
+              artifacts: [{ id: Date.now(), type: "project", files: [{ name: "index.html", content: html }], modelUsed: `local:${lm}` }],
+            };
+          }
+        }
+      } catch (e) {
+        console.warn(`[coding] local model failed, falling through to auto:`, e.message?.slice(0, 200));
+      }
+    }
     try {
       let client = null;
       if (modelChoice.provider === "bedrock") client = getBedrockForModel(modelChoice.modelId);
       else if (modelChoice.provider === "openrouter") client = getOpenRouterForModel(modelChoice.modelId);
 
       if (client) {
-        const res = await client.invoke(systemPrompt);
+        const res = await track("coding", modelChoice.provider, modelChoice.modelId || modelChoice.id, () => client.invoke(systemPrompt));
         let text = (res.content || "").trim();
         text = text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```\s*$/, "");
         const s = text.indexOf("{"), e = text.lastIndexOf("}");
@@ -116,7 +155,7 @@ User request: ${prompt}`;
       if (modelChoice.provider === "groq") {
         const groq = getGroq();
         if (groq) {
-          const res = await groq.chat.completions.create({
+          const res = await track("coding", "groq", modelChoice.modelId, () => groq.chat.completions.create({
             model: modelChoice.modelId,
             temperature: 0.3,
             max_tokens: 8000,
@@ -124,7 +163,7 @@ User request: ${prompt}`;
               { role: "system", content: systemPrompt.replace(/OUTPUT FORMAT[\s\S]*?\}/, "OUTPUT FORMAT (strict): Return ONLY a single ```html code block containing a complete self-contained HTML file with embedded <style> and <script>. No prose, no other text.") },
               { role: "user", content: prompt },
             ],
-          });
+          }));
           const content = res.choices?.[0]?.message?.content || "";
           const match = content.match(/```html\s*([\s\S]*?)```/i) || content.match(/```\s*([\s\S]*?)```/);
           const html = (match ? match[1] : content).trim();
@@ -147,7 +186,7 @@ User request: ${prompt}`;
   try {
     const bedrock = getBedrock();
     if (bedrock) {
-      const res = await bedrock.invoke(systemPrompt);
+      const res = await track("coding", "bedrock", process.env.BEDROCK_MODEL_ID || "bedrock-default", () => bedrock.invoke(systemPrompt));
       let text = (res.content || "").trim();
       // Claude sometimes wraps in ```json fences even when told not to.
       text = text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```\s*$/, "");
@@ -171,7 +210,7 @@ User request: ${prompt}`;
     const { getOpenCodeZen } = await import("../config/llm.js");
     const zen = getOpenCodeZen();
     if (zen) {
-      const res = await zen.invoke(systemPrompt);
+      const res = await track("coding", "opencode-zen", process.env.OPENCODE_ZEN_MODEL || "zen-default", () => zen.invoke(systemPrompt));
       const text = res.content || "";
       console.log(`[coding] Zen raw:`, text.slice(0,200));
       let t = text.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```\s*$/, "");
@@ -192,7 +231,7 @@ User request: ${prompt}`;
   try {
     const llm = getOpenRouterCoding();
     if (llm) {
-      const res = await llm.invoke(systemPrompt);
+      const res = await track("coding", "openrouter", "deepseek/deepseek-chat", () => llm.invoke(systemPrompt));
       let text = (res.content || "").trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```\s*$/, "");
       const s = text.indexOf("{"), e = text.lastIndexOf("}");
       if (s !== -1 && e > s) text = text.slice(s, e + 1);
@@ -221,7 +260,7 @@ User request: ${prompt}`;
     const { getMistral } = await import("../config/llm.js");
     const mistral = getMistral();
     if (mistral) {
-      const res = await mistral.chat.complete({
+      const res = await track("coding", "mistral", "mistral-small-latest", () => mistral.chat.complete({
         model: "mistral-small-latest",
         messages: [
           {
@@ -233,7 +272,7 @@ User request: ${prompt}`;
           { role: "user", content: prompt },
         ],
         maxTokens: 8000,
-      });
+      }));
       const content = res.choices?.[0]?.message?.content;
       if (content) {
         const match = content.match(/```html([\s\S]*?)```/i);
@@ -264,7 +303,7 @@ User request: ${prompt}`;
   try {
     const groq = getGroq();
     if (groq) {
-      const res = await groq.chat.completions.create({
+      const res = await track("coding", "groq", "openai/gpt-oss-20b", () => groq.chat.completions.create({
         model: "openai/gpt-oss-20b",
         temperature: 0.3,
         max_tokens: 8000,
@@ -277,7 +316,7 @@ User request: ${prompt}`;
           },
           { role: "user", content: prompt },
         ],
-      });
+      }));
       const content = res.choices?.[0]?.message?.content || "";
       const match = content.match(/```html\s*([\s\S]*?)```/i) || content.match(/```\s*([\s\S]*?)```/);
       const html = (match ? match[1] : content).trim();
@@ -293,8 +332,10 @@ User request: ${prompt}`;
       console.warn("[coding] Groq returned unusably short content:", html.slice(0, 100));
     }
   } catch (e) {
+    if (e instanceof AgentError) throw e;
     console.warn("[coding] Groq final fallback failed:", e.message?.slice(0, 200));
+    throw new AgentError("MODEL_UNAVAILABLE", "No coding model is available right now.");
   }
 
-  return { aiResponse: `[coding] All providers unavailable. Check OpenRouter credits / Mistral rate limit / Groq status. Prompt was: ${prompt}`, artifacts: [] };
+  throw new AgentError("MODEL_UNAVAILABLE", "No coding model is available right now.");
 };

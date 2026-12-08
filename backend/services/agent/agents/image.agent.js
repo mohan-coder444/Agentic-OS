@@ -1,6 +1,7 @@
 import { getMistral, getGroq } from "../config/llm.js";
 import axios from "axios";
 import { uploadToS3 } from "../config/s3.js";
+import { AgentError } from "../utils/agentError.js";
 
 export const imageAgent = async (state) => {
   const prompt = state.prompt || "";
@@ -39,6 +40,6 @@ export const imageAgent = async (state) => {
     };
   } catch (e) {
     console.warn("Pollinations failed:", e.message);
-    return { aiResponse: `Failed to generate image: ${e.message}\n\n*Prompt:* ${enhanced}\n*Direct URL (try in browser):* ${imageUrl}` };
+    throw new AgentError("MODEL_UNAVAILABLE", "The image service is unavailable right now.");
   }
 };

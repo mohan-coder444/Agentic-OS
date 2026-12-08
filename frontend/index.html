@@ -1,9 +1,36 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Cortex AI</title>
+    <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#0A0B0D" />
+    <meta
+      name="description"
+      content="Nexus AI — a multi-agent workspace for chat, code, search, documents, slides and images. Five services, ten agents, local-model aware."
+    />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>Nexus AI — Multi-Agent Platform</title>
+    <script>
+      // Resolve the theme before first paint so there is no light flash.
+      (function () {
+        var theme;
+        try {
+          theme = localStorage.getItem("cortex-theme");
+        } catch (e) {
+          /* storage blocked */
+        }
+        if (theme !== "dark" && theme !== "light") {
+          theme =
+            window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches
+              ? "light"
+              : "dark";
+        }
+        document.documentElement.dataset.theme = theme;
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (meta) meta.setAttribute("content", theme === "light" ? "#F7F4ED" : "#0A0B0D");
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

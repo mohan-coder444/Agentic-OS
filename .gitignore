@@ -1,3 +1,7 @@
+# Python cache
+__pycache__/
+*.pyc
+
 # Dependencies
 node_modules/
 
@@ -14,8 +18,24 @@ npm-debug.log*
 dist/
 build/
 
+# LaTeX intermediates (the compiled PDF is tracked, the scratch files are not)
+paper/*.aux
+paper/*.bbl
+paper/*.blg
+paper/*.out
+paper/*.log
+
 # Runtime upload scratch dir (multer)
 backend/services/agent/config/temp/
+
+# Chroma persistence written at runtime (the Docker volume is the real store)
+backend/chroma_data/
+
+# Chroma backups written by the owner migration (contain document text)
+backend/services/agent/backups/
+
+# Local code graph built by graphify (regenerable tooling output)
+graphify-out/
 
 # OS junk
 .DS_Store

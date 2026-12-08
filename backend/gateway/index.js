@@ -5,12 +5,16 @@ import proxy from "express-http-proxy";
 import cors from "cors";
 import cookieParser from "cookie-parser";
 import { fileURLToPath } from "url";
+import { createRequireSession } from "./middleware/requireSession.js";
+import { getSessionStore } from "../shared/redis/sessions.js";
+import { sanitizeProxyHeaders } from "./utils/proxySanitize.js";
 dotenv.config({ path: fileURLToPath(new URL(".env", import.meta.url)) });
 
 const port = process.env.PORT || 8000;
 const authServiceUrl = process.env.AUTH_SERVICE_URL || "http://localhost:8001";
 const chatServiceUrl = process.env.CHAT_SERVICE_URL || "http://localhost:8002";
 const agentServiceUrl = process.env.AGENT_SERVICE_URL || "http://localhost:8003";
+const cookbookServiceUrl = process.env.COOKBOOK_SERVICE_URL || "http://localhost:8004";
 
 const app = express();
 app.use(morgan("dev"));
@@ -54,11 +58,38 @@ app.use(
 );
 app.use(cookieParser());
 
+// Order is load-bearing: CORS ran above, so a 401 still carries
+// Access-Control-Allow-Origin and the browser can read it.
+app.use(createRequireSession({ getStore: getSessionStore, secret: process.env.JWT_SECRET }));
+
 app.get("/api", (req,res)=>res.json({msg:"gateway"}));
 
-app.use("/auth", proxy(authServiceUrl, { proxyReqPathResolver: (req) => req.originalUrl.replace(/^\/auth/, "") || "/" }));
-app.use("/chat", proxy(chatServiceUrl, { proxyReqPathResolver: (req) => req.originalUrl.replace(/^\/chat/, "") || "/" }));
-app.use("/agent", proxy(agentServiceUrl, { proxyReqPathResolver: (req) => req.originalUrl.replace(/^\/agent/, "") || "/" }));
+// NOTE: proxyReqOptDecorator strips `expect` (and internal headers) on every proxy route.
+// .NET HttpWebRequest (PowerShell, HttpClient) sends `Expect: 100-continue`
+// on POSTs with a body; express-http-proxy chokes on it with
+// ERR_HTTP_HEADERS_SENT and returns a 500. Browsers (axios/fetch) don't
+// send Expect, but any HttpClient caller would trip this.
+//
+// It also strips the internal identity headers. Services trust `x-user-id`
+// (and `x-from-agent` / `x-role`) from each other, so a browser must never be
+// able to set them: a forged `x-user-id` would read or write another user's
+// data without a session cookie (defect S1). Service-to-service calls use the
+// Docker network directly and never pass through here.
+const INTERNAL_HEADERS = ["expect", "x-user-id", "x-from-agent", "x-role"];
+const sanitize = (proxyReqOpts, srcReq) =>
+  sanitizeProxyHeaders(proxyReqOpts, srcReq, INTERNAL_HEADERS);
+const px = (target, prefix) => proxy(target, {
+  proxyReqPathResolver: (req) => req.originalUrl.replace(prefix, "") || "/",
+  proxyReqOptDecorator: sanitize,
+  // The proxy must not buffer the body: it would apply its own 1 MB limit
+  // and answer with an HTML error page. Each service caps its own body and
+  // answers with JSON (spec §4.3).
+  parseReqBody: false,
+});
+app.use("/auth", px(authServiceUrl, /^\/auth/));
+app.use("/chat", px(chatServiceUrl, /^\/chat/));
+app.use("/agent", px(agentServiceUrl, /^\/agent/));
+app.use("/cookbook", px(cookbookServiceUrl, /^\/cookbook/));
 
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));

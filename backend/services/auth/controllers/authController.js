@@ -1,23 +1,39 @@
 import { admin, getAuth } from "../config/firebase.js";
 import jwt from "jsonwebtoken";
+import { getSessionStore } from "../../../shared/redis/sessions.js";
+import { issueSessionToken, endSession } from "../config/sessionToken.js";
 import User from "../models/User.js";
-import { sessionCookieOptions, clearCookieOptions, SESSION_TTL } from "../config/cookies.js";
+import { sessionCookieOptions, clearCookieOptions } from "../config/cookies.js";
+import { fail } from "../../../shared/http/errors.mjs";
+
+const REJECTED_ID_TOKEN_CODES = new Set([
+  "auth/argument-error",
+  "auth/invalid-id-token",
+  "auth/id-token-expired",
+  "auth/id-token-revoked",
+  "auth/user-disabled",
+]);
 
 // POST /google  (reachable as /auth/google through the gateway)
 // Body: { idToken }  — the Google ID token from "Continue with Google" on the frontend
 export const googleLogin = async (req, res) => {
+  const { idToken } = req.valid.body;
+  let decoded;
   try {
-    const { idToken } = req.body;
-    if (!idToken) {
-      return res.status(400).json({ message: "idToken is required" });
+    decoded = await getAuth(admin).verifyIdToken(idToken);
+  } catch (err) {
+    console.warn("googleLogin token verification failed:", err?.code ?? err?.name);
+    if (REJECTED_ID_TOKEN_CODES.has(err?.code)) {
+      return fail(res, "NOT_AUTHENTICATED", "Invalid or expired token");
     }
+    return fail(res, "SERVICE_UNAVAILABLE", "Sign-in service unavailable");
+  }
 
-    // Verify the Google ID token using Firebase Admin (proves it's a real Google user)
-    const decoded = await getAuth(admin).verifyIdToken(idToken);
-    const { uid, email, name, picture } = decoded;
-
+  const { uid, email, name, picture } = decoded;
+  let user;
+  try {
     // Find existing user, or create a new one (Google-only auth -> no password)
-    let user = await User.findOne({ firebaseUID: uid });
+    user = await User.findOne({ firebaseUID: uid });
     if (!user) {
       user = await User.create({
         firebaseUID: uid,
@@ -27,43 +43,43 @@ export const googleLogin = async (req, res) => {
       });
     }
 
-    // Create JWT session (stateless, shared across microservices via same JWT_SECRET)
-    const sessionJwt = jwt.sign(
-      {
-        userId: user._id.toString(),
-        name: user.name,
-        email: user.email,
-        avatar: user.avatar,
-      },
-      process.env.JWT_SECRET,
-      { expiresIn: SESSION_TTL }
-    );
-
-    res.cookie("sessionId", sessionJwt, sessionCookieOptions());
-
-    res.status(200).json({ user });
   } catch (err) {
-    console.log("googleLogin error:", err.message);
-    res.status(401).json({ message: "Invalid or expired token", error: err.message });
+    console.error("googleLogin database error:", err.code ?? err.name);
+    return fail(res, "SERVICE_UNAVAILABLE", "Account database unavailable");
   }
+
+  // Revocable session: the record lives in Redis and the token names it.
+  let sessionJwt;
+  try {
+    const store = await getSessionStore();
+    sessionJwt = await issueSessionToken({ user, store, secret: process.env.JWT_SECRET });
+  } catch (err) {
+    console.error("googleLogin session error:", err.message);
+    return fail(res, "SERVICE_UNAVAILABLE", "Session store unavailable");
+  }
+
+  res.cookie("sessionId", sessionJwt, sessionCookieOptions());
+  res.status(200).json({ user });
 };
 
-// POST /logout  (reachable as /auth/logout) — clears the session + cookie
+// POST /logout  (reachable as /auth/logout) — ends the session, then clears the cookie
 export const logout = async (req, res) => {
   try {
-    res.clearCookie("sessionId", clearCookieOptions());
-    res.status(200).json({ message: "Logged out" });
+    const store = await getSessionStore();
+    await endSession({ token: req.cookies?.sessionId, store, secret: process.env.JWT_SECRET });
   } catch (err) {
-    console.log("logout error:", err.message);
-    res.status(500).json({ message: "Logout failed" });
+    // The cookie is still cleared below; the session then expires on its TTL.
+    console.warn("logout: could not end the session:", err.message);
   }
+  res.clearCookie("sessionId", clearCookieOptions());
+  res.status(200).json({ message: "Logged out" });
 };
 
 // GET /me  (reachable as /auth/me) — returns the current user from the session cookie (JWT)
 export const me = async (req, res) => {
   try {
     const token = req.cookies?.sessionId;
-    if (!token) return res.status(401).json({ message: "Not authenticated" });
+    if (!token) return fail(res, "NOT_AUTHENTICATED");
     const session = jwt.verify(token, process.env.JWT_SECRET);
     res.status(200).json({
       user: {
@@ -75,6 +91,6 @@ export const me = async (req, res) => {
     });
   } catch (err) {
     console.log("me error:", err.message);
-    res.status(500).json({ message: "Session error" });
+    return fail(res, "NOT_AUTHENTICATED");
   }
 };

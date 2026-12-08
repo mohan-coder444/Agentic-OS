@@ -70,8 +70,20 @@ export const CODING_MODELS = [
     description: "Free tier. Fast but less design taste.",
     tier: "free",
   },
+  {
+    id: "local",
+    label: "Local (Cookbook)",
+    provider: "local",
+    modelId: "local",
+    description: "Your downloaded GGUF running on the host GPU. Free, private.",
+    tier: "local",
+  },
 ];
 
 export function findModel(id) {
+  // "local:<ollama-name>" picks a specific Cookbook-served model.
+  if (id && id.startsWith("local:") && id.length > 6) {
+    return { id, label: `Local (${id.slice(6)})`, provider: "local", modelId: id, tier: "local" };
+  }
   return CODING_MODELS.find((m) => m.id === id) || CODING_MODELS[0];
 }

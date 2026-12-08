@@ -1,3 +1,463 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+/* ─────────────────────────────────────────────────────────────
+   Obsidian & Brass (dark) / Porcelain & Brass (light)
+   Every colour in the app resolves through these variables.
+   ───────────────────────────────────────────────────────────── */
+:root,
+:root[data-theme="dark"] {
+  --bg: #0a0b0d;
+  --bg-elev: #101216;
+  --surface: #14171c;
+  --surface-2: #1a1e24;
+  --surface-3: #22272f;
+
+  --border: rgba(237, 234, 228, 0.08);
+  --border-strong: rgba(237, 234, 228, 0.15);
+
+  --text: #edeae4;
+  --text-muted: #9c9a93;
+  --text-subtle: #7a7c82;
+
+  --accent: #d9a441;
+  --accent-hover: #e7b75c;
+  --accent-ink: #1a1206;
+  --accent-soft: rgba(217, 164, 65, 0.1);
+  --accent-line: rgba(217, 164, 65, 0.3);
+
+  --success: #6fbf8b;
+  --success-soft: rgba(111, 191, 139, 0.11);
+  --success-line: rgba(111, 191, 139, 0.3);
+  --danger: #e06c5e;
+  --danger-soft: rgba(224, 108, 94, 0.1);
+  --danger-line: rgba(224, 108, 94, 0.32);
+  --warning: #e0a458;
+  --warning-soft: rgba(224, 164, 88, 0.11);
+  --warning-line: rgba(224, 164, 88, 0.3);
+
+  --shadow: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 18px 44px -22px rgba(0, 0, 0, 0.9);
+  --shadow-lg: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 32px 70px -30px rgba(0, 0, 0, 0.95);
+  --glow: radial-gradient(58% 52% at 50% 0%, rgba(217, 164, 65, 0.085), transparent 72%);
+
+  --grain: 0.028;
+  --code-bg: #0c0e11;
+  --code-border: rgba(237, 234, 228, 0.1);
+  --scroll: rgba(237, 234, 228, 0.14);
+
+  color-scheme: dark;
+}
+
+:root[data-theme="light"] {
+  --bg: #f7f4ed;
+  --bg-elev: #fbf9f4;
+  --surface: #ffffff;
+  --surface-2: #f1ede4;
+  --surface-3: #e9e3d6;
+
+  --border: rgba(26, 24, 20, 0.1);
+  --border-strong: rgba(26, 24, 20, 0.19);
+
+  --text: #191713;
+  --text-muted: #5c574e;
+  --text-subtle: #6f695e;
+
+  --accent: #9a6b12;
+  --accent-hover: #7e560c;
+  --accent-ink: #fff9ec;
+  --accent-soft: rgba(154, 107, 18, 0.08);
+  --accent-line: rgba(154, 107, 18, 0.26);
+
+  --success: #2f7d52;
+  --success-soft: rgba(47, 125, 82, 0.07);
+  --success-line: rgba(47, 125, 82, 0.24);
+  --danger: #a83a2e;
+  --danger-soft: rgba(168, 58, 46, 0.07);
+  --danger-line: rgba(168, 58, 46, 0.26);
+  --warning: #9a6410;
+  --warning-soft: rgba(154, 100, 16, 0.07);
+  --warning-line: rgba(154, 100, 16, 0.24);
+
+  --shadow: 0 1px 2px rgba(60, 45, 20, 0.05), 0 18px 40px -24px rgba(60, 45, 20, 0.28);
+  --shadow-lg: 0 1px 2px rgba(60, 45, 20, 0.06), 0 34px 64px -30px rgba(60, 45, 20, 0.3);
+  --glow: radial-gradient(58% 52% at 50% 0%, rgba(154, 107, 18, 0.07), transparent 72%);
+
+  --grain: 0.036;
+  --code-bg: #1b1a17;
+  --code-border: rgba(26, 24, 20, 0.16);
+  --scroll: rgba(26, 24, 20, 0.16);
+
+  color-scheme: light;
+}
+
+@layer base {
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    margin: 0;
+    background-color: var(--bg);
+    color: var(--text);
+    font-family: "Geist Variable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    font-size: 15px;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    overflow: hidden;
+    transition: background-color 0.3s ease, color 0.3s ease;
+  }
+
+  ::selection {
+    background: var(--accent-soft);
+    color: var(--text);
+  }
+
+  button {
+    font: inherit;
+    color: inherit;
+    border: 0;
+    background: none;
+    cursor: pointer;
+  }
+
+  input,
+  textarea,
+  select {
+    font: inherit;
+    color: inherit;
+  }
+
+  a {
+    color: inherit;
+  }
+
+  svg {
+    display: block;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: 6px;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scroll) transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background: var(--scroll);
+    border-radius: 99px;
+    border: 3px solid transparent;
+    background-clip: content-box;
+  }
+}
+
+@layer components {
+  .mono {
+    font-family: "Geist Mono Variable", ui-monospace, "Cascadia Code", Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .serif {
+    font-family: "Instrument Serif", Georgia, serif;
+    font-weight: 400;
+    font-synthesis: none;
+  }
+
+  .micro {
+    font-size: 11px;
+    line-height: 1.4;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--text-subtle);
+    font-weight: 500;
+  }
+
+  .scroll-none {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+
+  .scroll-none::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* Film grain — one fixed layer, never on scrolling content. */
+  .grain {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    pointer-events: none;
+    opacity: var(--grain);
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.82' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  }
+
+  .ambient {
+    position: fixed;
+    inset: 0 0 auto 0;
+    height: 520px;
+    pointer-events: none;
+    background: var(--glow);
+    z-index: 0;
+  }
+
+  /* Markdown rendered inside assistant messages. */
+  .prose-cortex {
+    font-size: 14.5px;
+    line-height: 1.66;
+    color: var(--text);
+    max-width: 66ch;
+    overflow-wrap: anywhere;
+  }
+
+  .prose-cortex > :first-child {
+    margin-top: 0;
+  }
+
+  .prose-cortex > :last-child {
+    margin-bottom: 0;
+  }
+
+  .prose-cortex p {
+    margin: 0 0 11px;
+  }
+
+  .prose-cortex h1,
+  .prose-cortex h2 {
+    font-family: "Instrument Serif", Georgia, serif;
+    font-weight: 400;
+    letter-spacing: -0.01em;
+    line-height: 1.2;
+    margin: 22px 0 10px;
+  }
+
+  .prose-cortex h1 {
+    font-size: 26px;
+  }
+
+  .prose-cortex h2 {
+    font-size: 22px;
+  }
+
+  .prose-cortex h3,
+  .prose-cortex h4 {
+    font-family: inherit;
+    font-weight: 600;
+    letter-spacing: -0.005em;
+    margin: 18px 0 8px;
+  }
+
+  .prose-cortex h3 {
+    font-size: 14.5px;
+  }
+
+  .prose-cortex h4 {
+    font-size: 13px;
+    color: var(--text-muted);
+  }
+
+  .prose-cortex strong {
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .prose-cortex em {
+    font-style: italic;
+  }
+
+  .prose-cortex a {
+    color: var(--accent);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    text-decoration-thickness: 1px;
+  }
+
+  .prose-cortex a:hover {
+    color: var(--accent-hover);
+  }
+
+  .prose-cortex ul,
+  .prose-cortex ol {
+    margin: 0 0 12px;
+    padding-left: 22px;
+  }
+
+  .prose-cortex li {
+    margin: 4px 0;
+  }
+
+  .prose-cortex li::marker {
+    color: var(--text-subtle);
+  }
+
+  .prose-cortex ul {
+    list-style: disc;
+  }
+
+  .prose-cortex ol {
+    list-style: decimal;
+  }
+
+  .prose-cortex blockquote {
+    margin: 14px 0;
+    padding: 2px 0 2px 14px;
+    border-left: 2px solid var(--accent-line);
+    color: var(--text-muted);
+  }
+
+  .prose-cortex hr {
+    border: 0;
+    border-top: 1px solid var(--border);
+    margin: 20px 0;
+  }
+
+  .prose-cortex :not(pre) > code {
+    font-family: "Geist Mono Variable", ui-monospace, Consolas, monospace;
+    font-size: 0.86em;
+    padding: 1.5px 5px;
+    border-radius: 5px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    color: var(--text);
+    white-space: nowrap;
+  }
+
+  .prose-cortex pre {
+    margin: 15px 0;
+    padding: 13px 15px;
+    border-radius: 11px;
+    border: 1px solid var(--code-border);
+    background: var(--code-bg);
+    color: #e4e0d8;
+    overflow-x: auto;
+    box-shadow: var(--shadow);
+    font-size: 12px;
+    line-height: 1.75;
+  }
+
+  .prose-cortex pre code {
+    font-family: "Geist Mono Variable", ui-monospace, Consolas, monospace;
+    font-size: 12px;
+    background: none;
+    border: 0;
+    padding: 0;
+    color: inherit;
+    white-space: pre;
+  }
+
+  .prose-cortex table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 15px 0 17px;
+    font-size: 12.5px;
+  }
+
+  .prose-cortex thead th {
+    font-size: 10px;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    font-weight: 500;
+    color: var(--text-subtle);
+    text-align: left;
+    padding: 7px 10px;
+    border-bottom: 1px solid var(--border-strong);
+    white-space: nowrap;
+    background: transparent;
+  }
+
+  .prose-cortex tbody td {
+    padding: 9px 10px;
+    border-bottom: 1px solid var(--border);
+    color: var(--text-muted);
+    vertical-align: top;
+  }
+
+  .prose-cortex tbody tr:last-child td {
+    border-bottom: 0;
+  }
+
+  .prose-cortex tbody td:first-child {
+    color: var(--text);
+    font-weight: 500;
+  }
+
+  .prose-cortex img {
+    max-width: 100%;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    margin: 12px 0;
+  }
+
+  /* Loading shimmer for skeletons. */
+  .shimmer {
+    position: relative;
+    overflow: hidden;
+    background: var(--surface-2);
+  }
+
+  .shimmer::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    transform: translateX(-100%);
+    background: linear-gradient(90deg, transparent, rgba(237, 234, 228, 0.06), transparent);
+    animation: shimmer 1.6s infinite;
+  }
+
+  :root[data-theme="light"] .shimmer::after {
+    background: linear-gradient(90deg, transparent, rgba(26, 24, 20, 0.05), transparent);
+  }
+}
+
+@keyframes shimmer {
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(7px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.rise {
+  animation: rise 0.42s cubic-bezier(0.22, 0.61, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}

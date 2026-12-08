@@ -2,34 +2,64 @@ import express from "express";
 import { runAgent, listAgents } from "../controllers/agentController.js";
 import { addDocuments, similaritySearch, listDocs } from "../vector/vectorStore.js";
 import { CODING_MODELS } from "../config/models.js";
+import { summary as ledgerSummary } from "../config/ledger.js";
 import { extractPdfText, extractPptxText } from "../utils/extractText.js";
 import upload from "../config/multer.js";
 import path from "path";
 import { uploadDir } from "../config/multer.js";
-import jwt from "jsonwebtoken";
+import { validate } from "../../../shared/http/validate.mjs";
+import { fail } from "../../../shared/http/errors.mjs";
+import { runBodySchema, vectorIngestSchema, vectorSearchSchema } from "../schemas.js";
 
+// Identity comes only from the gateway, which verifies the session and sets
+// x-user-id (spec §3). This service is reachable only on the Docker network.
 async function getUser(req) {
-  const h = req.headers["x-user-id"];
-  if (h) return { userId: h };
-  const t = req.cookies?.sessionId;
-  if (!t) return null;
-  try { return jwt.verify(t, process.env.JWT_SECRET); } catch { return null; }
+  const userId = req.headers["x-user-id"];
+  return userId ? { userId: String(userId) } : null;
 }
 
 const router = express.Router();
 
 router.get("/api", (req, res) => res.json({ message: "Hello from Agent" }));
 router.get("/agents", listAgents);
-// Exposes the curated model list for the frontend build-view dropdown.
-// Public info — no auth check. Frontend caches this on mount.
-router.get("/models", (req, res) => res.json({ models: CODING_MODELS }));
-router.post("/run", runAgent);
+// Exposes the curated model list for the frontend build-view dropdown,
+// plus live Cookbook-served local models as `local:<name>` entries.
+// The gateway requires a signed-in session for this route; the frontend is
+// always signed in when it fetches this, and caches the result on mount.
+router.get("/models", async (req, res) => {
+  const models = [...CODING_MODELS];
+  const cookbook = (process.env.COOKBOOK_SERVICE_URL || "http://cookbook:8004").replace(/\/$/, "");
+  try {
+    const r = await fetch(`${cookbook}/serve/models`, { signal: AbortSignal.timeout(8000) });
+    const data = await r.json();
+    for (const m of data.models || []) {
+      if (!m.name) continue;
+      models.push({
+        id: `local:${m.name}`,
+        label: `Local: ${m.name}`,
+        provider: "local",
+        modelId: `local:${m.name}`,
+        description: m.repo_id ? `${m.repo_id} — on your GPU, free.` : "On your GPU, free.",
+        tier: "local",
+      });
+    }
+  } catch (e) {
+    console.warn("[agent] cookbook serve list unavailable:", e.message);
+  }
+  res.json({ models });
+});
+router.post("/run", validate({ body: runBodySchema }), runAgent);
+
+// Token ledger — per-request LLM usage totals. No prompts or contents,
+// only counts and timings. Session-gated like /models; same sensitivity class.
+router.get("/ledger", (req, res) => res.json(ledgerSummary()));
 
 // File upload (PDF/PPTX/image) — multer diskStorage to config/temp
 router.post("/upload", upload.single("file"), async (req, res) => {
   const user = await getUser(req);
-  if (!user) return res.status(401).json({ message: "Not authenticated" });
-  if (!req.file) return res.status(400).json({ message: "file required (PDF, PPTX, or image)" });
+  if (!user) return fail(res, "NOT_AUTHENTICATED");
+  if (!req.file) return fail(res, "INVALID_INPUT", "file required (PDF, PPTX, or image)",
+    { issues: [{ path: "file", message: "A PDF, PPTX, or image is required" }] });
   const storedName = req.file.filename;
   const filePath = path.join(uploadDir, storedName);
   const mime = req.file.mimetype;
@@ -43,6 +73,7 @@ router.post("/upload", upload.single("file"), async (req, res) => {
 
   let chunks = 0;
   let extractedText = "";
+  let vectorError = "";
 
   // PDF: extract text, chunk (~1000 chars), store in Vector DB for RAG,
   // AND return the full text so the Build view can pass it as context.
@@ -55,8 +86,17 @@ router.post("/upload", upload.single("file"), async (req, res) => {
         const chunk = text.slice(i, i + 1000);
         if (chunk.trim()) docs.push({ content: chunk, metadata: { source: storedName } });
       }
-      if (docs.length) await addDocuments(docs);
-      chunks = docs.length;
+      if (docs.length) {
+        // Ingest failures are not extraction failures: the text is still usable
+        // for this request, so report them separately instead of masking them.
+        try {
+          await addDocuments(docs, user.userId);
+          chunks = docs.length;
+        } catch (e) {
+          console.warn("[vector] pdf ingest failed:", e.message);
+          vectorError = e.message;
+        }
+      }
     } catch (e) {
       console.warn("pdf extract failed:", e.message);
     }
@@ -82,32 +122,55 @@ router.post("/upload", upload.single("file"), async (req, res) => {
     // Only returned for pdf/pptx. Frontend passes this back on /agent/run so
     // the coding agent can include it verbatim in the prompt.
     ...(extractedText ? { extractedText } : {}),
+    // Only when the vector write failed: the upload itself succeeded and the
+    // text is usable now, but it is NOT in the user's searchable library.
+    ...(vectorError
+      ? { vectorError: `Text was extracted for this request but is NOT in your searchable library: ${vectorError}` }
+      : {}),
   });
 });
 
 // Vector DB ingest — Hour 9+ RAG
-router.post("/vector/ingest", async (req, res) => {
+router.post("/vector/ingest", validate({ body: vectorIngestSchema }), async (req, res) => {
   const user = await getUser(req);
-  if (!user) return res.status(401).json({ message: "Not authenticated" });
-  const { content, documents, metadata } = req.body;
+  if (!user) return fail(res, "NOT_AUTHENTICATED");
+  const { content, documents, metadata } = req.valid.body;
   const docs = documents || (content ? [{ content, metadata }] : []);
-  if (!docs.length) return res.status(400).json({ message: "content or documents required" });
-  await addDocuments(docs);
-  res.json({ added: docs.length, total: listDocs().length });
+  try {
+    await addDocuments(docs, user.userId);
+  } catch (e) {
+    // Fail loudly: no silent fallback stores. User needs a real embed path.
+    return res.status(503).json({
+      message: "Vector store unavailable",
+      code: "VECTOR_UNAVAILABLE",
+      retryable: true,
+    });
+  }
+  const info = await listDocs(user.userId);
+  res.json({ added: docs.length, total: info.count });
 });
 
 router.get("/vector/docs", async (req, res) => {
   const user = await getUser(req);
-  if (!user) return res.status(401).json({ message: "Not authenticated" });
-  res.json({ docs: listDocs() });
+  if (!user) return fail(res, "NOT_AUTHENTICATED");
+  res.json(await listDocs(user.userId));
 });
 
-router.post("/vector/search", async (req, res) => {
+router.post("/vector/search", validate({ body: vectorSearchSchema }), async (req, res) => {
   const user = await getUser(req);
-  if (!user) return res.status(401).json({ message: "Not authenticated" });
-  const { query, k } = req.body;
-  if (!query) return res.status(400).json({ message: "query required" });
-  const results = await similaritySearch(query, k || 3);
+  if (!user) return fail(res, "NOT_AUTHENTICATED");
+  const { query, k } = req.valid.body;
+  let results;
+  try {
+    results = await similaritySearch(query, k, user.userId);
+  } catch (e) {
+    console.warn("[vector] search failed:", e.message);
+    return res.status(503).json({
+      message: "Vector store unavailable",
+      code: "VECTOR_UNAVAILABLE",
+      retryable: true,
+    });
+  }
   res.json({ query, results });
 });
 

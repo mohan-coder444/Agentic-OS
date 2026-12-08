@@ -1,5 +1,7 @@
 import { getGroq } from "../config/llm.js";
+import { track } from "../config/ledger.js";
 import { similaritySearch } from "../vector/vectorStore.js";
+import { AgentError } from "../utils/agentError.js";
 
 async function fetchTavily(query) {
   if (!process.env.TAVILY_API_KEY) return null;
@@ -34,7 +36,7 @@ export const searchAgent = async (state) => {
   const prompt = state.prompt || "";
   let vectorContext = "";
   try {
-    vectorContext = await similaritySearch(prompt, 2);
+    vectorContext = await similaritySearch(prompt, 2, state.userId);
   } catch {}
   let webContext = "";
   const tavily = await fetchTavily(prompt);
@@ -45,22 +47,29 @@ export const searchAgent = async (state) => {
     webContext = await fetchDuckDuckGo(prompt);
     console.log(`[search] DuckDuckGo fallback for "${prompt.slice(0,30)}"`);
   }
-  const context = [vectorContext, webContext].filter(Boolean).join("\n---\n");
-  try {
-    const groq = getGroq();
-    if (groq) {
-      const res = await groq.chat.completions.create({
-        model: "openai/gpt-oss-20b",
-        messages: [
-          { role: "system", content: `You are a search agent. Use this context to answer real-time queries. Vector DB:\n${vectorContext}\nWeb:\n${webContext}` },
-          { role: "user", content: prompt },
-        ],
-        max_tokens: 700,
-      });
-      return { aiResponse: res.choices[0]?.message?.content || `[search] ${prompt}` };
-    }
-  } catch (e) {
-    console.warn("search groq failed:", e.message);
+  const context = [
+    vectorContext ? `Vector DB:\n${vectorContext}` : "",
+    webContext ? `Web:\n${webContext}` : "",
+  ].filter(Boolean).join("\n\n");
+  const groq = getGroq();
+  if (!groq) {
+    throw new AgentError("MODEL_UNAVAILABLE", "The search model is not configured on this server.");
   }
-  return { aiResponse: `[search] ${prompt}\nContext:\n${context.slice(0,600)}` };
+  try {
+    const res = await track("search", "groq", "openai/gpt-oss-20b", () => groq.chat.completions.create({
+      model: "openai/gpt-oss-20b",
+      messages: [
+        { role: "system", content: `You are a search agent. Use this context to answer real-time queries.\n\n${context}` },
+        { role: "user", content: prompt },
+      ],
+      max_tokens: 700,
+    }));
+    const content = res.choices[0]?.message?.content;
+    if (!content) throw new AgentError("MODEL_UNAVAILABLE", "The search model returned an empty answer.");
+    return { aiResponse: content };
+  } catch (e) {
+    if (e instanceof AgentError) throw e;
+    console.warn("search groq failed:", e.message);
+    throw new AgentError("MODEL_UNAVAILABLE", "The search model is unavailable right now.");
+  }
 };

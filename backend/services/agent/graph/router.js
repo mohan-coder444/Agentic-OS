@@ -1,16 +1,17 @@
 import { getGroq } from "../config/llm.js";
+import { track } from "../config/ledger.js";
 
 // Router agent — if frontend selected a specific agent, use it; else classify via Groq
 export const routerAgent = async (state) => {
   if (state.agent && state.agent !== "auto") {
-    const valid = ["chat", "search", "coding", "pdf", "ppt", "image", "image_gen", "pdf-rag", "image-analyzer"];
+    const valid = ["chat", "search", "coding", "pdf", "ppt", "image", "image_gen", "pdf-rag", "image-analyzer", "local"];
     if (valid.includes(state.agent)) return state.agent === "image_gen" ? "image" : state.agent;
   }
   const prompt = state.prompt || "";
   try {
     const groq = getGroq();
     if (groq) {
-      const res = await groq.chat.completions.create({
+      const res = await track("router", "groq", "openai/gpt-oss-20b", () => groq.chat.completions.create({
         model: "openai/gpt-oss-20b",
         messages: [
           {
@@ -21,7 +22,7 @@ export const routerAgent = async (state) => {
         ],
         temperature: 0,
         max_tokens: 10,
-      });
+      }));
       const choice = res.choices[0]?.message?.content?.trim().toLowerCase();
       if (["chat", "search", "coding", "pdf", "ppt", "image", "image_gen"].includes(choice)) {
         return choice === "image_gen" ? "image" : choice;

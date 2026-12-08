@@ -1,5 +1,7 @@
 import express from "express";
 import { googleLogin, logout, me } from "../controllers/authController.js";
+import { validate } from "../../../shared/http/validate.mjs";
+import { authSchemas } from "../schemas.js";
 
 const router = express.Router();
 
@@ -9,7 +11,7 @@ router.get("/api", (req, res) => {
 });
 
 // Google sign-in: frontend sends { idToken } from "Continue with Google"
-router.post("/google", googleLogin);
+router.post("/google", validate(authSchemas.googleLogin), googleLogin);
 
 // Session management (cookie + Redis)
 router.post("/logout", logout);

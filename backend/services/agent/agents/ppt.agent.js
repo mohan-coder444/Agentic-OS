@@ -1,6 +1,7 @@
 import { getMistral } from "../config/llm.js";
 import { uploadToS3 } from "../config/s3.js";
 import { generatePpt } from "../utils/generatePpt.js";
+import { AgentError } from "../utils/agentError.js";
 
 // Strip markdown fences / prose around JSON so JSON.parse doesn't choke
 const cleanJson = (text) => {
@@ -25,7 +26,7 @@ export const pptAgent = async (state) => {
       console.log("[ppt] DeepSeek succeeded");
     }
   } catch (e) {
-    console.warn("ppt DeepSeek failed, fallback to Mistral:", e.message.slice(0,100));
+    console.warn("ppt DeepSeek failed, fallback to Mistral:", e?.message?.slice(0,100));
   }
   if (!data) {
   try {
@@ -41,23 +42,23 @@ export const pptAgent = async (state) => {
   }
   }
   if (!data || !data.slides) {
-    // Fallback: try Mistral, then Groq, then stub
+    // Fallback: try Mistral, then Groq, then fail loudly
     try {
       const mistral = getMistral();
       if (mistral) {
         const res = await mistral.chat.complete({ model: "mistral-small-latest", messages: [{ role: "user", content: `Create outline for PPT about: ${prompt}` }], maxTokens: 700 });
         if (res.choices?.[0]?.message?.content) return { aiResponse: res.choices[0].message.content };
       }
-    } catch (e) { console.warn("ppt Mistral fallback failed:", e.message.slice(0,80)); }
+    } catch (e) { console.warn("ppt Mistral fallback failed:", e?.message?.slice(0,80)); }
     try {
       const { getGroq } = await import("../config/llm.js");
       const groq = getGroq();
       if (groq) {
-        const res = await groq.chat.completions.create({ model: "openai/gpt-oss-20b", messages: [{ role: "user", content: `Create a PPT outline for: ${prompt}. Provide title and 6 slides with points.` }], max_tokens: 700 });
+        const res = await groq.chat.completions.create({ model: "openai/gpt-oss-20b", messages: [{ role: "user", content: `Create an outline for a presentation about: ${prompt}. Provide title and 6 slides with points.` }], max_tokens: 700 });
         if (res.choices?.[0]?.message?.content) return { aiResponse: res.choices[0].message.content };
       }
-    } catch (e) { console.warn("ppt Groq fallback failed:", e.message.slice(0,80)); }
-    return { aiResponse: `[ppt] PPT outline for: ${prompt} (stub — all LLMs rate-limited)` };
+    } catch (e) { console.warn("ppt Groq fallback failed:", e?.message?.slice(0,80)); }
+    throw new AgentError("MODEL_UNAVAILABLE", "No presentation model is available right now.");
   }
   try {
     const ppt = await generatePpt(data);
@@ -67,6 +68,10 @@ export const pptAgent = async (state) => {
     return { aiResponse: `## PPT Generated\n**${data.title}**\n[Download PPT](${url})\n*Link expires in 10 minutes*\n\nSlides: ${data.slides.length}` };
   } catch (e) {
     console.warn("ppt gen failed:", e.message);
-    return { aiResponse: `PPT data for: ${prompt}\n\n${JSON.stringify(data, null, 2)}` };
+    // The slide content is real, so it is a real answer; the file is not.
+    const outline = (data.slides || [])
+      .map((s) => `- **${s.title}**\n${(s.points || []).map((p) => `  - ${p}`).join("\n")}`)
+      .join("\n");
+    return { aiResponse: `## ${data.title || prompt}\n\n${outline}\n\n---\nNo .pptx file was created: ${e.message}` };
   }
 };

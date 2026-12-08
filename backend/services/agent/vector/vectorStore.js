@@ -1,129 +1,139 @@
 import { ChromaClient } from "chromadb";
+import { record } from "../config/ledger.js";
+import { randomUUID } from "node:crypto";
+
+// Test seam: lets the unit tests replace the Chroma collection and the
+// embedder without a network. Never set in production code.
+let testBackend = null;
+export function __setVectorBackendForTest(backend) {
+  testBackend = backend;
+}
+
+// Embedding providers, in order. The active provider is picked ONCE per
+// process (sticky) so a restart never mixes vector spaces inside one
+// collection — mixed dimensions silently corrupt retrieval.
+//   1. Mistral API (existing data is Mistral-dimensioned)
+//   2. Local Ollama (nomic-embed-text, free, GPU/CPU local)
+// There is deliberately NO hash-based fallback: fake vectors make retrieval
+// garbage while looking healthy. No provider => loud error, not fake data.
 
 let client = null;
 let collection = null;
+let activeEmbedder = null; // 'mistral' | 'ollama'
 
-// Mistral embeddings via API
+function ollamaBase() {
+  const raw = process.env.OLLAMA_EMBED_URL || process.env.LOCAL_LLM_URL || "http://host.docker.internal:11434/v1";
+  return raw.replace(/\/v1\/?$/, "");
+}
+
 async function mistralEmbed(texts) {
   const apiKey = process.env.MISTRAL_API_KEY;
   if (!apiKey) throw new Error("MISTRAL_API_KEY not set");
+  const start = Date.now();
   const res = await fetch("https://api.mistral.ai/v1/embeddings", {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
     body: JSON.stringify({ model: "mistral-embed", input: texts }),
   });
   const data = await res.json();
-  if (!data.data) throw new Error(`Mistral embed failed: ${JSON.stringify(data).slice(0,300)}`);
+  if (!data.data) throw new Error(`Mistral embed failed: ${JSON.stringify(data).slice(0, 300)}`);
+  record({
+    agent: "vector", provider: "mistral", model: "mistral-embed",
+    inputTokens: data.usage?.prompt_tokens ?? 0, outputTokens: 0, latencyMs: Date.now() - start, ok: true,
+  });
   return data.data.map((d) => d.embedding);
 }
 
-// Fake deterministic fallback (if Mistral fails, no key, or offline)
-function fakeEmbed(text) {
-  const dim = 384;
-  const vec = new Array(dim).fill(0);
-  let hash = 0;
-  for (let i = 0; i < text.length; i++) {
-    hash = ((hash << 5) - hash + text.charCodeAt(i)) | 0;
-    vec[i % dim] += (hash % 100) / 100;
-  }
-  const norm = Math.sqrt(vec.reduce((s, v) => s + v * v, 0)) || 1;
-  return vec.map((v) => v / norm);
+async function ollamaEmbed(texts) {
+  const model = process.env.OLLAMA_EMBED_MODEL || "nomic-embed-text";
+  const start = Date.now();
+  const res = await fetch(`${ollamaBase()}/api/embed`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model, input: texts }),
+  });
+  if (!res.ok) throw new Error(`Ollama embed HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  const data = await res.json();
+  if (!data.embeddings) throw new Error(`Ollama embed failed: ${JSON.stringify(data).slice(0, 300)}`);
+  record({
+    agent: "vector", provider: "ollama-local", model,
+    inputTokens: data.prompt_eval_count ?? 0, outputTokens: 0, latencyMs: Date.now() - start, ok: true,
+  });
+  return data.embeddings;
 }
 
 async function embed(texts) {
-  try {
-    return await mistralEmbed(texts);
-  } catch (e) {
-    console.warn("[vector] Mistral embed failed, fallback to fake:", e.message);
-    return texts.map((t) => fakeEmbed(t));
+  const order = activeEmbedder
+    ? [activeEmbedder]
+    : ["mistral", "ollama"];
+  const errors = [];
+  for (const name of order) {
+    try {
+      const vecs = name === "mistral" ? await mistralEmbed(texts) : await ollamaEmbed(texts);
+      if (!activeEmbedder) {
+        activeEmbedder = name;
+        console.log(`[vector] embedder pinned: ${name}`);
+      }
+      return vecs;
+    } catch (e) {
+      errors.push(`${name}: ${e.message}`);
+    }
   }
+  throw new Error(
+    `No embedding provider available (${errors.join(" | ")}). ` +
+    `Set MISTRAL_API_KEY or run Ollama with '${process.env.OLLAMA_EMBED_MODEL || "nomic-embed-text"}' pulled. ` +
+    `Refusing hash fallback — fake vectors corrupt retrieval silently.`
+  );
 }
 
 async function getCollection() {
+  if (testBackend) return testBackend.collection;
   if (collection) return collection;
+  // CHROMA_URL defaults to the compose service name. Native runs
+  // (npm run dev) must set CHROMA_URL=http://localhost:8100.
+  client = new ChromaClient({ path: process.env.CHROMA_URL || "http://chromadb:8000" });
+  // Let connection errors throw: a missing Chroma must be visible,
+  // not silently replaced by an in-memory store that loses everything.
+  collection = await client.getOrCreateCollection({
+    name: "cortex_docs",
+    embeddingFunction: {
+      generate: async (texts) => await embed(texts),
+    },
+  });
+  return collection;
+}
+
+export async function addDocuments(newDocs, userId) {
+  if (!userId) throw new Error("addDocuments needs the owner's userId");
+  const col = await getCollection();
+  const ids = newDocs.map(() => randomUUID());
+  const docs = newDocs.map((d) => d.content || d.pageContent);
+  const embeddings = await (testBackend?.embed || embed)(docs);
+  // The owner is written LAST, so client-supplied metadata can never set it.
+  const metadatas = newDocs.map((d) => ({ source: "ingest", ...(d.metadata || {}), userId: String(userId) }));
+  await col.add({ ids, documents: docs, embeddings, metadatas });
+  console.log(`[vector] Chroma added ${newDocs.length} docs`);
+}
+
+export async function similaritySearch(query, k = 3, userId) {
+  if (!userId) {
+    console.warn("[vector] search without a userId — returning nothing");
+    return "";
+  }
+  const col = await getCollection();
+  const results = await col.query({ queryTexts: [query], nResults: k, where: { userId: String(userId) } });
+  const docs = results.documents?.[0] || [];
+  return docs.length > 0 ? docs.join("\n---\n") : "";
+}
+
+export async function listDocs(userId) {
+  if (!userId) return { count: 0 };
   try {
-    client = new ChromaClient();
-    // Try to create collection with custom embedding function that uses our embed
-    collection = await client.getOrCreateCollection({
-      name: "cortex_docs",
-      embeddingFunction: {
-        generate: async (texts) => await embed(texts),
-      },
-    });
-    const count = await collection.count();
-    if (count === 0) {
-      await collection.add({
-        ids: ["1", "2", "3"],
-        documents: [
-          "Cortex AI is a Multi-Agent platform with Chat, Search, Coding, PDF, PPT, Image agents. Router picks the agent via LangGraph.",
-          "Trending watches on Amazon in 2025: Titan Smart Watch, Noise ColorFit, Fire-Boltt Phoenix, all with AMOLED and 7-day battery. Prices $50-$400, 4.5+ stars.",
-          "JavaScript is a high-level language for web, Node.js, etc. Use React for UI, Vite for build, Tailwind for CSS.",
-        ],
-        metadatas: [{ source: "intro" }, { source: "watches" }, { source: "js" }],
-      });
-      console.log("[vector] Chroma seeded 3 docs with Mistral/fake embeddings");
-    }
-    return collection;
+    const col = await getCollection();
+    const result = await col.get({ where: { userId: String(userId) }, include: ["metadatas"] });
+    return { count: result.ids.length };
   } catch (e) {
-    console.warn("[vector] Chroma init failed, fallback to in-memory:", e.message);
-    return null;
+    console.warn("[vector] listDocs unavailable:", e.message);
+    return { count: 0, error: e.message };
   }
-}
-
-// Fallback in-memory when Chroma not available
-const fallbackDocs = [
-  { id: "1", pageContent: "Cortex AI is a Multi-Agent platform with Chat, Search, Coding, PDF, PPT, Image agents. Router picks the agent via LangGraph.", metadata: { source: "intro" }, embedding: fakeEmbed("Cortex AI is a Multi-Agent platform") },
-  { id: "2", pageContent: "Trending watches on Amazon in 2025: Titan Smart Watch, Noise ColorFit, Fire-Boltt Phoenix, all with AMOLED and 7-day battery. Prices $50-$400, 4.5+ stars.", metadata: { source: "watches" }, embedding: fakeEmbed("Trending watches on Amazon") },
-  { id: "3", pageContent: "JavaScript is a high-level language for web, Node.js, etc. Use React for UI, Vite for build, Tailwind for CSS.", metadata: { source: "js" }, embedding: fakeEmbed("JavaScript is a high-level language") },
-];
-let nextId = 4;
-
-function cosine(a, b) {
-  let dot = 0;
-  for (let i = 0; i < a.length; i++) dot += a[i] * b[i];
-  return dot;
-}
-
-export async function addDocuments(newDocs) {
-  const col = await getCollection();
-  if (col) {
-    const ids = newDocs.map((_, i) => `doc_${Date.now()}_${i}`);
-    const docs = newDocs.map((d) => d.content || d.pageContent);
-    const embeddings = await embed(docs);
-    await col.add({ ids, documents: docs, embeddings, metadatas: newDocs.map((d) => d.metadata || {}) });
-    console.log(`[vector] Chroma added ${newDocs.length} docs`);
-    return;
-  }
-  for (const d of newDocs) {
-    const content = d.content || d.pageContent;
-    fallbackDocs.push({ id: String(nextId++), pageContent: content, metadata: d.metadata || {}, embedding: fakeEmbed(content) });
-  }
-  console.log(`[vector] fallback added ${newDocs.length} docs, total ${fallbackDocs.length}`);
-}
-
-export async function similaritySearch(query, k = 3) {
-  const col = await getCollection();
-  if (col) {
-    try {
-      const results = await col.query({ queryTexts: [query], nResults: k });
-      const docs = results.documents?.[0] || [];
-      if (docs.length > 0) {
-        console.log(`[vector] Chroma query "${query.slice(0,30)}" → ${docs.length} docs`);
-        return docs.join("\n---\n");
-      }
-    } catch (e) {
-      console.warn("[vector] Chroma query failed, fallback:", e.message);
-    }
-  }
-  const qEmb = fakeEmbed(query);
-  const scored = fallbackDocs.map((d) => ({ doc: d, score: cosine(qEmb, d.embedding) }));
-  scored.sort((a, b) => b.score - a.score);
-  const top = scored.slice(0, k);
-  console.log(`[vector] fallback query "${query.slice(0,30)}" scores:`, top.map((s) => `${s.doc.metadata?.source || s.doc.id}:${s.score.toFixed(2)}`).join(", "));
-  return top.map((s) => s.doc.pageContent).join("\n---\n");
-}
-
-export function listDocs() {
-  // For Chroma, we can't easily list without query, so return fallback count
-  return fallbackDocs.map((d) => ({ id: d.id, source: d.metadata.source, content: d.pageContent.slice(0,60) }));
 }

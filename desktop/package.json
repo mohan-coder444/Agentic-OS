@@ -1,0 +1,25 @@
+{
+  "name": "nexus-ai-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Nexus AI desktop application",
+  "author": {
+    "name": "Nexus AI"
+  },
+  "type": "module",
+  "main": "main.js",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "start": "electron .",
+    "test": "node smoke.run.mjs",
+    "build": "node build.js",
+    "package": "node build.js"
+  },
+  "devDependencies": {
+    "electron": "^45.3.0",
+    "electron-builder": "^26.18.0",
+    "sharp": "^0.34.4"
+  }
+}

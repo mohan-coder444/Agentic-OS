@@ -1,0 +1,58 @@
+appId: com.nexusai.desktop
+productName: Nexus AI
+copyright: Nexus AI
+directories:
+  output: release
+  buildResources: icons
+# The Firebase configuration must be in the bundle that ships. Without it the
+# app renders but can never sign in, and nothing else would catch that.
+#
+# beforePack is the earliest hook that runs on every packaging route, and it
+# runs before the app directory is assembled, so a build that fails the check
+# leaves no half-built artifact behind. It throws rather than warns, which
+# makes electron-builder exit non-zero.
+#
+# The same check runs in build.js before electron-builder is even started;
+# this one is the backstop for a packaging run started any other way.
+#
+# electron-builder resolves a hook path relative to the working directory, so
+# this step must be run from desktop/ — which is where npm run package runs it
+# from, and where the config's own relative paths point.
+beforePack: ./build-guard.js
+files:
+  - main.js
+  - preload.cjs
+  - static-server.js
+  - health.js
+  - docker.js
+  - settings.js
+  # main.js imports this module. Omitting it from the package does not fail
+  # the build — it produces an app that starts, serves nothing, and never
+  # opens a window. Keep this line.
+  - windowPolicy.js
+  - package.json
+extraResources:
+  - from: ../frontend/dist
+    to: dist
+    filter:
+      - "**/*"
+asar: true
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  icon: icons/icon.png
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Nexus AI
+  artifactName: "Nexus AI Setup ${version}.exe"
+portable:
+  artifactName: "Nexus AI ${version}.exe"

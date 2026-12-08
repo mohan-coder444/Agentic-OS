@@ -27,7 +27,12 @@ const fileFilter = (req, file, cb) => {
   if (ACCEPTED[file.mimetype] || file.mimetype.startsWith("image/")) {
     cb(null, true);
   } else {
-    cb(new Error(`Unsupported type: ${file.mimetype}. Allowed: PDF, PPTX, image.`), false);
+    const err = new Error(`Unsupported type: ${file.mimetype}. Allowed: PDF, PPTX, image.`);
+    // The shared error handler passes a status+code error through unchanged,
+    // so an unsupported upload is a 400 and not a 500.
+    err.status = 400;
+    err.code = "INVALID_INPUT";
+    cb(err, false);
   }
 };
 

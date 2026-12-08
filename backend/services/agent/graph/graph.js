@@ -7,6 +7,7 @@ import { pptAgent } from "../agents/ppt.agent.js";
 import { imageAgent } from "../agents/image.agent.js";
 import { pdfRagAgent } from "../agents/pdf-rag.agent.js";
 import { imageAnalyzerAgent } from "../agents/image-analyzer.agent.js";
+import { localAgent } from "../agents/local.agent.js";
 
 // Simple graph without LangGraph dependency (stub)
 // When you install @langchain/langgraph, replace this with StateGraph workflow
@@ -20,6 +21,7 @@ const agents = {
   image: imageAgent,
   "pdf-rag": pdfRagAgent,
   "image-analyzer": imageAnalyzerAgent,
+  local: localAgent,
 };
 
 export const graph = {

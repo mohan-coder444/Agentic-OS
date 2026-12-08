@@ -13,7 +13,7 @@
   },
   "scripts": {
     "start": "electron .",
-    "test": "node smoke.run.mjs",
+    "test": "node smoke.run.mjs && node --test browser-sign-in.test.mjs",
     "build": "node build.js",
     "package": "node build.js"
   },

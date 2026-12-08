@@ -61,7 +61,7 @@ runCase("App renders ServicesGate before the login screen", () => {
   // ServicesGate sits above an import of AuthScreen whatever the render order
   // is, so comparing those offsets would prove nothing.
   const gateReturn = app.indexOf("if (isDesktop() && !servicesReady)");
-  const authReturn = app.indexOf("if (!user) return <AuthScreen");
+  const authReturn = app.search(/if \(!user\)\s*\{\s*return\s*\(\s*<AuthScreen\b/);
   assert(gateReturn > -1, "App has the ServicesGate early return");
   assert(authReturn > -1, "App has the AuthScreen early return");
   assert(gateReturn < authReturn, "ServicesGate is rendered before AuthScreen");

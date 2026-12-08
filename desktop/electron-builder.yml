@@ -30,6 +30,9 @@ files:
   # the build — it produces an app that starts, serves nothing, and never
   # opens a window. Keep this line.
   - windowPolicy.js
+  # main.js and static-server.js import this module. Leaving it out produces
+  # an app that cannot start the browser sign-in handoff at all.
+  - browser-sign-in.js
   - package.json
 extraResources:
   - from: ../frontend/dist

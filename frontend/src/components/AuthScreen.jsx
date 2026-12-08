@@ -32,7 +32,7 @@ const CAPABILITIES = [
   },
 ];
 
-export default function AuthScreen({ onLogin, loggingIn }) {
+export default function AuthScreen({ onLogin, onCancel, loggingIn, waitingForBrowser, desktop = false }) {
   return (
     <div className="relative flex min-h-[100dvh] flex-col overflow-hidden bg-bg text-ink">
       <div className="grain" aria-hidden="true" />
@@ -77,7 +77,9 @@ export default function AuthScreen({ onLogin, loggingIn }) {
               Welcome back
             </h2>
             <p className="mt-2.5 text-[13px] leading-relaxed text-muted">
-              Continue with your college Google account to open your workspace.
+              {desktop
+                ? "Continue with your college Google account. Chrome opens for Google sign-in, then Nexus continues here."
+                : "Continue with your college Google account to open your workspace."}
             </p>
 
             <button
@@ -89,7 +91,7 @@ export default function AuthScreen({ onLogin, loggingIn }) {
               {loggingIn ? (
                 <>
                   <HiOutlineArrowPath className="h-4 w-4 animate-spin" aria-hidden="true" />
-                  Opening Google…
+                  {desktop ? (waitingForBrowser ? "Waiting for Chrome…" : "Finishing sign-in…") : "Opening Google…"}
                 </>
               ) : (
                 <>
@@ -99,10 +101,22 @@ export default function AuthScreen({ onLogin, loggingIn }) {
               )}
             </button>
 
+            {waitingForBrowser && onCancel && (
+              <button
+                type="button"
+                onClick={onCancel}
+                className="mt-2 h-9 w-full rounded-[10px] text-[12px] font-medium text-muted transition-colors duration-150 hover:bg-surface2 hover:text-ink"
+              >
+                Cancel sign-in
+              </button>
+            )}
+
             <div className="mt-5 h-px bg-line" />
 
             <p className="mt-4 text-[11px] leading-relaxed text-subtle">
-              Cookie-based session. If the popup is blocked, allow popups for this site and try again.
+              {desktop
+                ? "Sign-in runs in Chrome, so Google sees a normal browser. The desktop app keeps the session."
+                : "Cookie-based session. If the popup is blocked, allow popups for this site and try again."}
             </p>
           </div>
 

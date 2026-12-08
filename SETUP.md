@@ -166,7 +166,10 @@ FRONTEND_URLS=http://localhost:5173,http://localhost:4321,https://agentic-os-nu-
 Verify the desktop app (Docker stack running):
 
 ```bash
-cd desktop
+cd frontend
+npm run build -- --mode desktop
+
+cd ../desktop
 npm test                    # unit cases for the desktop modules
 
 cd ../frontend
@@ -174,9 +177,10 @@ npm run test:gate           # services-gate wiring
 npm run smoke:electron      # launches the real app and checks it at runtime
 ```
 
-Google sign-in through the app's popup cannot be automated. Check it by hand
-after a build: install, launch, sign in, quit, relaunch, and confirm the session
-is still there.
+Desktop Google sign-in opens Chrome. Enable Google sign-in and authorize
+`localhost` in the Firebase project used by the desktop build and the backend.
+Check the flow with a real account: install, launch, sign in through Chrome,
+quit, relaunch, confirm the session is still there, and log out.
 
 ## Token ledger (cost accounting)
 

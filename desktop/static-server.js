@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
 import { createReadStream, existsSync, statSync } from "node:fs";
 import { basename, extname, join, normalize, resolve, sep } from "node:path";
+import { MAX_HANDOFF_BYTES, SIGN_IN_CALLBACK, SIGN_IN_PAGE } from "./browser-sign-in.js";
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -52,16 +53,81 @@ function resolveFile(root, decodedPath) {
   return null;
 }
 
-export function createStaticServer({ rootDir, port }) {
+const HANDOFF_REQUEST_MS = 5000;
+const SIGN_IN_CSP = [
+  "default-src 'none'", "script-src 'self' https://apis.google.com", "style-src 'self'",
+  "connect-src 'self' https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com",
+  "frame-src https:", "frame-ancestors 'none'", "base-uri 'none'", "form-action 'none'",
+].join("; ");
+
+function handoffResponse(res, status) {
+  res.writeHead(status, { "Cache-Control": "no-store", Connection: "close" });
+  res.end();
+}
+
+function receiveSignIn(req, res, host, completeSignIn) {
+  const headers = req.headersDistinct;
+  const length = Number(req.headers["content-length"]);
+  if (!completeSignIn || req.method !== "POST" || req.url !== SIGN_IN_CALLBACK ||
+      headers.host?.length !== 1 || headers.host[0] !== host ||
+      headers.origin?.length !== 1 || headers.origin[0] !== `http://${host}` ||
+      headers["content-type"]?.length !== 1 || headers["content-type"][0] !== "application/json" ||
+      headers["content-encoding"] || headers["transfer-encoding"] ||
+      !Number.isSafeInteger(length) || length <= 0 || length > MAX_HANDOFF_BYTES) {
+    handoffResponse(res, 400);
+    return;
+  }
+
+  let size = 0;
+  const chunks = [];
+  const deadline = Date.now() + HANDOFF_REQUEST_MS;
+  const timer = setTimeout(() => handoffResponse(res, 408), HANDOFF_REQUEST_MS);
+  res.once("close", () => clearTimeout(timer));
+  req.on("error", () => {
+    if (!res.writableEnded) handoffResponse(res, 400);
+  });
+  req.on("data", (chunk) => {
+    if (res.writableEnded) return;
+    size += chunk.length;
+    if (size > length || Date.now() >= deadline) {
+      handoffResponse(res, 400);
+    } else {
+      chunks.push(chunk);
+    }
+  });
+  req.on("end", () => {
+    if (res.writableEnded) return;
+    clearTimeout(timer);
+    if (size !== length || Date.now() >= deadline) return handoffResponse(res, 400);
+    try {
+      const payload = JSON.parse(Buffer.concat(chunks, size).toString("utf8"));
+      handoffResponse(res, completeSignIn(payload) ? 204 : 400);
+    } catch {
+      handoffResponse(res, 400);
+    }
+  });
+}
+
+export function createStaticServer({ rootDir, port, completeSignIn }) {
   // The root is normalized once, up front. The traversal guard below compares
   // a resolved path against the root, and the two have to be spelled the same
   // way: an unnormalized root (say "dist/" with forward slashes) rejects
   // every file, and the server then quietly answers scripts with index.html.
   const root = resolve(rootDir);
+  const signInFile = join(root, SIGN_IN_PAGE).toLowerCase();
   const servers = [];
 
   const handler = (req, res) => {
     const decoded = decodePath(req.url || "/");
+    const host = `localhost:${boundPort}`;
+    if (decoded === SIGN_IN_CALLBACK) {
+      receiveSignIn(req, res, host, completeSignIn);
+      return;
+    }
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      handoffResponse(res, 405);
+      return;
+    }
     if (decoded === null) {
       res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
       res.end("Bad request");
@@ -71,6 +137,12 @@ export function createStaticServer({ rootDir, port }) {
     const file = resolveFile(root, decoded);
     const extension = file ? extname(file).toLowerCase() : "";
     const isDocument = !file || extension === ".html";
+    const isSignIn = file?.toLowerCase() === signInFile;
+    if ((isSignIn || decoded === SIGN_IN_PAGE) &&
+        (!isSignIn || !completeSignIn || req.url !== SIGN_IN_PAGE || req.headers.host !== host)) {
+      handoffResponse(res, 404);
+      return;
+    }
 
     if (file) {
       const headers = {
@@ -89,6 +161,10 @@ export function createStaticServer({ rootDir, port }) {
       if (isDocument) {
         // Firebase's popup flow needs a live window.opener.
         headers["Cross-Origin-Opener-Policy"] = "same-origin-allow-popups";
+      }
+      if (isSignIn) {
+        headers["Content-Security-Policy"] = SIGN_IN_CSP;
+        headers["Referrer-Policy"] = "no-referrer";
       }
       res.writeHead(200, headers);
       createReadStream(file).pipe(res);

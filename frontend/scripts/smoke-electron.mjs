@@ -5,7 +5,7 @@
 // The browser-mode smoke test drives the Vite dev server. None of the desktop
 // application's properties are visible there: the desktop app serves the
 // built frontend from its own local interface server, hands the renderer a
-// four-function preload bridge, and refuses to let a bridge-holding window
+// six-function preload bridge, and refuses to let a bridge-holding window
 // navigate off its own origin. This script launches the real Electron
 // application and asserts the properties that only exist at runtime:
 //
@@ -13,7 +13,7 @@
 //     hostname "localhost"
 //   - the served document carries the popup-friendly COOP header
 //   - the renderer has no Node access
-//   - the bridge exposes exactly four functions
+//   - the bridge exposes exactly six functions
 //   - the auth popup opens as a live window with a usable window.opener
 //   - a window that holds the bridge may not navigate off the app origin
 //
@@ -37,8 +37,8 @@ const desktopDir = resolve(frontendDir, "..", "desktop");
 // is a prefix of "http://localhost:4321.example.com".
 const APP_ORIGIN = "http://localhost:4321";
 
-// The four functions the preload bridge exposes, and nothing else.
-const BRIDGE_FUNCTIONS = "pickProjectFolder,startServices,status,stopServices";
+// The six functions the preload bridge exposes, and nothing else.
+const BRIDGE_FUNCTIONS = "cancelSignIn,pickProjectFolder,signIn,startServices,status,stopServices";
 
 // An auth origin. The window policy allows an https host that ends in
 // ".firebaseapp.com" to open a window of its own, and that window has to
@@ -184,7 +184,7 @@ async function assertElectronApp(app) {
     return { names, types: names.map((name) => typeof nexus[name]) };
   });
   step(
-    "bridge exposes exactly four functions",
+    "bridge exposes exactly six functions",
     bridge.names.join(",") === BRIDGE_FUNCTIONS && bridge.types.every((type) => type === "function"),
     `${bridge.names.join(",")} (${bridge.types.join(",")})`
   );
@@ -356,7 +356,14 @@ export async function runElectronSmoke() {
   } catch (error) {
     step("the Electron smoke run completed", false, error.message);
   } finally {
-    await app.close().catch(() => {});
+    const child = app.process();
+    try {
+      await withTimeout(app.close(), 10000, "Electron shutdown");
+      step("the app exits cleanly", child.exitCode === 0, `exit code ${child.exitCode}`);
+    } catch (error) {
+      child.kill();
+      step("the app exits cleanly", false, error.message);
+    }
   }
 
   const failed = steps.filter((entry) => !entry.ok);

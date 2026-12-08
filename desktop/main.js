@@ -7,6 +7,7 @@ import { getStatus, resetHealthCache } from "./health.js";
 import { startServices, stopServices } from "./docker.js";
 import { getSettings, setProjectFolder } from "./settings.js";
 import { resolveWindowOpen, isAllowedNavigation, preloadForKind, holdsBridge } from "./windowPolicy.js";
+import { createBrowserSignIn, isSignInSender, openSignInBrowser } from "./browser-sign-in.js";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 const PORT = 4321;
@@ -30,6 +31,12 @@ const DIST_DIR = app.isPackaged
 
 let server = null;
 let mainWindow = null;
+let signIn = null;
+
+// The renderer document that owns the bridge. The sign-in IPC is accepted
+// only from this exact top-level document, not from a child window and not
+// from a page that merely runs on the same origin.
+const APP_DOCUMENT = `${APP_ORIGIN}/`;
 
 // IPC handlers are registered before the window opens so the renderer's first
 // status call always finds a handler.
@@ -79,6 +86,33 @@ ipcMain.handle("nexus:pick-project-folder", async () => {
   };
 });
 
+// Browser sign-in.
+//
+// Google refuses its account chooser inside Electron's embedded user agent
+// ("This browser or app may not be secure"), so the desktop app opens the
+// sign-in page in the user's real Chrome instead. The page posts the Firebase
+// ID token back to this process over the loopback listener; the renderer then
+// exchanges it at the existing /auth/google endpoint, so the session cookie
+// is still issued by the gateway and never handled here.
+//
+// The token reaches only the one IPC call that started the attempt. There is
+// no lookup, broadcast, disk write, or replay queue.
+ipcMain.handle("nexus:sign-in", (event) => {
+  const owner = mainWindow?.webContents;
+  const isOwnerActive = () => isSignInSender(event, owner, APP_DOCUMENT);
+  if (!signIn || !isOwnerActive()) {
+    return { ok: false, code: "unavailable" };
+  }
+  return signIn.start(owner, isOwnerActive);
+});
+
+ipcMain.handle("nexus:sign-in-cancel", (event) => {
+  if (!signIn || !mainWindow || !isSignInSender(event, mainWindow.webContents, APP_DOCUMENT)) {
+    return { ok: false, code: "unavailable" };
+  }
+  return { ok: signIn.cancel(mainWindow.webContents) };
+});
+
 // The navigation guard, applied to a window that holds the preload bridge.
 //
 // A window that holds the bridge must not navigate to a foreign origin: the
@@ -107,6 +141,20 @@ async function createWindow() {
   });
 
   mainWindow.once("ready-to-show", () => mainWindow.show());
+
+  // A reload or a navigation replaces the document that started the sign-in.
+  // The pending attempt belonged to the old document, so it is cancelled
+  // rather than allowed to resolve into a page that no longer exists.
+  const signInOwner = mainWindow.webContents;
+  signInOwner.on("did-start-navigation", (event, url, isInPlace, isMainFrame) => {
+    if (isMainFrame && signIn) signIn.cancel(signInOwner);
+  });
+  signInOwner.on("render-process-gone", () => signIn?.cancel(signInOwner));
+
+  mainWindow.on("closed", () => {
+    if (signIn) signIn.cancel(signInOwner);
+    mainWindow = null;
+  });
 
   // The window-open decision is made by the shared policy.
   //
@@ -225,7 +273,21 @@ app
     // temporary path.
     process.env.NEXUS_USER_DATA = app.getPath("userData");
 
-    server = createStaticServer({ rootDir: DIST_DIR, port: PORT });
+    signIn = createBrowserSignIn({
+      port: PORT,
+      openBrowser: (url, isCurrent) =>
+        openSignInBrowser(url, {
+          port: PORT,
+          isCurrent,
+          openDefault: (target) => shell.openExternal(target),
+        }),
+    });
+
+    server = createStaticServer({
+      rootDir: DIST_DIR,
+      port: PORT,
+      completeSignIn: (payload) => signIn.complete(payload),
+    });
     try {
       await server.ready();
     } catch (error) {

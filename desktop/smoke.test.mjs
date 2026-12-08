@@ -266,6 +266,24 @@ runCase("static server serves built assets as JavaScript, not the HTML fallback"
   }
 });
 
+// The browser sign-in page is a second entry point in the same build. It is
+// only reachable through the desktop static server, and only when that server
+// has a handoff registered - otherwise the capability it carries could never
+// be returned and the page would be a dead end.
+runCase("the sign-in page ships with the build and is closed without a handoff", async () => {
+  const page = readFileSync(join(DIST_DIR, "desktop-sign-in.html"), "utf8");
+  assert(/<script type="module" [^>]*src="\/assets\//.test(page), "the page loads its hashed bundle");
+
+  const server = createStaticServer({ rootDir: DIST_DIR, port: 0 });
+  await server.ready();
+  try {
+    const response = await fetchFrom(server.port, "localhost", "/desktop-sign-in.html");
+    assertEqual(response.status, 404, "without a handoff the page is not served");
+  } finally {
+    await server.close();
+  }
+});
+
 runCase("static server survives a malformed request URL", async () => {
   const server = createStaticServer({ rootDir: DIST_DIR, port: 0 });
   await server.ready();
@@ -507,18 +525,18 @@ runCase("a project folder that no longer exists is not reported as a missing doc
 // --- Preload bridge ------------------------------------------------------
 //
 // The bridge is the only thing the renderer can reach. It must expose
-// exactly the four documented actions and nothing else.
+// exactly the six documented actions and nothing else.
 
-runCase("preload exposes exactly the four bridge functions", async () => {
+runCase("preload exposes exactly the six bridge functions", async () => {
   const source = await readFile(resolve(here, "preload.cjs"), "utf8");
-  for (const name of ["status", "startServices", "stopServices", "pickProjectFolder"]) {
+  for (const name of ["status", "startServices", "stopServices", "pickProjectFolder", "signIn", "cancelSignIn"]) {
     assert(source.includes(`${name}:`), `preload exposes ${name}`);
   }
-  // Nothing beyond the four functions may cross the bridge.
+  // Nothing beyond the six functions may cross the bridge.
   const exposed = [...source.matchAll(/^\s{2}(\w+):/gm)].map((match) => match[1]);
   assertEqual(
     exposed.sort().join(","),
-    "pickProjectFolder,startServices,status,stopServices",
+    "cancelSignIn,pickProjectFolder,signIn,startServices,status,stopServices",
     "preload surface"
   );
   // A sandboxed preload must be CommonJS and must not pull in Node modules.
@@ -528,14 +546,14 @@ runCase("preload exposes exactly the four bridge functions", async () => {
   assert(!/require\("(?!electron")/.test(source), "preload must not require other modules");
 });
 
-// The main process wires the preload's four channels to handlers. The
+// The main process wires the preload's six channels to handlers. The
 // channel names are the contract between the two halves, so they are asserted
 // on both sides: the preload invokes them, and main.js handles them.
 runCase("main process handles every channel the preload invokes", async () => {
   const preload = await readFile(resolve(here, "preload.cjs"), "utf8");
   const main = await readFile(resolve(here, "main.js"), "utf8");
   const invoked = [...preload.matchAll(/ipcRenderer\.invoke\("([^"]+)"\)/g)].map((m) => m[1]);
-  assertEqual(invoked.length, 4, "the preload invokes four channels");
+  assertEqual(invoked.length, 6, "the preload invokes six channels");
   for (const channel of invoked) {
     assert(main.includes(`ipcMain.handle("${channel}"`), `main.js handles ${channel}`);
   }
@@ -889,8 +907,22 @@ runCase("the build tells a missing frontend build apart from a missing configura
   }
 });
 
-// readBuiltBundle is the only part of the guard that touches the filesystem,
-// so it is tested against fixtures rather than a real build.
+runCase("packaging rejects a configured web build without the desktop sign-in page", async () => {
+  const { checkFrontendConfig } = await import("./build-guard.js");
+  const web = await mkdtemp(resolve(tmpdir(), "nexus-web-build-"));
+  try {
+    await mkdir(resolve(web, "assets"));
+    await writeFile(
+      resolve(web, "assets", "index-abc.js"),
+      `const c={apiKey:"AIzaSy${"A".repeat(33)}",authDomain:"x.firebaseapp.com",projectId:"x",appId:"x"};`
+    );
+    assertEqual((await checkFrontendConfig(web)).kind, "missing-sign-in-page", "a web build cannot be packaged");
+  } finally {
+    await rm(web, { recursive: true, force: true });
+  }
+});
+
+// Test missing assets independently from missing configuration.
 runCase("reading the built bundle distinguishes absent assets from absent values", async () => {
   const { readBuiltBundle } = await import("./build-guard.js");
 

@@ -1,0 +1,9 @@
+{
+  "name": "nexus-attendance-runner",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "playwright": "1.65.0",
+    "playwright-core": "1.65.0"
+  }
+}

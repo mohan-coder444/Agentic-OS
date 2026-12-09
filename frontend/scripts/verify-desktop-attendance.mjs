@@ -55,6 +55,7 @@ const artifactsDir = resolve(
 const resultPath = join(artifactsDir, "task-4-result.json");
 
 const APP_PORT = 4321;
+const APP_URL = `http://localhost:${APP_PORT}`;
 const GATEWAY = "http://localhost:8005";
 const WORKER = "http://127.0.0.1:11434";
 const RUNNER_IMAGE = "nexus-attendance-runner:desktop-v1";
@@ -236,6 +237,13 @@ async function launchApp(profileDir) {
     timeout: 60000,
   });
   const page = await app.firstWindow({ timeout: 60000 });
+  // `firstWindow()` can resolve while the window is still on about:blank, before
+  // main.js's loadURL has committed. Reloading at that moment aborts the pending
+  // navigation (net::ERR_ABORTED, "frame was detached"), so wait until the app
+  // document itself is showing before the caller touches the page.
+  await page.waitForURL((url) => url.port === String(APP_PORT) && url.pathname === "/", {
+    timeout: 60000,
+  });
   await page.waitForLoadState("domcontentloaded").catch(() => {});
   return { app, page };
 }
@@ -265,7 +273,17 @@ async function signIn(app, page, session) {
       secure: false,
     },
   ]);
-  await page.reload({ waitUntil: "domcontentloaded" });
+  // A reload can still lose a race with a navigation the app starts itself.
+  // Re-entering the app document is idempotent, so retry before failing.
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await page.goto(APP_URL, { waitUntil: "domcontentloaded", timeout: 60000 });
+      break;
+    } catch (error) {
+      if (attempt >= 3) throw error;
+      await page.waitForTimeout(500);
+    }
+  }
   await page.getByText("New chat", { exact: true }).first().waitFor({ timeout: 90000 });
 }
 

@@ -212,6 +212,9 @@ export async function verifyAttendance({ source, records, signal } = {}) {
       child = spawn("docker", dockerArgs({ staging, name }), {
         stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
       });
+      // An abort that landed between the cancelled check and the spawn must
+      // still stop the container instead of waiting for the timeout.
+      if (cancelled) terminate();
       let stdout = "";
       child.stdout?.setEncoding("utf8");
       child.stderr?.setEncoding("utf8");

@@ -525,18 +525,28 @@ runCase("a project folder that no longer exists is not reported as a missing doc
 // --- Preload bridge ------------------------------------------------------
 //
 // The bridge is the only thing the renderer can reach. It must expose
-// exactly the six documented actions and nothing else.
+// exactly the nine documented actions and nothing else.
 
-runCase("preload exposes exactly the six bridge functions", async () => {
+runCase("preload exposes exactly the nine bridge functions", async () => {
   const source = await readFile(resolve(here, "preload.cjs"), "utf8");
-  for (const name of ["status", "startServices", "stopServices", "pickProjectFolder", "signIn", "cancelSignIn"]) {
+  for (const name of [
+    "status",
+    "startServices",
+    "stopServices",
+    "pickProjectFolder",
+    "signIn",
+    "cancelSignIn",
+    "attendanceOpen",
+    "attendanceSave",
+    "attendanceEdit",
+  ]) {
     assert(source.includes(`${name}:`), `preload exposes ${name}`);
   }
-  // Nothing beyond the six functions may cross the bridge.
+  // Nothing beyond the nine functions may cross the bridge.
   const exposed = [...source.matchAll(/^\s{2}(\w+):/gm)].map((match) => match[1]);
   assertEqual(
     exposed.sort().join(","),
-    "cancelSignIn,pickProjectFolder,signIn,startServices,status,stopServices",
+    "attendanceEdit,attendanceOpen,attendanceSave,cancelSignIn,pickProjectFolder,signIn,startServices,status,stopServices",
     "preload surface"
   );
   // A sandboxed preload must be CommonJS and must not pull in Node modules.
@@ -546,14 +556,14 @@ runCase("preload exposes exactly the six bridge functions", async () => {
   assert(!/require\("(?!electron")/.test(source), "preload must not require other modules");
 });
 
-// The main process wires the preload's six channels to handlers. The
+// The main process wires the preload's nine channels to handlers. The
 // channel names are the contract between the two halves, so they are asserted
 // on both sides: the preload invokes them, and main.js handles them.
 runCase("main process handles every channel the preload invokes", async () => {
   const preload = await readFile(resolve(here, "preload.cjs"), "utf8");
   const main = await readFile(resolve(here, "main.js"), "utf8");
-  const invoked = [...preload.matchAll(/ipcRenderer\.invoke\("([^"]+)"\)/g)].map((m) => m[1]);
-  assertEqual(invoked.length, 6, "the preload invokes six channels");
+  const invoked = [...preload.matchAll(/ipcRenderer\.invoke\("([^"]+)"[,)]/g)].map((m) => m[1]);
+  assertEqual(invoked.length, 9, "the preload invokes nine channels");
   for (const channel of invoked) {
     assert(main.includes(`ipcMain.handle("${channel}"`), `main.js handles ${channel}`);
   }

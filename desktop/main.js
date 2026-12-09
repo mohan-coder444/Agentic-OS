@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, session, shell } from "electron";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,6 +8,9 @@ import { startServices, stopServices } from "./docker.js";
 import { getSettings, setProjectFolder } from "./settings.js";
 import { resolveWindowOpen, isAllowedNavigation, preloadForKind, holdsBridge } from "./windowPolicy.js";
 import { createBrowserSignIn, isSignInSender, openSignInBrowser } from "./browser-sign-in.js";
+import { createAttendanceStore } from "./attendance/project.mjs";
+import { createAttendanceBuild } from "./attendance/build.mjs";
+import { verifyAttendance } from "./attendance/verify.mjs";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 const PORT = 4321;
@@ -37,6 +40,182 @@ let signIn = null;
 // only from this exact top-level document, not from a child window and not
 // from a page that merely runs on the same origin.
 const APP_DOCUMENT = `${APP_ORIGIN}/`;
+
+// Attendance.
+//
+// Every decision a request can influence is made outside the renderer. The
+// owner comes from the gateway that issued the session cookie, the candidate
+// comes from the reviewed template, and the worker is the one pinned local
+// coder. Nothing here is selectable by the caller.
+const GATEWAY_ORIGIN = "http://localhost:8005";
+const SESSION_ENDPOINT = `${GATEWAY_ORIGIN}/auth/me`;
+const SESSION_TIMEOUT_MS = 4_000;
+const WORKER_ORIGIN = "http://127.0.0.1:11434";
+const WORKER_LISTING_TIMEOUT_MS = 5_000;
+const WORKER_REQUEST_TIMEOUT_MS = 60_000;
+const ATTENDANCE_WORKER = Object.freeze({
+  name: "qwen2.5-coder:3b",
+  digest: "f72c60cabf6237b07f6e632b2c48d533cef25eda2efbd34bed21c5e9c01e6225",
+});
+// The proposal is one of two reviewed fields; the schema cannot express
+// anything else, so a reply outside it is refused rather than staged.
+const ATTENDANCE_SCHEMA = Object.freeze({
+  type: "object",
+  properties: {
+    operation: { type: "string", enum: ["add-status-filter"] },
+    status: { type: "string", enum: ["absent", "present"] },
+  },
+  required: ["operation", "status"],
+  additionalProperties: false,
+});
+const ATTENDANCE_SYSTEM_PROMPT =
+  'Choose the requested attendance view as JSON. Set operation to "add-status-filter" ' +
+  "and status to the attendance status the teacher wants to see when the filter is selected.";
+
+let attendanceStore = null;
+// One in-flight edit per owner for the whole process. A fresh orchestrator is
+// built per IPC call (its sender guard belongs to that call), so the lock is
+// shared here rather than living inside one instance.
+const attendanceEdits = new Set();
+
+// Created on first use, under the app's own data directory. Constructing it
+// lazily keeps app.getPath("userData") out of module evaluation and means a
+// failed request never leaves an empty store behind.
+function attendanceFiles() {
+  attendanceStore ??= createAttendanceStore(join(app.getPath("userData"), "attendance"));
+  return attendanceStore;
+}
+
+// The signed-in owner, as the gateway knows it. The renderer's opinion of who
+// it is never travels: only the session cookie attached to this fetch matters.
+async function resolveAttendanceOwner(isCurrent) {
+  if (!isCurrent()) return null;
+  let response;
+  try {
+    response = await session.defaultSession.fetch(SESSION_ENDPOINT, {
+      method: "GET",
+      credentials: "include",
+      redirect: "error",
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(SESSION_TIMEOUT_MS),
+    });
+  } catch {
+    return null;
+  }
+  if (response.status !== 200) return null;
+  let payload;
+  try {
+    payload = await response.json();
+  } catch {
+    return null;
+  }
+  const id = payload?.user?._id;
+  return typeof id === "string" && id.length > 0 ? id : null;
+}
+
+// The pinned worker must be the installed one, byte for byte. A tag that
+// merely has the same name is not the reviewed model.
+async function assertPinnedWorker() {
+  const response = await fetch(`${WORKER_ORIGIN}/api/tags`, {
+    redirect: "error",
+    signal: AbortSignal.timeout(WORKER_LISTING_TIMEOUT_MS),
+  });
+  if (!response.ok) throw new Error(`local worker listing failed (${response.status})`);
+  const { models } = await response.json();
+  const installed = Array.isArray(models)
+    ? models.find((model) => model && model.name === ATTENDANCE_WORKER.name)
+    : undefined;
+  if (installed?.digest !== ATTENDANCE_WORKER.digest) {
+    throw new Error("pinned local coding worker not found");
+  }
+}
+
+function attendancePrompt(brief, feedback) {
+  const identifiers = Array.isArray(feedback) && feedback.length > 0
+    ? feedback.join("\n")
+    : "(none)";
+  // The task carries the brief and trusted identifiers only. Records, snapshot
+  // ids and candidate source never appear here.
+  const task = `Teacher request:\n${brief}\n\nTrusted failure identifiers:\n${identifiers}`;
+  // ChatML is framed explicitly so the local model sees the same message
+  // boundaries the accepted structured trial used.
+  return `<|im_start|>system\n${ATTENDANCE_SYSTEM_PROMPT}<|im_end|>\n`
+    + `<|im_start|>user\n${task}<|im_end|>\n<|im_start|>assistant\n`;
+}
+
+// Ask the pinned worker for one reviewed operation. Any failure — a missing
+// digest, an unreachable worker, a non-JSON reply — throws, so the orchestrator
+// reports the feature as unavailable instead of inventing a fallback.
+async function proposeAttendanceEdit({ brief, feedback }) {
+  await assertPinnedWorker();
+  const response = await fetch(`${WORKER_ORIGIN}/api/generate`, {
+    method: "POST",
+    redirect: "error",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: ATTENDANCE_WORKER.name,
+      stream: false,
+      keep_alive: 0,
+      raw: true,
+      prompt: attendancePrompt(brief, feedback),
+      format: ATTENDANCE_SCHEMA,
+      options: {
+        temperature: 0,
+        seed: 842,
+        num_ctx: 8192,
+        num_predict: 96,
+        stop: ["<|im_end|>"],
+      },
+    }),
+    signal: AbortSignal.timeout(WORKER_REQUEST_TIMEOUT_MS),
+  });
+  if (!response.ok) throw new Error(`local worker request failed (${response.status})`);
+  const result = await response.json();
+  const text = result?.response;
+  if (typeof text !== "string" || text.length === 0) {
+    throw new Error("local worker returned no proposal");
+  }
+  return JSON.parse(text);
+}
+
+// One orchestrator per invocation: `isCurrent` belongs to the exact IPC event
+// and the exact window that sent it.
+function attendanceBuildFor(event) {
+  const contents = mainWindow?.webContents;
+  const isCurrent = () => isSignInSender(event, contents, APP_DOCUMENT);
+  return createAttendanceBuild({
+    store: attendanceFiles(),
+    resolveSession: () => resolveAttendanceOwner(isCurrent),
+    propose: proposeAttendanceEdit,
+    verify: verifyAttendance,
+    isCurrent,
+    inFlight: attendanceEdits,
+  });
+}
+
+// Only the result crosses the bridge: a code, the snapshot the store exposes
+// (ids, records, reviewed source) and check names. No paths, prompts, stderr,
+// check detail or model text.
+function sanitizeAttendance(result) {
+  const clean = { ok: result?.ok === true };
+  if (typeof result?.code === "string") clean.code = result.code;
+  if (result?.snapshot) clean.snapshot = result.snapshot;
+  if (Array.isArray(result?.checks)) {
+    clean.checks = result.checks
+      .filter((check) => check && typeof check.name === "string" && typeof check.ok === "boolean")
+      .map(({ name, ok }) => ({ name, ok }));
+  }
+  return clean;
+}
+
+async function answerAttendance(run) {
+  try {
+    return sanitizeAttendance(await run());
+  } catch {
+    // An unexpected fault is still an outcome, not a rejected IPC call.
+    return { ok: false, code: "verification-unavailable" };
+  }
+}
 
 // IPC handlers are registered before the window opens so the renderer's first
 // status call always finds a handler.
@@ -112,6 +291,21 @@ ipcMain.handle("nexus:sign-in-cancel", (event) => {
   }
   return { ok: signIn.cancel(mainWindow.webContents) };
 });
+
+// Attendance.
+//
+// Registered before any window exists, so the first request always finds a
+// handler. Each call is tied to the exact document that sent it: the sender
+// guard is the same one the sign-in handoff uses, and the store, the gateway
+// lookup and the promotion guard all re-check it.
+ipcMain.handle("nexus:attendance-open", (event) =>
+  answerAttendance(() => attendanceBuildFor(event).open()));
+
+ipcMain.handle("nexus:attendance-save", (event, request) =>
+  answerAttendance(() => attendanceBuildFor(event).save(request)));
+
+ipcMain.handle("nexus:attendance-edit", (event, request) =>
+  answerAttendance(() => attendanceBuildFor(event).edit(request)));
 
 // The navigation guard, applied to a window that holds the preload bridge.
 //
@@ -238,10 +432,10 @@ async function createWindow() {
 // so it is attached once rather than once per window.
 let downloadHandlerAttached = false;
 
-function attachDownloadHandler(session) {
+function attachDownloadHandler(browserSession) {
   if (downloadHandlerAttached) return;
   downloadHandlerAttached = true;
-  session.on("will-download", (event, item) => {
+  browserSession.on("will-download", (event, item) => {
     // Electron's own native save dialog is used, pre-filled with the
     // filename the renderer suggested.
     //

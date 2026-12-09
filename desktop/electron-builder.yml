@@ -33,6 +33,13 @@ files:
   # main.js and static-server.js import this module. Leaving it out produces
   # an app that cannot start the browser sign-in handoff at all.
   - browser-sign-in.js
+  # main.js imports the attendance orchestrator, which imports the store, the
+  # reviewed template and the verifier. Omitting any of these produces an app
+  # whose attendance bridge rejects every request at startup.
+  - attendance/project.mjs
+  - attendance/template.mjs
+  - attendance/verify.mjs
+  - attendance/build.mjs
   - package.json
 extraResources:
   - from: ../frontend/dist

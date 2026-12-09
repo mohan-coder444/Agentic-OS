@@ -13,13 +13,16 @@ import {
   HiOutlineDeviceTablet,
   HiOutlineDocumentText,
   HiOutlineEye,
+  HiOutlineFolderOpen,
   HiOutlinePaperClip,
   HiOutlineXMark,
 } from "react-icons/hi2";
 import api from "../axios";
 import { describeAgentError } from "../agentError";
 import LoadingAnimation from "./LoadingAnimation";
+import DesktopAttendanceBuild from "./DesktopAttendanceBuild";
 import { Badge, Button, Dot, IconButton, Skeleton, cx } from "../ui/primitives";
+import { desktopBridge } from "../ui/desktopBridge";
 import { useToast } from "../ui/toast";
 import {
   setModels,
@@ -30,6 +33,17 @@ import {
 } from "../slices/builderSlice";
 
 const CodeEditor = lazy(() => import("../ui/CodeEditor"));
+
+// The local attendance project exists only in the desktop app, and only when
+// the preload bridge carries all three attendance calls. The browser build has
+// no window.nexus at all, so everything below stays exactly as it was on web.
+const ATTENDANCE_BRIDGE =
+  desktopBridge &&
+  typeof desktopBridge.attendanceOpen === "function" &&
+  typeof desktopBridge.attendanceSave === "function" &&
+  typeof desktopBridge.attendanceEdit === "function"
+    ? desktopBridge
+    : null;
 
 const EXAMPLES = [
   {
@@ -80,6 +94,9 @@ export default function BuildView() {
   // in real content from the deck/document instead of inventing generic copy.
   const [attachedFile, setAttachedFile] = useState(null);
   const [buildError, setBuildError] = useState(null);
+  // Desktop-only: the local attendance workspace replaces the Build body while
+  // it is open. Web never sets this because the entry does not exist there.
+  const [attendanceOpen, setAttendanceOpen] = useState(false);
   const inputRef = useRef(null);
   const modelMenuRef = useRef(null);
   const fileInputRef = useRef(null);
@@ -366,6 +383,18 @@ export default function BuildView() {
   const deviceWidth = { desktop: "100%", tablet: "768px", mobile: "375px" }[device];
   const canGenerate = !!prompt.trim() && !sending;
 
+  // The attendance workspace is its own screen: it owns the snapshot, the
+  // brief and the verification outcome, and it re-reads the snapshot from the
+  // main process every time it is opened.
+  if (attendanceOpen && ATTENDANCE_BRIDGE) {
+    return (
+      <DesktopAttendanceBuild
+        bridge={ATTENDANCE_BRIDGE}
+        onClose={() => setAttendanceOpen(false)}
+      />
+    );
+  }
+
   return (
     <div className="flex h-full min-h-0 flex-col bg-bg">
       {/* ── top bar ── */}
@@ -374,6 +403,17 @@ export default function BuildView() {
         <span className="hidden min-w-0 flex-1 truncate text-[11.5px] text-subtle sm:block">
           {artifact ? `${files.length} file${files.length === 1 ? "" : "s"}` : "AI website builder"}
         </span>
+        {ATTENDANCE_BRIDGE && (
+          <button
+            type="button"
+            data-testid="attendance-entry"
+            onClick={() => setAttendanceOpen(true)}
+            className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[7px] border border-brass-line bg-brass-soft px-2.5 text-[11px] font-medium text-brass transition-colors duration-150 hover:bg-surface3 active:translate-y-px"
+          >
+            <HiOutlineFolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+            Local attendance project
+          </button>
+        )}
         <span className="flex-1 sm:hidden" />
 
         {/* Model picker — the composer carries its own copy on small screens, so

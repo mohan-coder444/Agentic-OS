@@ -18,7 +18,7 @@ import AuthScreen from "./components/AuthScreen";
 import ServicesGate from "./components/ServicesGate";
 import { Wordmark, Avatar } from "./brand";
 import { Segmented, IconButton, Skeleton } from "./ui/primitives";
-import { isDesktop } from "./ui/desktopBridge";
+import { desktopBridge, isDesktop } from "./ui/desktopBridge";
 import ThemeToggle from "./ui/ThemeToggle";
 import { useToast } from "./ui/toast";
 
@@ -118,7 +118,8 @@ function App() {
   const dispatch = useDispatch();
   const toast = useToast();
   const [booting, setBooting] = useState(true);
-  const [loggingIn, setLoggingIn] = useState(false);
+  const [loginPhase, setLoginPhase] = useState("idle");
+  const loggingIn = loginPhase !== "idle";
   const [tab, setTab] = useState("chat");
   const [sidebarOpen, setSidebarOpen] = useState(false);
   // In a browser build there is no desktop bridge, so the gate is skipped and
@@ -151,12 +152,39 @@ function App() {
 
   const handleLogin = async () => {
     if (loggingIn) return; // prevent cancelled-popup-request from double click
-    setLoggingIn(true);
+    setLoginPhase(isDesktop() ? "browser" : "finishing");
     try {
-      const result = await signInWithPopup(auth, new GoogleAuthProvider());
-      const idToken = await result.user.getIdToken();
+      let idToken;
+      if (isDesktop()) {
+        // Google refuses its account chooser inside Electron's embedded user
+        // agent, so the desktop app opens the real Chrome and hands the
+        // resulting Firebase ID token back over a one-time loopback callback.
+        const result = await desktopBridge.signIn();
+        if (!result?.ok) {
+          const code = result?.code;
+          if (code === "cancelled") {
+            toast.info("Sign-in cancelled", "Try again whenever you are ready.");
+            return;
+          }
+          if (code === "expired") {
+            toast.error("Sign-in timed out", "Finish signing in inside Chrome, then try again.");
+            return;
+          }
+          if (code === "browser-unavailable") {
+            toast.error("Could not open a browser", "Install Chrome, then try again.");
+            return;
+          }
+          toast.error("Sign-in unavailable", "Restart Nexus AI and try again.");
+          return;
+        }
+        idToken = result.idToken;
+        setLoginPhase("finishing");
+      } else {
+        const result = await signInWithPopup(auth, new GoogleAuthProvider());
+        idToken = await result.user.getIdToken();
+      }
       if (!idToken) {
-        console.error("login error: empty idToken from Firebase", result.user);
+        console.error("login error: empty idToken");
         toast.error("Login failed", "Firebase returned an empty ID token — try again.");
         return;
       }
@@ -176,7 +204,10 @@ function App() {
       const serverMsg = err.response?.data?.message;
       const serverErr = err.response?.data?.error;
       const status = err.response?.status;
-      console.error("login error:", { code: err.code, status, serverMsg, serverErr, err });
+      // Only the outcome is logged. The Axios error object carries the
+      // request config, and for /auth/google that config holds the Firebase
+      // ID token in its body.
+      console.error("login error:", { code: err.code, status, serverMsg, serverErr });
       toast.error(
         serverMsg ? `Login failed (${status})` : "Login failed",
         serverMsg
@@ -184,7 +215,15 @@ function App() {
           : `Check the popup blocker and your network, then try again. (${err.code || err.message})`
       );
     } finally {
-      setLoggingIn(false);
+      setLoginPhase("idle");
+    }
+  };
+
+  const handleCancelLogin = async () => {
+    try {
+      await desktopBridge?.cancelSignIn?.();
+    } catch {
+      // The pending call resolves as cancelled; nothing else to do here.
     }
   };
 
@@ -208,7 +247,17 @@ function App() {
 
   if (booting) return <BootScreen />;
 
-  if (!user) return <AuthScreen onLogin={handleLogin} loggingIn={loggingIn} />;
+  if (!user) {
+    return (
+      <AuthScreen
+        onLogin={handleLogin}
+        onCancel={handleCancelLogin}
+        loggingIn={loggingIn}
+        waitingForBrowser={loginPhase === "browser"}
+        desktop={isDesktop()}
+      />
+    );
+  }
 
   return (
     <div className="relative flex h-[100dvh] flex-col overflow-hidden bg-bg text-ink">

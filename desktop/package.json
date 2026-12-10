@@ -1,6 +1,6 @@
 {
   "name": "nexus-ai-desktop",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "Nexus AI desktop application",
   "author": {
@@ -13,7 +13,7 @@
   },
   "scripts": {
     "start": "electron .",
-    "test": "node smoke.run.mjs",
+    "test": "node smoke.run.mjs && node --test browser-sign-in.test.mjs && node --test attendance/project.test.mjs && node --test attendance/verify.test.mjs && node --test attendance/build.test.mjs",
     "build": "node build.js",
     "package": "node build.js"
   },

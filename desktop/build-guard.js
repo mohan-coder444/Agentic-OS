@@ -15,7 +15,7 @@
 // It also has no import-time side effects, so the hook can import it without
 // running anything.
 
-import { mkdir, readdir, readFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, stat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -198,6 +198,14 @@ export async function checkFrontendConfig(distDir = FRONTEND_DIST) {
       ok: false,
       kind: "missing-config",
       message: missingFirebaseConfigMessage(detected.missing),
+    };
+  }
+  const signInPage = await stat(resolve(distDir, "desktop-sign-in.html")).catch(() => null);
+  if (!signInPage?.isFile() || signInPage.size === 0) {
+    return {
+      ok: false,
+      kind: "missing-sign-in-page",
+      message: "The desktop sign-in page is missing. In frontend/, run npm run build -- --mode desktop.",
     };
   }
   return { ok: true, kind: "ok", message: "" };

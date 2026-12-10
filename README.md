@@ -8,13 +8,13 @@ Nexus AI is a multi-agent workspace for chatting with AI models and generating w
 
 ## Windows desktop prerelease
 
-[Download the Windows x64 installer](https://github.com/mohan-coder444/Agentic-OS/releases/download/v1.0.0-rc.1/Nexus.AI.Setup.1.0.0.exe) or read the [release notes](https://github.com/mohan-coder444/Agentic-OS/releases/tag/v1.0.0-rc.1).
+[Download the Windows x64 installer](https://github.com/mohan-coder444/Agentic-OS/releases/download/v1.0.0-rc.2/Nexus.AI.Setup.1.0.0.exe) or read the [release notes](https://github.com/mohan-coder444/Agentic-OS/releases/tag/v1.0.0-rc.2).
 
 1. Install Docker Desktop and clone this repository.
 2. Configure the backend for local use. Follow the [setup guide](SETUP.md#run-the-full-stack) for environment files and service configuration. You’ll need MongoDB and a Firebase project for Google sign-in.
 3. Run the Nexus AI installer. When the app asks for a project folder, select the clone containing `docker-compose.yml`, then click **Start services**.
 
-The installer is unsigned and contains the desktop interface. It expects the Docker gateway at `http://localhost:8005`. If you’re using your own Firebase project, [build the desktop app from source](SETUP.md#desktop-application-windows) with matching Firebase web configuration. Interactive Google sign-in is still pending verification on this prerelease.
+The unsigned installer contains the desktop interface and expects the local Docker gateway at `http://localhost:8005`. Google sign-in opens Chrome, then returns to Nexus AI. If you’re using your own Firebase project, [build the desktop app from source](SETUP.md#desktop-application-windows) with matching Firebase web configuration.
 
 ## Run in a browser
 

@@ -14,7 +14,9 @@
 
 - Work on branch `rust/stage-0-record` from `rust/migration-design`, in its own worktree.
 - The real stack (project `1cortexai`, ports 8005/6379/8100) and its volumes are never touched.
-- Recording project name: `nexus-record`. Host ports: gateway `127.0.0.1:18005`, Redis `127.0.0.1:16379`, ChromaDB `127.0.0.1:18100`, model stub `0.0.0.0:18434`.
+- Recording project name: `nexus-record`. Host ports: recording entry point `127.0.0.1:18005` (an in-process proxy in `start-rc3.mjs`), gateway container `127.0.0.1:18006`, Redis `127.0.0.1:16379`, ChromaDB `127.0.0.1:18100`, model stub `0.0.0.0:18434`.
+- Rust Anything stops the server with `taskkill /T /F` on Windows, so nothing may rely on a signal handler; teardown runs in `--db-reset`.
+- No secret is exported in the shell that runs `rust-anything`; secrets reach only the `docker compose` child's environment.
 - Test database name: `nexus_rust_record`. Every script that writes or drops data refuses any other name.
 - All paid keys are blank in the recording stack: `AWS_BEARER_TOKEN_BEDROCK`, `OPENROUTER_API_KEY`, `OPENCODE_ZEN_API_KEY`, `MISTRAL_API_KEY`, `GROQ_API_KEY`, `TAVILY_API_KEY`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `HF_TOKEN`.
 - Only synthetic users: `record-a` and `record-b`, emails `a@record.local`, `b@record.local`.
@@ -103,11 +105,20 @@ test("every paid key is blank", () => { /* the 9 keys from Global Constraints ar
 
 **Files:**
 - Create: `rust/stage0/sessions.mjs`, `rust/stage0/start-rc3.mjs`
+- Modify: `docker-compose.record.yml` (gateway port `127.0.0.1:18006:8000`; cookbook `deploy: !reset` to drop the NVIDIA reservation, which fails on this AMD laptop)
 - Test: `rust/stage0/sessions.test.mjs`
 
 **Interfaces:**
 - Consumes: `createModelStub` (Task 1), `recordEnv`, `assertTestDb` (Task 2), `redisCommands` from `frontend/scripts/test-session.mjs`.
-- Produces: `fixedToken({ userId, name, email, sid, secret }) -> string`, a JWT with `iat` 1796947200 and `exp` 1893456000, payload `{ userId, name, email, avatar: "", sid }`. Sessions: `record-a` with sid `rec-session-a`, `record-b` with sid `rec-session-b`. `start-rc3.mjs` starts the stub, runs `compose up -d --build` for `nexus-record`, waits for `GET http://127.0.0.1:18005/api` = 200 (90 s max), writes both sessions to Redis on 16379 with `SET session:<sid> {"userId","createdAt":"2026-12-11T00:00:00.000Z"}` and no expiry, then waits; on SIGTERM or SIGINT it runs `compose down -v` for `nexus-record` only and stops the stub.
+- Produces: `fixedToken({ userId, name, email, sid, secret }) -> string`, a JWT with `iat` 1796947200 and `exp` 1893456000, payload `{ userId, name, email, avatar: "", sid }`. Sessions: `record-a` with sid `rec-session-a`, `record-b` with sid `rec-session-b`, and a throwaway `record-logout` with sid `rec-session-logout` (used only by the logout case, so logout never ends A's or B's session).
+- `start-rc3.mjs` sequence:
+  1. Set `NEXUS_ENV_ROOT` from `NEXUS_TEST_ROOT` (forward slashes) and the `recordEnv` variables **only in the environment of the `docker compose` child**, never in its own `process.env`.
+  2. Start the stub on 18434.
+  3. Run `compose up -d --build` for `nexus-record`, with the gateway published on `127.0.0.1:18006` (not 18005).
+  4. Wait for `GET http://127.0.0.1:18006/api` = 200 (180 s max), then write the three sessions to Redis on 16379 with `SET session:<sid> {"userId","createdAt":"2026-12-11T00:00:00.000Z"}` and no expiry.
+  5. Only then open an HTTP proxy on `127.0.0.1:18005` that forwards every request and response byte for byte to 18006, and print `ready`.
+  6. Stay in the foreground. Rust Anything stops it on Windows with `taskkill /T /F`, so no signal handler runs; killing it frees 18005 because the proxy is in-process. A SIGINT handler that runs `compose down -v` is still added for manual runs.
+- Teardown is owned by `reset-test-db.mjs` (Task 4), which `--db-reset` runs before every server start while the stack is down.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -123,7 +134,7 @@ test("the token carries the session id and fixed times", () => {
 
 - [ ] **Step 2:** Run `node --test rust/stage0/sessions.test.mjs`. Expected: FAIL.
 - [ ] **Step 3:** Implement both files. `start-rc3.mjs` takes no secrets on its command line.
-- [ ] **Step 4:** Run the tests. Expected: 2 pass. Then run `node rust/stage0/start-rc3.mjs`, wait for "ready", call `GET http://127.0.0.1:18005/auth/me` with `Cookie: sessionId=<token a>`. Expected: 200 with `record-a`. Stop it with Ctrl+C. Expected: `docker compose -p nexus-record ps -a` lists nothing, and `docker compose -p 1cortexai ps` is unchanged.
+- [ ] **Step 4:** Run the tests. Expected: 2 pass. Then run `node rust/stage0/start-rc3.mjs`, wait for `ready`, call `GET http://127.0.0.1:18005/auth/me` with `Cookie: sessionId=<token a>`. Expected: 200 with `record-a`. Hard-kill it the way Rust Anything does: `taskkill /T /F /PID <pid>`. Expected: 18005 refuses connections at once; then `docker compose -p nexus-record ... down -v` removes the stack, `docker compose -p nexus-record ps -a` lists nothing, and `docker compose -p 1cortexai ps` is unchanged.
 - [ ] **Step 5:** Commit `feat(stage0): fixed sessions and start script`.
 
 ### Task 4: Test database reset and dump
@@ -133,7 +144,7 @@ test("the token carries the session id and fixed times", () => {
 
 **Interfaces:**
 - Consumes: `testMongoUri`, `assertTestDb` (Task 2). Uses `mongoose` from `backend/services/auth/node_modules`.
-- Produces: `reset-test-db.mjs` drops every collection in `nexus_rust_record`. `dump-test-db.mjs` prints, for collections `users`, `conversations`, `messages`, `buildsessions` in that order, every document as one JSON line with keys sorted, `_id` and ObjectId references replaced by their order of first appearance (`id1`, `id2`, …), and `createdAt`/`updatedAt` replaced by `"<date>"`.
+- Produces: `reset-test-db.mjs` runs with the stack **down**: first `docker compose -p nexus-record -f docker-compose.yml -f docker-compose.record.yml down -v --remove-orphans` (tolerates "nothing to stop", finishes under 300 s), then drops every collection in `nexus_rust_record` over Atlas directly. `dump-test-db.mjs` prints, for collections `users`, `conversations`, `messages`, `buildsessions` in that order, every document as one JSON line with keys sorted, `_id` and ObjectId references replaced by their order of first appearance (`id1`, `id2`, …), and `createdAt`/`updatedAt` replaced by `"<date>"`.
 
 - [ ] **Step 1:** Run `node rust/stage0/reset-test-db.mjs` with a URI whose database is `prod`. Expected: exits 1 with the refusal message and drops nothing.
 - [ ] **Step 2:** Run reset with the real test URI, then dump. Expected: an empty dump.

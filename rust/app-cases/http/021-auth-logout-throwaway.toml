@@ -1,0 +1,21 @@
+recorded_path = "/auth/logout"
+[request]
+method = "POST"
+path = "/auth/logout"
+
+[request.headers]
+Cookie = "sessionId=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VySWQiOiJyZWNvcmQtbG9nb3V0IiwibmFtZSI6IlJlY29yZCBMb2dvdXQiLCJlbWFpbCI6ImxvZ291dEByZWNvcmQubG9jYWwiLCJhdmF0YXIiOiIiLCJzaWQiOiJyZWMtc2Vzc2lvbi1sb2dvdXQiLCJpYXQiOjE3OTY5NDcyMDAsImV4cCI6MTg5MzQ1NjAwMH0.7fuKuNNTK4E214hN7ewsfjpxAZMWjpAykbiUqi2AXvM"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+set-cookie = "sessionId=; Path=/; Expires=Thu, 01 Jan 1970 [..] GMT; HttpOnly; SameSite=Lax"
+vary = "Origin"
+
+[flow]
+expect_status = 200

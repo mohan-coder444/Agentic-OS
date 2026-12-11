@@ -1,0 +1,1 @@
+{"message":"Invalid input","code":"INVALID_INPUT","retryable":false,"issues":[{"path":"agent","message":"Invalid option: expected one of \"auto\"|\"chat\"|\"local\"|\"search\"|\"coding\"|\"pdf\"|\"ppt\"|\"image\"|\"image_gen\"|\"pdf-rag\"|\"image-analyzer\""}]}

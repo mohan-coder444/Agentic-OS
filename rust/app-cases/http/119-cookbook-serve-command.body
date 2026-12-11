@@ -1,0 +1,1 @@
+{"backend":"vllm","port":8000,"repo_id":"qwen2.5-coder","command":"pip install vllm  # once, on the CUDA host\nvllm serve qwen2.5-coder --port 8000 --gpu-memory-utilization 0.85 --max-model-len 8192 --enforce-eager"}

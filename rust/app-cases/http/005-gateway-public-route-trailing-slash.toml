@@ -1,0 +1,17 @@
+recorded_path = "/auth/api/"
+[request]
+method = "GET"
+path = "/auth/api/"
+
+[response]
+status = 401
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "Origin"
+
+[flow]
+expect_status = 401

@@ -1,0 +1,20 @@
+recorded_path = "/auth/me"
+[request]
+method = "GET"
+path = "/auth/me"
+
+[request.headers]
+Cookie = "sessionId=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VySWQiOiJyZWNvcmQtYSIsIm5hbWUiOiJSZWNvcmQgQSIsImVtYWlsIjoiYUByZWNvcmQubG9jYWwiLCJhdmF0YXIiOiIiLCJpYXQiOjE3OTY5NDcyMDAsImV4cCI6MTg5MzQ1NjAwMH0.qGRcRWPI7nr4cQLIQvelk5uvFTg1rzgByiRZ-cPIuns"
+
+[response]
+status = 401
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "Origin"
+
+[flow]
+expect_status = 401

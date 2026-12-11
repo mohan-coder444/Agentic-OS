@@ -1,0 +1,1 @@
+{"message":"Unsupported type: text/plain. Allowed: PDF, PPTX, image.","code":"INVALID_INPUT","retryable":false,"issues":[{"path":"file","message":"Unsupported type: text/plain. Allowed: PDF, PPTX, image."}]}

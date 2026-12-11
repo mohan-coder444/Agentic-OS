@@ -1,0 +1,23 @@
+recorded_path = "/chat/conversations"
+[request]
+method = "OPTIONS"
+path = "/chat/conversations"
+
+[request.headers]
+Access-Control-Request-Headers = "content-type"
+Access-Control-Request-Method = "POST"
+Origin = "http://localhost:4321"
+
+[response]
+status = 204
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+access-control-allow-headers = "content-type"
+access-control-allow-methods = "GET,HEAD,PUT,PATCH,POST,DELETE"
+access-control-allow-origin = "http://localhost:4321"
+vary = "Origin, Access-Control-Request-Headers"
+
+[flow]
+expect_status = 204

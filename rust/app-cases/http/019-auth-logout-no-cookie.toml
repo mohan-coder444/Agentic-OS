@@ -1,0 +1,18 @@
+recorded_path = "/auth/logout"
+[request]
+method = "POST"
+path = "/auth/logout"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+set-cookie = "sessionId=; Path=/; Expires=Thu, 01 Jan 1970 [..] GMT; HttpOnly; SameSite=Lax"
+vary = "Origin"
+
+[flow]
+expect_status = 200

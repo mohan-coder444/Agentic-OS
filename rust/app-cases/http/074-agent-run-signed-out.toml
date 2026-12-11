@@ -1,0 +1,21 @@
+recorded_path = "/agent/run"
+[request]
+method = "POST"
+path = "/agent/run"
+body = '{"prompt":"hello","agent":"local","model":"local:qwen2.5-coder"}'
+
+[request.headers]
+Content-Type = "application/json"
+
+[response]
+status = 401
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "Origin"
+
+[flow]
+expect_status = 401

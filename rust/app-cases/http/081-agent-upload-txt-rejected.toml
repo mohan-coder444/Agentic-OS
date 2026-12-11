@@ -1,0 +1,30 @@
+recorded_path = "/agent/upload"
+[request]
+method = "POST"
+path = "/agent/upload"
+body = """
+--RAFormBoundary0123\r
+Content-Disposition: form-data; name="file"; filename="upload.txt"\r
+Content-Type: text/plain\r
+\r
+Stage 0 recording sample
+\r
+--RAFormBoundary0123--\r
+"""
+
+[request.headers]
+Content-Type = "multipart/form-data; boundary=RAFormBoundary0123"
+Cookie = "sessionId=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VySWQiOiJyZWNvcmQtYSIsIm5hbWUiOiJSZWNvcmQgQSIsImVtYWlsIjoiYUByZWNvcmQubG9jYWwiLCJhdmF0YXIiOiIiLCJzaWQiOiJyZWMtc2Vzc2lvbi1hIiwiaWF0IjoxNzk2OTQ3MjAwLCJleHAiOjE4OTM0NTYwMDB9.epN25CHIMNRswjDnFzd1japRhR2JMlxjW8VaNpHX1rs"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "Origin"
+
+[flow]
+expect_status = 400

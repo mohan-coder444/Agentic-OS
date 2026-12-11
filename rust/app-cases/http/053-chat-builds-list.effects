@@ -1,0 +1,2 @@
+db
+buildsessions	{"__v":0,"_id":"id1","createdAt":"<date>","files":[{"content":"<p>stage0</p>","name":"index.html"}],"modelUsed":"auto","prompt":"stage0 build","title":"stage0 build","updatedAt":"<date>","userId":"record-a"}

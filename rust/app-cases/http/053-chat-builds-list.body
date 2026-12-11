@@ -1,0 +1,1 @@
+{"builds":[{"_id":{"$flow_binding":"build_id","type":"string"},"userId":"record-a","title":"stage0 build","prompt":"stage0 build","modelUsed":"auto","createdAt":"[..]","updatedAt":"[..]","__v":0}]}

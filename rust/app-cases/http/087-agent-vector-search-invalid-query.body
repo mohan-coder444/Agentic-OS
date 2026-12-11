@@ -1,0 +1,1 @@
+{"message":"Invalid input","code":"INVALID_INPUT","retryable":false,"issues":[{"path":"query","message":"Too small: expected string to have >=1 characters"}]}

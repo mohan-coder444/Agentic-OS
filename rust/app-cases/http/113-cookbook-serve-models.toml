@@ -1,0 +1,19 @@
+recorded_path = "/cookbook/serve/models"
+[request]
+method = "GET"
+path = "/cookbook/serve/models"
+
+[request.headers]
+Cookie = "sessionId=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VySWQiOiJyZWNvcmQtYSIsIm5hbWUiOiJSZWNvcmQgQSIsImVtYWlsIjoiYUByZWNvcmQubG9jYWwiLCJhdmF0YXIiOiIiLCJzaWQiOiJyZWMtc2Vzc2lvbi1hIiwiaWF0IjoxNzk2OTQ3MjAwLCJleHAiOjE4OTM0NTYwMDB9.epN25CHIMNRswjDnFzd1japRhR2JMlxjW8VaNpHX1rs"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+content-type = "application/json; charset=utf-8"
+vary = "Origin"
+
+[flow]
+expect_status = 200

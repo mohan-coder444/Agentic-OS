@@ -1,0 +1,1 @@
+{"issues":[{"path":"file","message":"A PDF, PPTX, or image is required"}],"message":"file required (PDF, PPTX, or image)","code":"INVALID_INPUT","retryable":false}

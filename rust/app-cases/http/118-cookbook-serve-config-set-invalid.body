@@ -1,0 +1,1 @@
+{"detail":[{"type":"value_error","loc":["body","backend"],"msg":"Value error, backend must be one of ['ollama', 'vllm', 'sglang']","input":"x","ctx":{"error":{}}}]}

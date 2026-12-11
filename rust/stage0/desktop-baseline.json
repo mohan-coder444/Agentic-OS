@@ -1,0 +1,238 @@
+{
+  "status": "passed",
+  "startedAt": "2026-12-11T15:01:18.531Z",
+  "finishedAt": "2026-12-11T15:05:37.220Z",
+  "prerequisites": {
+    "testRootResolved": true,
+    "firebaseWebConfig": true,
+    "gateway": true,
+    "worker": true,
+    "runnerImage": true,
+    "desktopBuild": true
+  },
+  "phases": {
+    "entry": {
+      "ok": true
+    },
+    "flowA": {
+      "ok": true,
+      "revisionLength": 64
+    },
+    "flowB": {
+      "ok": true,
+      "code": "verification-failed",
+      "inconclusive": false,
+      "revisionUnchanged": true,
+      "bytesIdentical": true
+    },
+    "flowC": {
+      "ok": true
+    }
+  },
+  "steps": [
+    {
+      "kind": "PASS",
+      "name": "test environment files",
+      "ok": true,
+      "detail": "auth + Redis secrets present under NEXUS_TEST_ROOT"
+    },
+    {
+      "kind": "PASS",
+      "name": "firebase web configuration",
+      "ok": true,
+      "detail": "public desktop build values read from the configured root"
+    },
+    {
+      "kind": "PASS",
+      "name": "gateway is reachable",
+      "ok": true,
+      "detail": "anonymous /auth/me answered"
+    },
+    {
+      "kind": "PASS",
+      "name": "pinned local worker",
+      "ok": true,
+      "detail": "qwen2.5-coder:3b pinned digest"
+    },
+    {
+      "kind": "PASS",
+      "name": "runner image present",
+      "ok": true,
+      "detail": "nexus-attendance-runner:desktop-v1"
+    },
+    {
+      "kind": "PASS",
+      "name": "port 4321 is free",
+      "ok": true,
+      "detail": "nothing is listening"
+    },
+    {
+      "kind": "PASS",
+      "name": "frontend desktop build",
+      "ok": true,
+      "detail": "vite build completed"
+    },
+    {
+      "kind": "PASS",
+      "name": "gateway sessions minted",
+      "ok": true,
+      "detail": "two distinct users, stored in Redis"
+    },
+    {
+      "kind": "PASS",
+      "name": "Build screen shows the Local attendance project entry",
+      "ok": true,
+      "detail": "desktop bridge present"
+    },
+    {
+      "kind": "PASS",
+      "name": "attendance workspace opens the owner snapshot",
+      "ok": true,
+      "detail": "revision is visible"
+    },
+    {
+      "kind": "PASS",
+      "name": "new owner starts with an empty project",
+      "ok": true,
+      "detail": "alex=none, blair=none"
+    },
+    {
+      "kind": "PASS",
+      "name": "save Present for Alex Demo",
+      "ok": true,
+      "detail": "row reports present"
+    },
+    {
+      "kind": "PASS",
+      "name": "save Absent for Blair Demo",
+      "ok": true,
+      "detail": "row reports absent"
+    },
+    {
+      "kind": "PASS",
+      "name": "both demo records are listed",
+      "ok": true,
+      "detail": "alex=present blair=absent"
+    },
+    {
+      "kind": "PASS",
+      "name": "re-opening reads the saved rows back from the bridge",
+      "ok": true,
+      "detail": "alex=present blair=absent"
+    },
+    {
+      "kind": "PASS",
+      "name": "rows survive a restart before any edit",
+      "ok": true,
+      "detail": "alex=present blair=absent"
+    },
+    {
+      "kind": "PASS",
+      "name": "base revision is active before the edit",
+      "ok": true,
+      "detail": "base"
+    },
+    {
+      "kind": "PASS",
+      "name": "Absent brief is accepted",
+      "ok": true,
+      "detail": "change is active"
+    },
+    {
+      "kind": "PASS",
+      "name": "full twelve-check gate passed",
+      "ok": true,
+      "detail": "12 checks, all ok"
+    },
+    {
+      "kind": "PASS",
+      "name": "a new active revision was published",
+      "ok": true,
+      "detail": "length 64"
+    },
+    {
+      "kind": "PASS",
+      "name": "active revision survives a restart",
+      "ok": true,
+      "detail": "length 64"
+    },
+    {
+      "kind": "PASS",
+      "name": "rows survive the verified edit and restart",
+      "ok": true,
+      "detail": "alex=present blair=absent"
+    },
+    {
+      "kind": "PASS",
+      "name": "published snapshot is readable before the Present attempt",
+      "ok": true,
+      "detail": "244 bytes"
+    },
+    {
+      "kind": "PASS",
+      "name": "Present brief is rejected with absent-filter",
+      "ok": true,
+      "detail": "code verification-failed"
+    },
+    {
+      "kind": "PASS",
+      "name": "rejection keeps the previous active revision",
+      "ok": true,
+      "detail": "length 64"
+    },
+    {
+      "kind": "PASS",
+      "name": "active revision is unchanged after the rejected attempt",
+      "ok": true,
+      "detail": "length 64"
+    },
+    {
+      "kind": "PASS",
+      "name": "published snapshot bytes are identical after the rejected attempt",
+      "ok": true,
+      "detail": "244 bytes"
+    },
+    {
+      "kind": "PASS",
+      "name": "second user sees an empty project",
+      "ok": true,
+      "detail": "no saved rows from user A"
+    },
+    {
+      "kind": "PASS",
+      "name": "second user starts at the base revision",
+      "ok": true,
+      "detail": "base"
+    }
+  ],
+  "notes": [],
+  "screenshots": [
+    "flow-a-1-workspace.png",
+    "flow-a-2-rows-saved.png",
+    "flow-a-3-absent-verified.png",
+    "flow-a-4-reopened.png",
+    "flow-b-1-present-rejected.png",
+    "flow-b-2-reopened-unchanged.png",
+    "flow-c-1-second-user.png"
+  ],
+  "sharedChecks": [
+    "saved-records",
+    "sandbox-network-blocked",
+    "sandbox-source-read-only",
+    "sandbox-no-host-env",
+    "sign-in-required",
+    "record-and-list",
+    "restart-persistence",
+    "absent-filter",
+    "owner-isolation",
+    "owner-unaffected",
+    "no-external-requests",
+    "checks-completed"
+  ],
+  "blockedReason": "",
+  "totals": {
+    "pass": 29,
+    "fail": 0,
+    "blocked": 0
+  }
+}

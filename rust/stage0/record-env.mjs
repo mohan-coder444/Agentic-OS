@@ -63,3 +63,9 @@ export function recordEnv(root) {
   for (const key of PAID_KEYS) env[key] = "";
   return env;
 }
+
+// Env for a docker compose child of the nexus-record project. Compose needs
+// these for interpolation on every command, `down` included.
+export function composeEnv(root) {
+  return { ...process.env, NEXUS_ENV_ROOT: root.replace(/\\/g, "/"), ...recordEnv(root) };
+}

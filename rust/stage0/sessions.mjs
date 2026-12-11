@@ -16,15 +16,23 @@ export function testRoot() {
   return process.env.NEXUS_TEST_ROOT || DEFAULT_TEST_ROOT;
 }
 
-// jsonwebtoken lives in the auth service's node_modules. A worktree may not
-// have it installed, so fall back to the original checkout.
-export function loadJwt(root = testRoot()) {
+// Dependencies live in the auth service's node_modules. A worktree may not
+// have them installed, so fall back to the original checkout.
+function loadAuthDependency(name, root) {
   const require = createRequire(import.meta.url);
   for (const base of [repo, root]) {
-    const dir = resolve(base, "backend", "services", "auth", "node_modules", "jsonwebtoken");
+    const dir = resolve(base, "backend", "services", "auth", "node_modules", name);
     if (existsSync(dir)) return require(dir);
   }
-  throw new Error("jsonwebtoken not found in this checkout or in NEXUS_TEST_ROOT");
+  throw new Error(`${name} not found in this checkout or in NEXUS_TEST_ROOT`);
+}
+
+export function loadJwt(root = testRoot()) {
+  return loadAuthDependency("jsonwebtoken", root);
+}
+
+export function loadMongoose(root = testRoot()) {
+  return loadAuthDependency("mongoose", root);
 }
 
 export function fixedSessions() {

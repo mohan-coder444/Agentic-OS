@@ -10,7 +10,7 @@ import net from "node:net";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createModelStub } from "./model-stub.mjs";
-import { recordEnv } from "./record-env.mjs";
+import { composeEnv as recordComposeEnv } from "./record-env.mjs";
 import { redisCommands } from "../../frontend/scripts/test-session.mjs";
 import { sessionCommands, testRoot } from "./sessions.mjs";
 import { exitedServices } from "./compose-status.mjs";
@@ -159,7 +159,7 @@ process.on("SIGINT", async () => {
 try {
   // recordEnv's errors name files and variables, never their values.
   const root = testRoot();
-  composeEnv = { ...process.env, NEXUS_ENV_ROOT: root.replace(/\\/g, "/"), ...recordEnv(root) };
+  composeEnv = recordComposeEnv(root);
   stub = await createModelStub({ port: STUB_PORT });
   log(`model stub on ${STUB_PORT}`);
   await compose(["up", "-d", "--build"]);

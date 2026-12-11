@@ -22,9 +22,15 @@
 
   Cold-start precondition for appStartSeconds: the app has not been launched in
   the previous 10 minutes. The first run after a reboot is the strict cold case.
-  The script does not enforce this; it records in `notes` whether the portable
-  unpack directory already existed before launch and how many seconds ago it was
-  last written, so a warm run can be recognised.
+  The script does not enforce this; it records evidence in `notes`:
+    uptimeSeconds                  seconds since Windows booted
+    secondsSinceLastMeasureLaunch  from %LOCALAPPDATA%\nexus-measure\last-app-launch.txt,
+                                   which this script writes just before each launch (null if absent)
+    secondsSinceAppUserDataWrite   newest LastWriteTime under the app's Electron userData
+                                   folder (%APPDATA%\nexus-ai-desktop or %APPDATA%\Nexus AI; null if absent)
+    coldStart                      true when uptimeSeconds < 900, OR when
+                                   secondsSinceLastMeasureLaunch is null or > 600 AND
+                                   secondsSinceAppUserDataWrite is null or > 600
 
   The app is started and closed by this script. Nothing secret is read or
   printed: only process memory, container memory, HTTP timings and Ollama timing fields.
@@ -74,6 +80,11 @@ function Get-Percentile([double[]]$Values, [double]$P) {
   return $sorted[$lo] + ($sorted[$hi] - $sorted[$lo]) * ($rank - $lo)
 }
 
+function Test-ColdStart($Uptime, $SinceLaunch, $SinceUserData) {
+  if ($Uptime -lt 900) { return $true }
+  return (($null -eq $SinceLaunch -or $SinceLaunch -gt 600) -and ($null -eq $SinceUserData -or $SinceUserData -gt 600))
+}
+
 function Get-FreeMb { [math]::Round((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1024, 0) }
 
 function Test-Under([string]$Path, [string[]]$Dirs) {
@@ -102,6 +113,10 @@ if ($Phase -eq "idle") {
 
 if (-not $App -or -not $Gateway) { throw "Phase running needs -App and -Gateway" }
 if (-not (Test-Path -LiteralPath $App)) { throw "App not found: $App" }
+$launcherDir = Split-Path -Parent (Resolve-Path -LiteralPath $App).Path
+if ([System.IO.Path]::GetPathRoot($launcherDir).TrimEnd('\') -eq $launcherDir.TrimEnd('\')) {
+  throw "App must not be in a drive root ($launcherDir); move it into a folder"
+}
 if ($names.Count -ne $ExpectedContainers) { throw "Expected $ExpectedContainers running $Project containers; found $($names.Count)" }
 
 $dockerRunningMb = Get-WorkingSetMb $dockerNames
@@ -144,20 +159,41 @@ $run = Invoke-RestMethod -Method Post -Uri "$Ollama/api/generate" -Body $body -C
 $ollamaWarmSeconds = [math]::Round($run.total_duration / 1e9, 2)
 
 # App: launch, time to window, settle, measure, close.
-# The electron-builder portable exe unpacks to %TEMP%\ns*.tmp\7z-out and runs "Nexus AI.exe" from there.
+# The electron-builder portable exe unpacks to a NEW %TEMP%\ns*.tmp\7z-out on every launch
+# and runs "Nexus AI.exe" from there; NSIS deletes it when the launcher exits normally.
 $appName = [System.IO.Path]::GetFileNameWithoutExtension($App)
 if (Get-Process -Name $appName, "Nexus AI" -ErrorAction SilentlyContinue) { throw "Nexus is already running; close it first" }
-$launcherDir = Split-Path -Parent (Resolve-Path -LiteralPath $App).Path
-$unpackBefore = @{}
-Get-ChildItem $env:TEMP -Directory -Filter "ns*.tmp" -ErrorAction SilentlyContinue | ForEach-Object {
-  $out = Join-Path $_.FullName "7z-out"
-  if (Test-Path -LiteralPath $out) { $unpackBefore[$out] = (Get-Item -LiteralPath $out).LastWriteTime }
+
+# Cold-start evidence, gathered before launch.
+$now = Get-Date
+$uptimeSeconds = [math]::Round(($now - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime).TotalSeconds, 0)
+$stampDir = Join-Path $env:LOCALAPPDATA "nexus-measure"
+$stampFile = Join-Path $stampDir "last-app-launch.txt"
+$secondsSinceLastMeasureLaunch = $null
+if (Test-Path -LiteralPath $stampFile) {
+  $last = [datetime]::Parse((Get-Content -LiteralPath $stampFile -Raw).Trim(), [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind)
+  $secondsSinceLastMeasureLaunch = [math]::Round(($now.ToUniversalTime() - $last.ToUniversalTime()).TotalSeconds, 0)
 }
+$secondsSinceAppUserDataWrite = $null
+$userDataDir = @("nexus-ai-desktop", "Nexus AI") | ForEach-Object { Join-Path $env:APPDATA $_ } |
+  Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if ($userDataDir) {
+  $newest = Get-ChildItem -LiteralPath $userDataDir -Recurse -Force -ErrorAction SilentlyContinue |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1
+  if ($newest) { $secondsSinceAppUserDataWrite = [math]::Round(($now - $newest.LastWriteTime).TotalSeconds, 0) }
+}
+$coldStart = Test-ColdStart $uptimeSeconds $secondsSinceLastMeasureLaunch $secondsSinceAppUserDataWrite
+
+# Leftover unpack copies from launchers that were killed before NSIS could clean up.
+$nsBefore = @(Get-ChildItem $env:TEMP -Directory -Filter "ns*.tmp" -ErrorAction SilentlyContinue | ForEach-Object FullName)
+$staleUnpackDirsBefore = @($nsBefore | Where-Object { Test-Path -LiteralPath (Join-Path $_ "7z-out") }).Count
 $before = @(Get-Process | ForEach-Object Id)
 $launcher = $null
 $unpackDir = $null
 $appProcs = @()
 try {
+  $null = New-Item -ItemType Directory -Force -Path $stampDir
+  Set-Content -LiteralPath $stampFile -Value ((Get-Date).ToUniversalTime().ToString("o")) -NoNewline
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
   $launcher = Start-Process -FilePath $App -PassThru
   $appStartSeconds = $null
@@ -178,19 +214,15 @@ try {
   # Free RAM with stack, app and model all loaded.
   $freeMbAllRunning = Get-FreeMb
 } finally {
-  # Close the app: ask the window first, then force anything left.
+  # Close the app window, let the launcher exit on its own (so NSIS removes its unpack
+  # folder), then force-stop whatever is left.
   foreach ($p in $appProcs) { if ($p.MainWindowHandle -ne 0) { $null = $p.CloseMainWindow() } }
-  if ($appProcs) { Start-Sleep -Seconds 5 }
-  Get-Process | Where-Object { $before -notcontains $_.Id -and (Test-Under $_.Path @($launcherDir, $unpackDir)) } |
+  if ($launcher) { $null = $launcher.WaitForExit(10000) }
+  $nsNew = @(Get-ChildItem $env:TEMP -Directory -Filter "ns*.tmp" -ErrorAction SilentlyContinue |
+    ForEach-Object FullName | Where-Object { $nsBefore -notcontains $_ })
+  Get-Process | Where-Object { $before -notcontains $_.Id -and (Test-Under $_.Path (@($launcherDir, $unpackDir) + $nsNew)) } |
     Stop-Process -Force -ErrorAction SilentlyContinue
-  if ($launcher) { $launcher | Stop-Process -Force -ErrorAction SilentlyContinue }
-}
-
-$unpackExisted = $false
-$unpackAge = $null
-if ($unpackDir -and $unpackBefore.ContainsKey($unpackDir)) {
-  $unpackExisted = $true
-  $unpackAge = [math]::Round(((Get-Date) - $unpackBefore[$unpackDir]).TotalSeconds - $sw.Elapsed.TotalSeconds, 0)
+  if ($launcher -and -not $launcher.HasExited) { $launcher | Stop-Process -Force -ErrorAction SilentlyContinue }
 }
 
 [ordered]@{
@@ -208,9 +240,11 @@ if ($unpackDir -and $unpackBefore.ContainsKey($unpackDir)) {
     measuredAt                  = (Get-Date).ToString("s")
     containerCount              = $names.Count
     appProcessCount             = $appProcs.Count
-    unpackDirExistedBefore      = $unpackExisted
-    unpackDirAgeSecondsAtLaunch = $unpackAge
-    staleUnpackDirsBefore       = $unpackBefore.Count
+    coldStart                     = $coldStart
+    uptimeSeconds                 = $uptimeSeconds
+    secondsSinceLastMeasureLaunch = $secondsSinceLastMeasureLaunch
+    secondsSinceAppUserDataWrite  = $secondsSinceAppUserDataWrite
+    staleUnpackDirsBefore         = $staleUnpackDirsBefore
     gatewayRequests             = $Requests
     gatewayConnection           = "one keep-alive connection, 1 uncounted warm-up"
     ollamaEvalTokens            = $run.eval_count

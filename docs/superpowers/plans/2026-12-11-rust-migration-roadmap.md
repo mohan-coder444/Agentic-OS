@@ -1,0 +1,28 @@
+# Nexus AI Rust migration: roadmap
+
+**Spec:** `docs/superpowers/specs/2026-12-11-rust-migration-design.md`
+
+One plan per stage. Each stage ships on its own and keeps the previous build as the way back.
+A stage's detailed plan is written when the stage before it is done, because it depends on what
+that stage recorded and measured. Only Stage 0 has a detailed plan now.
+
+| Stage | Plan | Ships | Docker still needed | Done when |
+|---|---|---|---|---|
+| 0. Record RC3 | `2026-12-11-stage-0-record-rc3.md` (detailed) | A replayable recording of RC3, plus the model stub | yes | RC3 replays at 100% against its own recording, twice |
+| 1. Tauri shell (Stage C) | written after Stage 0 | Tauri desktop app with the same nine bridge actions | yes | 29-step desktop proof and 12 verifier checks pass on the Tauri build; RAM and start remeasured |
+| 2. Gateway in the core | written after Stage 1 | Rust core serving gateway routes, forwarding to containers | yes | gateway recording replays at 100% through the Rust core |
+| 3. Auth, then chat | written after Stage 2 | Auth and chat in the core; sessions in memory | yes (Redis for agent) | auth and chat recordings replay at 100%; access checks pass |
+| 4. Cookbook | written after Stage 3 | Scoring pilot, then the Cookbook HTTP layer in the core | yes | Cookbook recording replays at 100% with pinned hardware profiles |
+| 5. Agent sidecar | written after Stage 4 | Agent as a bundled Node sidecar; embedded vectors; Redis gone | **no** (attendance only) | agent recording replays at 100%; Chroma export imported; access checks 5a–6b pass |
+| 6. Key server | written after Stage 5 | Owner-hosted key server; per-user key choice in the app | no | no key or Atlas credential reachable on a friend's machine; invite and limit checks pass |
+| 7. Single installer | written after Stage 6 | One Windows installer | no | clean-machine install, full replay, desktop proof, final measurements |
+
+## Rules for every stage
+
+- Work on a branch from `rust/migration-design`, in its own worktree.
+- Only synthetic records. Recordings go against the test database, never the production one.
+- Attendance rules never change: pinned `qwen2.5-coder:3b`, at most two proposals per edit, no
+  paid fallback, trusted verification before promotion, unchanged state on rejection.
+- A stage is done only when its "done when" check passes and its measurements are written to the
+  baseline note in the vault.
+- Each stage's plan and results are also copied to `D:\AisOS\atlas\agentic-tools\Nexus Ai`.

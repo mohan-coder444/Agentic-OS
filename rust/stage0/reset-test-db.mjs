@@ -11,7 +11,7 @@ import { loadMongoose, testRoot } from "./sessions.mjs";
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const PROJECT = "nexus-record";
-const DOWN_BUDGET_MS = 280_000;
+const DOWN_BUDGET_MS = 260_000;
 
 function log(message) {
   process.stderr.write(`[reset-test-db] ${message}\n`);

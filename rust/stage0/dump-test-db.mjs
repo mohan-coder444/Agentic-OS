@@ -39,32 +39,69 @@ export function normalizer() {
   return (doc) => normalize(doc);
 }
 
+// The coding agent sets messages.artifacts[].id to Date.now().
+function maskArtifactIds(doc) {
+  if (!Array.isArray(doc?.artifacts)) return doc;
+  const artifacts = doc.artifacts.map((artifact) =>
+    artifact && typeof artifact === "object" && typeof artifact.id === "number"
+      ? { ...artifact, id: "<artifact-id>" }
+      : artifact,
+  );
+  return { ...doc, artifacts };
+}
+
 export function dumpLines(docsByCollection) {
   const normalize = normalizer();
   const lines = [];
   for (const name of COLLECTIONS) {
-    for (const doc of docsByCollection[name] ?? []) lines.push(`${name}\t${JSON.stringify(normalize(doc))}`);
+    for (const doc of docsByCollection[name] ?? []) {
+      const input = name === "messages" ? maskArtifactIds(doc) : doc;
+      lines.push(`${name}\t${JSON.stringify(normalize(input))}`);
+    }
   }
   return lines;
+}
+
+// Like the driver: TXT may set only these, and never tls.
+const TXT_KEYS = new Set(["authsource", "replicaset", "loadbalanced"]);
+
+function queryKey(pair) {
+  return pair.split("=")[0].toLowerCase();
 }
 
 // The driver sends the SRV and TXT lookups for mongodb+srv:// at the same
 // time, and on this network one of the pair often stalls ~2 s. Resolving
 // them one after the other takes ~0.2 s, so do that and hand the driver a
-// plain seed list (mongodb+srv implies tls=true). Options already in the URI
-// win over the TXT record's, as with the driver.
-export async function seedListUri(uri) {
+// plain seed list, applying the driver's mongodb+srv rules: SRV targets must
+// sit under the host's parent domain, TXT may set only authSource,
+// replicaSet and loadBalanced, the URI's own options win, and tls=true
+// unless the URI sets tls/ssl. The URI's query text is kept byte-identical.
+export async function seedListUri(uri, resolver = dns) {
   const match = /^mongodb\+srv:\/\/([^@/]*@)?([^/?]+)\/([^?]*)(?:\?(.*))?$/.exec(uri);
   if (!match) return uri;
   const [, auth = "", host, database, query = ""] = match;
-  const records = await dns.resolveSrv(`_mongodb._tcp.${host}`);
+  const records = await resolver.resolveSrv(`_mongodb._tcp.${host}`);
   if (!records.length) throw new Error("SRV lookup for the MongoDB host returned no servers");
-  const txt = await dns.resolveTxt(host).catch(() => []);
-  const options = new URLSearchParams(txt.map((parts) => parts.join("")).join("&"));
-  for (const [key, value] of new URLSearchParams(query)) options.set(key, value);
-  if (!options.has("tls") && !options.has("ssl")) options.set("tls", "true");
-  const hosts = records.map(({ name, port }) => `${name}:${port}`).join(",");
-  return `mongodb://${auth}${hosts}/${database}?${options}`;
+  const parent = host.toLowerCase().split(".").slice(1).join(".");
+  for (const { name } of records) {
+    if (!parent || !name.toLowerCase().replace(/\.$/, "").endsWith(`.${parent}`)) {
+      throw new Error("SRV lookup returned a server outside the MongoDB host's parent domain");
+    }
+  }
+  const txt = await resolver.resolveTxt(host).catch(() => []);
+  const userPairs = query ? query.split("&").filter(Boolean) : [];
+  const userKeys = new Set(userPairs.map(queryKey));
+  const pairs = [...userPairs];
+  for (const pair of txt.map((parts) => parts.join("")).join("&").split("&")) {
+    const key = queryKey(pair);
+    if (pair && TXT_KEYS.has(key) && !userKeys.has(key)) {
+      pairs.push(pair);
+      userKeys.add(key);
+    }
+  }
+  if (!userKeys.has("tls") && !userKeys.has("ssl")) pairs.push("tls=true");
+  const hosts = records.map(({ name, port }) => `${name.replace(/\.$/, "")}:${port}`).join(",");
+  return `mongodb://${auth}${hosts}/${database}?${pairs.join("&")}`;
 }
 
 async function main() {

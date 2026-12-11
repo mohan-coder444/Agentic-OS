@@ -23,6 +23,74 @@ test("a plain mongodb:// URI is used unchanged", async () => {
   assert.equal(await seedListUri(uri), uri);
 });
 
+test("other Dates become ISO strings, ObjectIds in arrays are renumbered, null passes through", () => {
+  const a = new Types.ObjectId();
+  const b = new Types.ObjectId();
+  const lines = dumpLines({
+    conversations: [{ _id: a, refs: [b, a, { inner: b }], seenAt: new Date("2026-12-11T00:00:00Z"), gone: null }],
+  });
+  assert.deepEqual(lines, [
+    'conversations\t{"_id":"id1","gone":null,"refs":["id2","id1",{"inner":"id2"}],"seenAt":"2026-12-11T00:00:00.000Z"}',
+  ]);
+});
+
+test("messages.artifacts[].id is masked; other numbers are kept", () => {
+  const lines = dumpLines({
+    conversations: [{ _id: new Types.ObjectId(), artifacts: [{ id: 1765432100000 }] }],
+    messages: [{ _id: new Types.ObjectId(), count: 3, artifacts: [{ id: 1765432100000, title: "x", size: 7 }, { id: 1765432100001 }] }],
+  });
+  assert.deepEqual(lines, [
+    'conversations\t{"_id":"id1","artifacts":[{"id":1765432100000}]}',
+    'messages\t{"_id":"id2","artifacts":[{"id":"<artifact-id>","size":7,"title":"x"},{"id":"<artifact-id>"}],"count":3}',
+  ]);
+});
+
+const HOST = "cluster0.abcde.mongodb.net";
+function resolver({ srv = [{ name: "shard-00-00.abcde.mongodb.net", port: 27017 }], txt = [] } = {}) {
+  return { resolveSrv: async () => srv, resolveTxt: async () => txt };
+}
+const srvUri = (query) => `mongodb+srv://u:p@${HOST}/nexus_rust_record${query ? `?${query}` : ""}`;
+
+test("seed list keeps only authSource, replicaSet and loadBalanced from TXT", async () => {
+  const txt = [["authSource=admin&replicaSet=atlas-x"], ["loadBalanced=false&retryWrites=false&w=0"]];
+  assert.equal(
+    await seedListUri(srvUri(""), resolver({ txt })),
+    "mongodb://u:p@shard-00-00.abcde.mongodb.net:27017/nexus_rust_record?authSource=admin&replicaSet=atlas-x&loadBalanced=false&tls=true",
+  );
+});
+
+test("TXT cannot set tls, ssl or tlsInsecure", async () => {
+  const txt = [["tls=false&ssl=false&tlsInsecure=true"]];
+  assert.equal(
+    await seedListUri(srvUri(""), resolver({ txt })),
+    "mongodb://u:p@shard-00-00.abcde.mongodb.net:27017/nexus_rust_record?tls=true",
+  );
+});
+
+test("the URI's own options win over TXT, and its tls setting is kept", async () => {
+  const txt = [["authSource=admin"]];
+  assert.equal(
+    await seedListUri(srvUri("authSource=other&ssl=false"), resolver({ txt })),
+    "mongodb://u:p@shard-00-00.abcde.mongodb.net:27017/nexus_rust_record?authSource=other&ssl=false",
+  );
+});
+
+test("a + in the URI's query survives", async () => {
+  const seed = await seedListUri(srvUri("appName=a+b&authMechanismProperties=X:1%2B2"), resolver());
+  assert.ok(seed.endsWith("?appName=a+b&authMechanismProperties=X:1%2B2&tls=true"));
+});
+
+test("an SRV target outside the parent domain is rejected without naming the URI", async () => {
+  const bad = resolver({ srv: [{ name: "evil.example.com", port: 27017 }] });
+  await assert.rejects(seedListUri(srvUri(""), bad), (error) => {
+    assert.match(error.message, /outside the MongoDB host's parent domain/);
+    assert.ok(!error.message.includes(HOST) && !error.message.includes("u:p"));
+    return true;
+  });
+  const lookalike = resolver({ srv: [{ name: "shard.evilabcde.mongodb.net", port: 27017 }] });
+  await assert.rejects(seedListUri(srvUri(""), lookalike));
+});
+
 test("an empty database dumps nothing", () => {
   assert.deepEqual(dumpLines({}), []);
 });

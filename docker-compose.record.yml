@@ -6,6 +6,7 @@
 #   REDIS_PASSWORD    Redis password
 # Own project name, own volumes and own host ports, so it runs beside the real
 # stack (project 1cortexai on 8005/6379/8100) without touching it.
+# Gateway 127.0.0.1:18006, Redis 16379, ChromaDB 18100.
 services:
   redis:
     ports: !override
@@ -15,7 +16,9 @@ services:
     env_file: !override
       - ${NEXUS_ENV_ROOT:?Set NEXUS_ENV_ROOT}/backend/gateway/.env
     ports: !override
-      - "127.0.0.1:18005:8000"
+      # start-rc3.mjs holds 18005 as an in-process proxy to this port, so a hard
+      # kill of that script frees 18005 while the containers keep running.
+      - "127.0.0.1:18006:8000"
 
   auth:
     env_file: !override
@@ -53,6 +56,9 @@ services:
       - "127.0.0.1:18100:8000"
 
   cookbook:
+    # Drop the base file's NVIDIA GPU reservation: compose up fails on machines
+    # without the NVIDIA runtime. The hardware probe falls back to CPU only.
+    deploy: !reset null
     env_file: !override
       - ${NEXUS_ENV_ROOT:?Set NEXUS_ENV_ROOT}/backend/services/cookbook/.env
     volumes:

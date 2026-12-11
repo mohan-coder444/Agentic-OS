@@ -1,0 +1,72 @@
+# Isolated recording stack. Use as:
+#   docker compose -p nexus-record -f docker-compose.yml -f docker-compose.record.yml ...
+# Required variables (rust/stage0/record-env.mjs builds them from NEXUS_TEST_ROOT):
+#   NEXUS_ENV_ROOT    checkout that holds the real .env files
+#   MONGO_URI_RECORD  Atlas URI whose database is exactly nexus_rust_record
+#   REDIS_PASSWORD    Redis password
+# Own project name, own volumes and own host ports, so it runs beside the real
+# stack (project 1cortexai on 8005/6379/8100) without touching it.
+services:
+  redis:
+    ports: !override
+      - "127.0.0.1:16379:6379"
+
+  gateway:
+    env_file: !override
+      - ${NEXUS_ENV_ROOT:?Set NEXUS_ENV_ROOT}/backend/gateway/.env
+    ports: !override
+      - "127.0.0.1:18005:8000"
+
+  auth:
+    env_file: !override
+      - ${NEXUS_ENV_ROOT:?Set NEXUS_ENV_ROOT}/backend/services/auth/.env
+    volumes: !override
+      - ${NEXUS_ENV_ROOT:?Set NEXUS_ENV_ROOT}/backend/services/auth/serviceAccountKey.json:/app/serviceAccountKey.json:ro
+    environment:
+      - MONGO_URI=${MONGO_URI_RECORD:?Set MONGO_URI_RECORD}
+
+  chat:
+    env_file: !override
+      - ${NEXUS_ENV_ROOT:?Set NEXUS_ENV_ROOT}/backend/services/chat/.env
+    environment:
+      - MONGO_URI=${MONGO_URI_RECORD:?Set MONGO_URI_RECORD}
+
+  agent:
+    env_file: !override
+      - ${NEXUS_ENV_ROOT:?Set NEXUS_ENV_ROOT}/backend/services/agent/.env
+    environment:
+      - MONGO_URI=${MONGO_URI_RECORD:?Set MONGO_URI_RECORD}
+      - LOCAL_LLM_URL=http://host.docker.internal:18434/v1
+      - OLLAMA_EMBED_URL=http://host.docker.internal:18434
+      - AWS_BEARER_TOKEN_BEDROCK=
+      - OPENROUTER_API_KEY=
+      - OPENCODE_ZEN_API_KEY=
+      - MISTRAL_API_KEY=
+      - GROQ_API_KEY=
+      - TAVILY_API_KEY=
+      - AWS_ACCESS_KEY_ID=
+      - AWS_SECRET_ACCESS_KEY=
+      - HF_TOKEN=
+
+  chromadb:
+    ports: !override
+      - "127.0.0.1:18100:8000"
+
+  cookbook:
+    env_file: !override
+      - ${NEXUS_ENV_ROOT:?Set NEXUS_ENV_ROOT}/backend/services/cookbook/.env
+    volumes:
+      # Same target as the base file, so this replaces the real Ollama store
+      # mount. No recorded request can delete real models.
+      - ./rust/stage0/empty-ollama:/ollama-models:rw
+    environment:
+      - OLLAMA_URL=http://host.docker.internal:18434
+      - AWS_BEARER_TOKEN_BEDROCK=
+      - OPENROUTER_API_KEY=
+      - OPENCODE_ZEN_API_KEY=
+      - MISTRAL_API_KEY=
+      - GROQ_API_KEY=
+      - TAVILY_API_KEY=
+      - AWS_ACCESS_KEY_ID=
+      - AWS_SECRET_ACCESS_KEY=
+      - HF_TOKEN=

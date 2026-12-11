@@ -1,0 +1,7 @@
+--RAFormBoundary0123
+Content-Disposition: form-data; name="file"; filename="upload.txt"
+Content-Type: text/plain
+
+Stage 0 recording sample
+
+--RAFormBoundary0123--

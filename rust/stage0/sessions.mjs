@@ -47,6 +47,12 @@ export function fixedToken({ userId, name, email, sid, secret }, jwt = loadJwt()
   return jwt.sign({ userId, name, email, avatar: "", sid, iat: ISSUED_AT, exp: EXPIRES_AT }, secret, { algorithm: "HS256" });
 }
 
+// A's claims with a valid signature but no sid: the gateway must reject it.
+export function noSidToken(secret, jwt = loadJwt()) {
+  const { userId, name, email } = fixedSessions().a;
+  return jwt.sign({ userId, name, email, avatar: "", iat: ISSUED_AT, exp: EXPIRES_AT }, secret, { algorithm: "HS256" });
+}
+
 // Redis commands that store every fixed session with no expiry.
 export function sessionCommands(sessions = fixedSessions()) {
   return Object.values(sessions).map(({ userId, sid }) => [

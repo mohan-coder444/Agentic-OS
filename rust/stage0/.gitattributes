@@ -1,0 +1,3 @@
+*.multipart binary
+*.pdf binary
+inputs.jsonl -text

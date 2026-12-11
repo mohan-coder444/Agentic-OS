@@ -1,30 +1,44 @@
 <#
 .SYNOPSIS
   Stage 0 measurement baseline for Nexus AI (method from the vault note
-  "2026-12-11 - Rust Migration Baseline").
+  "2026-12-11 - Rust Migration Baseline"). Later stages compare against this output.
 
 .DESCRIPTION
-  Prints one JSON object:
-    dockerIdleMb       vmmemWSL + Docker Desktop/backend working sets, MB
+  -Phase idle (Docker Desktop running, no 1cortexai container running) prints:
+    dockerIdleMb       vmmemWSL + Docker Desktop + com.docker.* working sets, MB
+    vmmemWslMb         vmmemWSL/vmmem working set alone, MB
+    freeMbIdle         free physical RAM, MB
+
+  -Phase running (default; Docker and all 7 1cortexai containers running) prints:
+    dockerRunningMb    vmmemWSL + Docker Desktop + com.docker.* working sets, MB
+    vmmemWslMb         vmmemWSL/vmmem working set alone, MB
     containersMb       sum of `docker stats --no-stream` memory for the 1cortexai containers, MB
-    appWorkingSetMb    working set of all processes of the portable app, 12 s after its window shows, MB
-    appStartSeconds    cold launch until the app's main window is shown, s
-    gatewayMedianMs    median of 30 GETs of <Gateway>/api, ms
+    appWorkingSetMb    working set of the portable app's processes, 12 s after its window shows, MB
+    appStartSeconds    launch until a window titled Nexus is shown, s
+    gatewayMedianMs    median of 30 GETs of <Gateway>/api on one keep-alive connection, ms
     gatewayP90Ms       90th percentile of the same 30 GETs, ms
     ollamaWarmSeconds  total_duration of one warm 96-token run of qwen2.5-coder:3b at temperature 0, s
     freeMbAllRunning   free physical RAM while stack, app and model are loaded, MB
 
-  The app is started and closed by this script. Docker and the stack must
-  already be running. Nothing secret is read or printed: only process memory,
-  container memory, HTTP status timings and Ollama timing fields.
+  Cold-start precondition for appStartSeconds: the app has not been launched in
+  the previous 10 minutes. The first run after a reboot is the strict cold case.
+  The script does not enforce this; it records in `notes` whether the portable
+  unpack directory already existed before launch and how many seconds ago it was
+  last written, so a warm run can be recognised.
+
+  The app is started and closed by this script. Nothing secret is read or
+  printed: only process memory, container memory, HTTP timings and Ollama timing fields.
 
 .EXAMPLE
+  pwsh rust/stage0/measure.ps1 -Phase idle
   pwsh rust/stage0/measure.ps1 -App D:\NexusAI-Share\Nexus.AI.1.0.1.exe -Gateway http://127.0.0.1:8005
 #>
 param(
-  [Parameter(Mandatory = $true)][string]$App,
-  [Parameter(Mandatory = $true)][string]$Gateway,
+  [ValidateSet("idle", "running")][string]$Phase = "running",
+  [string]$App,
+  [string]$Gateway,
   [string]$Project = "1cortexai",
+  [int]$ExpectedContainers = 7,
   [string]$Ollama = "http://127.0.0.1:11434",
   [string]$Model = "qwen2.5-coder:3b",
   [int]$Requests = 30,
@@ -43,12 +57,12 @@ function Get-WorkingSetMb([string[]]$Names) {
 function ConvertTo-Mb([string]$Text) {
   # docker stats MemUsage, e.g. "136.6MiB / 7.6GiB" -> 136.6
   $used = ($Text -split "/")[0].Trim()
-  if ($used -notmatch '^([\d.]+)\s*([KMG]i?B|B)$') { return 0 }
+  if ($used -notmatch '^(?i)([\d.]+)\s*(B|kB|KiB|KB|MB|MiB|GB|GiB)$') { throw "Unparsed docker memory value: '$used'" }
   $n = [double]$Matches[1]
   switch -regex ($Matches[2]) {
-    '^K' { return $n / 1024 }
-    '^M' { return $n }
-    '^G' { return $n * 1024 }
+    '^(?i)k' { return $n / 1024 }
+    '^(?i)m' { return $n }
+    '^(?i)g' { return $n * 1024 }
     default { return $n / 1MB }
   }
 }
@@ -60,37 +74,61 @@ function Get-Percentile([double[]]$Values, [double]$P) {
   return $sorted[$lo] + ($sorted[$hi] - $sorted[$lo]) * ($rank - $lo)
 }
 
-if (-not (Test-Path -LiteralPath $App)) { throw "App not found: $App" }
+function Get-FreeMb { [math]::Round((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1024, 0) }
+
+function Test-Under([string]$Path, [string[]]$Dirs) {
+  if (-not $Path) { return $false }
+  foreach ($d in $Dirs) { if ($d -and $Path.StartsWith($d.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { return $true } }
+  return $false
+}
 
 # Docker cost: the Linux VM plus Docker Desktop's own Windows processes.
-$dockerNames = @("vmmemWSL", "vmmem", "Docker Desktop", "com.docker.backend", "com.docker.build", "com.docker.dev-envs")
-$dockerIdleMb = Get-WorkingSetMb $dockerNames
+$vmNames = @("vmmemWSL", "vmmem")
+$dockerNames = $vmNames + @("Docker Desktop", "com.docker.backend", "com.docker.build", "com.docker.dev-envs")
+$names = @(docker ps --filter "label=com.docker.compose.project=$Project" --format "{{.Names}}")
+if ($LASTEXITCODE -ne 0) { throw "docker ps failed; is Docker Desktop running?" }
+
+if ($Phase -eq "idle") {
+  if ($names.Count -gt 0) { throw "Phase idle needs no running $Project containers; found $($names.Count). Stop them first." }
+  [ordered]@{
+    phase        = "idle"
+    dockerIdleMb = Get-WorkingSetMb $dockerNames
+    vmmemWslMb   = Get-WorkingSetMb $vmNames
+    freeMbIdle   = Get-FreeMb
+    notes        = [ordered]@{ measuredAt = (Get-Date).ToString("s"); containerCount = 0 }
+  } | ConvertTo-Json -Depth 4
+  return
+}
+
+if (-not $App -or -not $Gateway) { throw "Phase running needs -App and -Gateway" }
+if (-not (Test-Path -LiteralPath $App)) { throw "App not found: $App" }
+if ($names.Count -ne $ExpectedContainers) { throw "Expected $ExpectedContainers running $Project containers; found $($names.Count)" }
+
+$dockerRunningMb = Get-WorkingSetMb $dockerNames
+$vmmemWslMb = Get-WorkingSetMb $vmNames
 
 # Container memory for the compose project.
-$names = docker ps --filter "label=com.docker.compose.project=$Project" --format "{{.Names}}"
-if (-not $names) { throw "No running containers for compose project $Project" }
 $stats = docker stats --no-stream --format "{{.Name}}|{{.MemUsage}}" @names
 $containersMb = 0.0
-foreach ($line in $stats) {
-  $containersMb += ConvertTo-Mb (($line -split "\|", 2)[1])
-}
+foreach ($line in $stats) { $containersMb += ConvertTo-Mb (($line -split "\|", 2)[1]) }
 $containersMb = [math]::Round($containersMb, 1)
 
-# Gateway latency: 30 anonymous GETs of /api.
+# Gateway latency: 30 anonymous GETs of /api on one keep-alive connection.
 $client = [System.Net.Http.HttpClient]::new()
-$client.Timeout = [TimeSpan]::FromSeconds(10)
-$url = ($Gateway.TrimEnd("/")) + "/api"
-$null = $client.GetAsync($url).GetAwaiter().GetResult()  # connection warm-up, not counted
-$times = @()
-for ($i = 0; $i -lt $Requests; $i++) {
-  $sw = [System.Diagnostics.Stopwatch]::StartNew()
-  $resp = $client.GetAsync($url).GetAwaiter().GetResult()
-  $null = $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
-  $sw.Stop()
-  if ([int]$resp.StatusCode -ne 200) { throw "Gateway $url returned $([int]$resp.StatusCode)" }
-  $times += $sw.Elapsed.TotalMilliseconds
-}
-$client.Dispose()
+try {
+  $client.Timeout = [TimeSpan]::FromSeconds(10)
+  $url = ($Gateway.TrimEnd("/")) + "/api"
+  $null = $client.GetAsync($url).GetAwaiter().GetResult()  # connection warm-up, not counted
+  $times = @()
+  for ($i = 0; $i -lt $Requests; $i++) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $resp = $client.GetAsync($url).GetAwaiter().GetResult()
+    $null = $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+    $sw.Stop()
+    if ([int]$resp.StatusCode -ne 200) { throw "Gateway $url returned $([int]$resp.StatusCode)" }
+    $times += $sw.Elapsed.TotalMilliseconds
+  }
+} finally { $client.Dispose() }
 $gatewayMedianMs = [math]::Round((Get-Percentile $times 50), 1)
 $gatewayP90Ms = [math]::Round((Get-Percentile $times 90), 1)
 
@@ -105,46 +143,60 @@ $null = Invoke-RestMethod -Method Post -Uri "$Ollama/api/generate" -Body $body -
 $run = Invoke-RestMethod -Method Post -Uri "$Ollama/api/generate" -Body $body -ContentType "application/json" -TimeoutSec 300
 $ollamaWarmSeconds = [math]::Round($run.total_duration / 1e9, 2)
 
-# App: cold launch, time to main window, settle, measure, close.
+# App: launch, time to window, settle, measure, close.
+# The electron-builder portable exe unpacks to %TEMP%\ns*.tmp\7z-out and runs "Nexus AI.exe" from there.
 $appName = [System.IO.Path]::GetFileNameWithoutExtension($App)
-if (Get-Process -Name $appName -ErrorAction SilentlyContinue) { throw "$appName is already running; close it first" }
+if (Get-Process -Name $appName, "Nexus AI" -ErrorAction SilentlyContinue) { throw "Nexus is already running; close it first" }
+$launcherDir = Split-Path -Parent (Resolve-Path -LiteralPath $App).Path
+$unpackBefore = @{}
+Get-ChildItem $env:TEMP -Directory -Filter "ns*.tmp" -ErrorAction SilentlyContinue | ForEach-Object {
+  $out = Join-Path $_.FullName "7z-out"
+  if (Test-Path -LiteralPath $out) { $unpackBefore[$out] = (Get-Item -LiteralPath $out).LastWriteTime }
+}
 $before = @(Get-Process | ForEach-Object Id)
-$sw = [System.Diagnostics.Stopwatch]::StartNew()
-$launcher = Start-Process -FilePath $App -PassThru
-$appStartSeconds = $null
-while ($sw.Elapsed.TotalSeconds -lt $StartTimeoutSeconds) {
-  # The portable exe unpacks and starts the real Electron "Nexus AI" processes.
-  $shown = Get-Process | Where-Object {
-    $before -notcontains $_.Id -and $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -like "*Nexus*"
+$launcher = $null
+$unpackDir = $null
+$appProcs = @()
+try {
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  $launcher = Start-Process -FilePath $App -PassThru
+  $appStartSeconds = $null
+  $shown = $null
+  while ($sw.Elapsed.TotalSeconds -lt $StartTimeoutSeconds) {
+    $shown = Get-Process | Where-Object {
+      $before -notcontains $_.Id -and $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -like "*Nexus*"
+    } | Select-Object -First 1
+    if ($shown) { $appStartSeconds = [math]::Round($sw.Elapsed.TotalSeconds, 2); break }
+    Start-Sleep -Milliseconds 100
   }
-  if ($shown) { $appStartSeconds = [math]::Round($sw.Elapsed.TotalSeconds, 2); break }
-  Start-Sleep -Milliseconds 100
-}
-if ($null -eq $appStartSeconds) {
-  $launcher | Stop-Process -Force -ErrorAction SilentlyContinue
-  throw "App window did not appear within $StartTimeoutSeconds s"
-}
-Start-Sleep -Seconds $SettleSeconds
-$appProcs = Get-Process | Where-Object {
-  $before -notcontains $_.Id -and ($_.Path -like "*Nexus*" -or $_.ProcessName -like "*Nexus*")
-}
-$appWorkingSetMb = [math]::Round((($appProcs | Measure-Object WorkingSet64 -Sum).Sum) / 1MB, 1)
-$appProcessCount = @($appProcs).Count
+  if ($null -eq $appStartSeconds) { throw "App window did not appear within $StartTimeoutSeconds s" }
+  if ($shown.Path) { $unpackDir = Split-Path -Parent $shown.Path }
+  Start-Sleep -Seconds $SettleSeconds
+  $appProcs = @(Get-Process | Where-Object { $before -notcontains $_.Id -and (Test-Under $_.Path @($launcherDir, $unpackDir)) })
+  $appWorkingSetMb = [math]::Round((($appProcs | Measure-Object WorkingSet64 -Sum).Sum) / 1MB, 1)
 
-# Free RAM with stack, app and model all loaded.
-$os = Get-CimInstance Win32_OperatingSystem
-$freeMbAllRunning = [math]::Round($os.FreePhysicalMemory / 1024, 0)
+  # Free RAM with stack, app and model all loaded.
+  $freeMbAllRunning = Get-FreeMb
+} finally {
+  # Close the app: ask the window first, then force anything left.
+  foreach ($p in $appProcs) { if ($p.MainWindowHandle -ne 0) { $null = $p.CloseMainWindow() } }
+  if ($appProcs) { Start-Sleep -Seconds 5 }
+  Get-Process | Where-Object { $before -notcontains $_.Id -and (Test-Under $_.Path @($launcherDir, $unpackDir)) } |
+    Stop-Process -Force -ErrorAction SilentlyContinue
+  if ($launcher) { $launcher | Stop-Process -Force -ErrorAction SilentlyContinue }
+}
 
-# Close the app: ask the window first, then force anything left.
-foreach ($p in $appProcs) { if ($p.MainWindowHandle -ne 0) { $null = $p.CloseMainWindow() } }
-Start-Sleep -Seconds 5
-Get-Process | Where-Object {
-  $before -notcontains $_.Id -and ($_.Path -like "*Nexus*" -or $_.ProcessName -like "*Nexus*")
-} | Stop-Process -Force -ErrorAction SilentlyContinue
-$launcher | Stop-Process -Force -ErrorAction SilentlyContinue
+$unpackExisted = $false
+$unpackAge = $null
+if ($unpackDir -and $unpackBefore.ContainsKey($unpackDir)) {
+  $unpackExisted = $true
+  $unpackAge = [math]::Round(((Get-Date) - $unpackBefore[$unpackDir]).TotalSeconds - $sw.Elapsed.TotalSeconds, 0)
+}
 
 [ordered]@{
-  dockerIdleMb      = $dockerIdleMb
+  phase             = "running"
+  dockerRunningMb   = $dockerRunningMb
+  vmmemWslMb        = $vmmemWslMb
   containersMb      = $containersMb
   appWorkingSetMb   = $appWorkingSetMb
   appStartSeconds   = $appStartSeconds
@@ -153,10 +205,16 @@ $launcher | Stop-Process -Force -ErrorAction SilentlyContinue
   ollamaWarmSeconds = $ollamaWarmSeconds
   freeMbAllRunning  = $freeMbAllRunning
   notes             = [ordered]@{
-    measuredAt       = (Get-Date).ToString("s")
-    appProcessCount  = $appProcessCount
-    gatewayRequests  = $Requests
-    ollamaEvalTokens = $run.eval_count
-    ollamaLoadSeconds = [math]::Round($run.load_duration / 1e9, 2)
+    measuredAt                  = (Get-Date).ToString("s")
+    containerCount              = $names.Count
+    appProcessCount             = $appProcs.Count
+    unpackDirExistedBefore      = $unpackExisted
+    unpackDirAgeSecondsAtLaunch = $unpackAge
+    staleUnpackDirsBefore       = $unpackBefore.Count
+    gatewayRequests             = $Requests
+    gatewayConnection           = "one keep-alive connection, 1 uncounted warm-up"
+    ollamaEvalTokens            = $run.eval_count
+    ollamaTokensPerSecond       = if ($run.eval_duration) { [math]::Round($run.eval_count / ($run.eval_duration / 1e9), 1) } else { $null }
+    ollamaLoadSeconds           = [math]::Round($run.load_duration / 1e9, 2)
   }
 } | ConvertTo-Json -Depth 4

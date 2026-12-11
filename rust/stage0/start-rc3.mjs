@@ -13,6 +13,7 @@ import { createModelStub } from "./model-stub.mjs";
 import { recordEnv } from "./record-env.mjs";
 import { redisCommands } from "../../frontend/scripts/test-session.mjs";
 import { sessionCommands, testRoot } from "./sessions.mjs";
+import { exitedServices } from "./compose-status.mjs";
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const PROJECT = "nexus-record";
@@ -20,15 +21,23 @@ const PROXY_PORT = 18005;
 const GATEWAY_PORT = 18006;
 const REDIS_PORT = 16379;
 const STUB_PORT = 18434;
-const READY_BUDGET_MS = 180_000;
+// Below Rust Anything's own --ready-timeout (180 s), so this script's
+// diagnostic is seen before Rust Anything gives up.
+const READY_BUDGET_MS = 150_000;
+const PROGRESS_EVERY_MS = 15_000;
 
-const root = testRoot();
-const composeEnv = {
-  ...process.env,
-  NEXUS_ENV_ROOT: root.replace(/\\/g, "/"),
-  ...recordEnv(root),
-};
-const redisPassword = composeEnv.REDIS_PASSWORD;
+// Each check crosses the gateway into one service, except /auth/me: without a
+// cookie the gateway answers 401 itself, which proves its session check runs.
+const READY_CHECKS = [
+  { path: "/api", ok: (r) => r.status === 200 },
+  { path: "/auth/api", ok: (r) => r.status === 200 },
+  { path: "/auth/me", ok: (r) => r.status === 401 && jsonCode(r.body) === "NOT_AUTHENTICATED" },
+  { path: "/chat/api", ok: (r) => r.status === 200 },
+  { path: "/agent/api", ok: (r) => r.status === 200 },
+  { path: "/cookbook/api", ok: (r) => r.status === 200 },
+];
+
+let composeEnv;
 
 function log(message) {
   process.stderr.write(`[start-rc3] ${message}\n`);
@@ -49,36 +58,76 @@ function compose(args) {
   });
 }
 
-function getStatus(port, path) {
+// Like compose(), but returns stdout. Used only for `ps`, which prints no secrets.
+function composeOutput(args) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(
+      "docker",
+      ["compose", "-p", PROJECT, "-f", "docker-compose.yml", "-f", "docker-compose.record.yml", ...args],
+      { cwd: REPO, env: composeEnv, stdio: ["ignore", "pipe", "ignore"] },
+    );
+    let out = "";
+    child.stdout.on("data", (chunk) => (out += chunk));
+    child.on("error", rejectPromise);
+    child.on("exit", (code) =>
+      code === 0 ? resolvePromise(out) : rejectPromise(new Error(`docker compose ${args[0]} exited with ${code}`)),
+    );
+  });
+}
+
+function jsonCode(body) {
+  try {
+    return JSON.parse(body).code;
+  } catch {
+    return undefined;
+  }
+}
+
+function get(port, path) {
   return new Promise((resolvePromise) => {
     const req = request({ host: "127.0.0.1", port, path, method: "GET", timeout: 5000 }, (res) => {
-      res.resume();
-      resolvePromise(res.statusCode);
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => (body += chunk));
+      res.on("end", () => resolvePromise({ status: res.statusCode, body }));
     });
     req.on("timeout", () => req.destroy());
-    req.on("error", () => resolvePromise(0));
+    req.on("error", () => resolvePromise({ status: 0, body: "" }));
     req.end();
   });
 }
 
-async function waitForGateway() {
-  const deadline = Date.now() + READY_BUDGET_MS;
-  while (Date.now() < deadline) {
-    if ((await getStatus(GATEWAY_PORT, "/api")) === 200) return;
+async function waitForServices() {
+  const started = Date.now();
+  let nextProgress = started + PROGRESS_EVERY_MS;
+  const pending = new Set(READY_CHECKS);
+  while (Date.now() - started < READY_BUDGET_MS) {
+    const stopped = exitedServices(await composeOutput(["ps", "-a", "--format", "{{.Service}}|{{.State}}"]));
+    if (stopped.length) throw new Error(`${stopped.join(", ")} exited`);
+    for (const check of [...pending]) {
+      if (check.ok(await get(GATEWAY_PORT, check.path))) pending.delete(check);
+    }
+    if (!pending.size) return;
+    if (Date.now() >= nextProgress) {
+      log(`waiting ${Math.round((Date.now() - started) / 1000)} s for ${[...pending].map((c) => c.path).join(", ")}`);
+      nextProgress += PROGRESS_EVERY_MS;
+    }
     await new Promise((r) => setTimeout(r, 1000));
   }
-  throw new Error(`gateway on ${GATEWAY_PORT} did not answer GET /api with 200 within ${READY_BUDGET_MS / 1000} s`);
+  throw new Error(
+    `not ready within ${READY_BUDGET_MS / 1000} s: ${[...pending].map((c) => c.path).join(", ")} via gateway on ${GATEWAY_PORT}`,
+  );
 }
 
 async function writeSessions() {
-  const replies = await redisCommands(redisPassword, sessionCommands(), { host: "127.0.0.1", port: REDIS_PORT });
+  const replies = await redisCommands(composeEnv.REDIS_PASSWORD, sessionCommands(), { host: "127.0.0.1", port: REDIS_PORT });
   const refused = replies.find((r) => r.startsWith("-"));
   if (refused) throw new Error(`Redis refused the fixed sessions: ${refused.slice(1)}`);
 }
 
 // Raw TCP piping keeps every request and response byte unchanged.
 function startProxy() {
-  const server = net.createServer((client) => {
+  const server = net.createServer({ allowHalfOpen: true }, (client) => {
     const upstream = net.createConnection({ host: "127.0.0.1", port: GATEWAY_PORT });
     client.pipe(upstream);
     upstream.pipe(client);
@@ -108,10 +157,13 @@ process.on("SIGINT", async () => {
 });
 
 try {
+  // recordEnv's errors name files and variables, never their values.
+  const root = testRoot();
+  composeEnv = { ...process.env, NEXUS_ENV_ROOT: root.replace(/\\/g, "/"), ...recordEnv(root) };
   stub = await createModelStub({ port: STUB_PORT });
   log(`model stub on ${STUB_PORT}`);
   await compose(["up", "-d", "--build"]);
-  await waitForGateway();
+  await waitForServices();
   await writeSessions();
   await startProxy();
   console.log("ready");

@@ -65,7 +65,14 @@ export function recordEnv(root) {
 }
 
 // Env for a docker compose child of the nexus-record project. Compose needs
-// these for interpolation on every command, `down` included.
-export function composeEnv(root) {
-  return { ...process.env, NEXUS_ENV_ROOT: root.replace(/\\/g, "/"), ...recordEnv(root) };
+// these for interpolation on every command, `down` included. CORS origins and
+// cookie attributes are pinned to the base compose defaults so the caller's
+// shell cannot change recorded headers.
+export const PINNED_ENV = {
+  FRONTEND_URLS: "http://localhost:5173,http://localhost:4321",
+  CROSS_SITE_COOKIES: "false",
+};
+
+export function composeEnv(root, env = process.env) {
+  return { ...env, NEXUS_ENV_ROOT: root.replace(/\\/g, "/"), ...recordEnv(root), ...PINNED_ENV };
 }

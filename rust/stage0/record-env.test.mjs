@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { testMongoUri, assertTestDb, recordEnv, PAID_KEYS } from "./record-env.mjs";
+import { testMongoUri, assertTestDb, recordEnv, composeEnv, PAID_KEYS } from "./record-env.mjs";
 
 test("the database name is replaced, options kept", () => {
   assert.equal(testMongoUri("mongodb+srv://u:p@c.x.net/prod?retryWrites=true"),
@@ -52,6 +52,23 @@ test("every paid key is blank", () => {
     assert.equal(env.REDIS_PASSWORD, "dummy-redis-pw");
     assert.equal(env.MONGO_URI_RECORD, "mongodb+srv://u:p@c.x.net/nexus_rust_record?retryWrites=true");
     assert.equal(env.JWT_SECRET, undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("composeEnv pins CORS origins and cookie mode over the caller's env", () => {
+  const root = mkdtempSync(join(tmpdir(), "record-env-"));
+  try {
+    mkdirSync(join(root, "backend", "services", "auth"), { recursive: true });
+    writeFileSync(join(root, ".env"), "REDIS_PASSWORD=dummy-redis-pw\n");
+    writeFileSync(join(root, "backend", "services", "auth", ".env"),
+      "MONGO_URI=mongodb+srv://u:p@c.x.net/prod?retryWrites=true\n");
+    const fake = { FRONTEND_URLS: "https://evil.example", CROSS_SITE_COOKIES: "true", KEEP_ME: "1" };
+    const env = composeEnv(root, fake);
+    assert.equal(env.FRONTEND_URLS, "http://localhost:5173,http://localhost:4321");
+    assert.equal(env.CROSS_SITE_COOKIES, "false");
+    assert.equal(env.KEEP_ME, "1");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

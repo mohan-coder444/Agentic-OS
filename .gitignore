@@ -40,3 +40,4 @@ graphify-out/
 # OS junk
 .DS_Store
 Thumbs.db
+.superpowers/sdd/

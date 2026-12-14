@@ -18,7 +18,7 @@ For background and further reading, open [references/awesome-harness-engineering
 | Entry and identity | `backend/gateway/index.js:89-92`, `mcp/router.js:38` `requireUser` | Gateway sets `x-user-id` from the session; services trust only that header |
 | Input contract | `schemas.js` `runBodySchema`, `AGENT_NAMES` (line 20), `superRefine` (line 88) | Every body validated before work; bad input is a 400 |
 | Rate limits | `config/agentLimits.js:6` `limits` | Per user, per agent, per minute |
-| Routing | `graph/router.js` `EXPLICIT`, `CLASSIFIED`, `keywordRoute`; `graph/laya.js` `LAYA_ROUTES` (6 trained labels), 1500 ms, confidence 0.05 | Explicit pick wins; Auto tries Laya, then Groq, then keywords |
+| Routing | `graph/router.js` `EXPLICIT`, `CLASSIFIED`, `keywordRoute`; `graph/decider.js` `DECIDER_ROUTES` (6 labels), 1500 ms, confidence 0.5; `graph/laya.js` `LAYA_ROUTES` (6 trained labels), 1500 ms, confidence 0.05 | Explicit pick wins; Auto tries Decider (`NEXUS_OPENROUTER_CHAT_KEY`, prompt only) unless hard-local or selected context, then Laya, then Groq (skipped under Prefer local / local-only), then keywords. Prefer local still allows Decider |
 | Dispatch gates | `graph/graph.js:35` `local` list, `:37` `blocked`, `:43` `typed` list; `agents/workspace.js` `isLocalOnly`, `localInference` | `LOCAL_ONLY_MODE` hard-blocks network agents; selected context never leaves the machine |
 | Providers | `config/llm.js`, `config/hosted.js` (`hostedChat`, `readCapped`) | Keys server-side, bounded responses, no silent provider switch |
 | Errors | `utils/agentError.js`, `backend/shared/http/errors.mjs`, `controllers/agentController.js` `decideFailure` | Typed codes, never a stub answer, never `err.message` to the browser |
@@ -32,7 +32,7 @@ For background and further reading, open [references/awesome-harness-engineering
 Work through every row. A row you skip goes in your report as "not done" with the reason.
 
 1. **Contract:** add the name to `AGENT_NAMES` in `schemas.js`; add new fields with max lengths; required-field rules go in `superRefine`.
-2. **Routing:** add to `EXPLICIT` (and `CLASSIFIED` only if Groq should pick it). Do not add to `LAYA_ROUTES`: the checkpoint only knows six labels.
+2. **Routing:** add to `EXPLICIT` (and `CLASSIFIED` only if Groq should pick it). Do not add to `LAYA_ROUTES` or `DECIDER_ROUTES`: both classifiers only know the same six labels.
 3. **Dispatch gates in `graph/graph.js`:**
    - Network agent (sends prompt or data off the machine)? Leave it out of the `local` list so `LOCAL_ONLY_MODE` blocks it.
    - Explicit pick that cannot use selected skills or tool results? Add it to the `typed` list at line 43 AND the matching list in `schemas.js` line 90. Both, or context is dropped silently.

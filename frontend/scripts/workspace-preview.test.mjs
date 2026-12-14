@@ -1,0 +1,61 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { applyPreviewModelKeys, previewPort, scrubPreviewEnv } from "./workspace-preview-env.mjs";
+
+test("preview port defaults to 5174 and honours a valid PREVIEW_PORT override", () => {
+  assert.equal(previewPort({}), 5174);
+  assert.equal(previewPort({ PREVIEW_PORT: "5177" }), 5177);
+  assert.equal(previewPort({ PREVIEW_PORT: " 5177 " }), 5177);
+});
+
+test("preview port falls back to 5174 for invalid overrides", () => {
+  for (const value of ["", "abc", "0", "-1", "65536", "5177.5", "5177x"]) {
+    assert.equal(previewPort({ PREVIEW_PORT: value }), 5174, JSON.stringify(value));
+  }
+});
+
+test("scrub clears inherited provider keys including the dedicated OpenRouter chat key", () => {
+  const env = {
+    PATH: "keep",
+    PREVIEW_PORT: "5177",
+    NEXUS_OPENROUTER_CHAT_KEY: "inherited-secret",
+    OPENROUTER_API_KEY: "legacy-secret",
+    GROQ_API_KEY: "groq-secret",
+    GEMINI_API_KEY: "gemini-secret",
+    MISTRAL_API_KEY: "mistral-secret",
+    TAVILY_API_KEY: "tavily-secret",
+    AWS_BEARER_TOKEN_BEDROCK: "aws-secret",
+    OPENCODE_ZEN_API_KEY: "zen-secret",
+    REDIS_URL: "redis://secret",
+    NEXUS_MCP_EXAMPLE_TOKEN: "mcp-secret",
+    JWT_SECRET: "jwt-secret",
+  };
+  scrubPreviewEnv(env);
+  assert.equal(env.NEXUS_OPENROUTER_CHAT_KEY, undefined, "inherited dedicated key must be cleared before loading");
+  assert.equal(env.OPENROUTER_API_KEY, undefined);
+  assert.equal(env.GEMINI_API_KEY, undefined);
+  assert.equal(env.PATH, "keep");
+  assert.equal(env.PREVIEW_PORT, "5177", "port override survives the scrub");
+});
+
+test("preview loads only the dedicated OpenRouter chat key from the agent env file", () => {
+  const env = {};
+  applyPreviewModelKeys({
+    GEMINI_API_KEY: " gemini-secret ",
+    MISTRAL_API_KEY: " mistral-secret ",
+    NEXUS_OPENROUTER_CHAT_KEY: " dedicated-secret ",
+    OPENROUTER_API_KEY: "legacy-secret",
+  }, env);
+  assert.equal(env.GEMINI_API_KEY, "gemini-secret");
+  assert.equal(env.NEXUS_MISTRAL_CHAT_KEY, "mistral-secret");
+  assert.equal(env.NEXUS_OPENROUTER_CHAT_KEY, "dedicated-secret");
+  assert.equal(env.OPENROUTER_API_KEY, undefined, "legacy paid key must never be loaded into the preview");
+  assert.equal(env.MISTRAL_API_KEY, undefined, "preview passes Mistral as the menu-only key");
+});
+
+test("preview does not resurrect a blank dedicated key or the legacy key", () => {
+  const env = {};
+  applyPreviewModelKeys({ NEXUS_OPENROUTER_CHAT_KEY: "   ", OPENROUTER_API_KEY: "legacy-secret" }, env);
+  assert.equal(env.NEXUS_OPENROUTER_CHAT_KEY, undefined);
+  assert.equal(env.OPENROUTER_API_KEY, undefined);
+});

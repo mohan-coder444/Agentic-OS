@@ -5,23 +5,24 @@ import { fileURLToPath } from "node:url";
 import { existsSync, readFileSync } from "node:fs";
 import { parseEnv } from "node:util";
 import { startExampleServer } from "../../backend/services/agent/mcp/example-server.js";
+import { applyPreviewModelKeys, previewPort, scrubPreviewEnv } from "./workspace-preview-env.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const host = "127.0.0.1";
-const port = 5174;
+// Default 5174; PREVIEW_PORT lets a second preview run alongside the first.
+const port = previewPort();
 const origin = `http://${host}:${port}`;
-for (const key of Object.keys(process.env)) {
-  if (/^(AWS_|GROQ_|GEMINI_|MISTRAL_|TAVILY_|OPENROUTER_|OPENCODE_ZEN_|REDIS_URL|NEXUS_MCP_|JWT_SECRET)/.test(key)) delete process.env[key];
-}
-// Only the Gemini and Mistral keys come from the agent's ignored .env. Mistral
-// is passed as the chat-only key, so Build's old fallback chain and the PDF,
-// slide and image agents never see it and an explicit pick can't switch providers.
+scrubPreviewEnv();
+// Only the Gemini, Mistral and dedicated OpenRouter chat keys come from the
+// agent's ignored .env. Mistral is passed as the chat-only key, so Build's
+// old fallback chain and the PDF, slide and image agents never see it and an
+// explicit pick can't switch providers. OpenRouter loads only
+// NEXUS_OPENROUTER_CHAT_KEY; the legacy paid key is never loaded (see
+// workspace-preview-env.mjs).
 const agentEnv = fileURLToPath(new URL("../../backend/services/agent/.env", import.meta.url));
 if (existsSync(agentEnv)) {
   try {
-    const parsed = parseEnv(readFileSync(agentEnv, "utf8"));
-    if (parsed.GEMINI_API_KEY?.trim()) process.env.GEMINI_API_KEY = parsed.GEMINI_API_KEY.trim();
-    if (parsed.MISTRAL_API_KEY?.trim()) process.env.NEXUS_MISTRAL_CHAT_KEY = parsed.MISTRAL_API_KEY.trim();
+    applyPreviewModelKeys(parseEnv(readFileSync(agentEnv, "utf8")));
   } catch (error) {
     console.warn("Hosted model keys not loaded:", error.code || error.name);
   }

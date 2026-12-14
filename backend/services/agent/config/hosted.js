@@ -1,4 +1,5 @@
-// Gemini and Mistral through their OpenAI-compatible chat endpoints.
+// Gemini, Mistral and OpenRouter's free models through their
+// OpenAI-compatible chat endpoints.
 //
 // Keys come only from the server environment. A model is offered only when
 // its provider key is set, and a failed call is reported as is: callers must
@@ -12,6 +13,9 @@ const PROVIDERS = Object.freeze({
   // NEXUS_MISTRAL_CHAT_KEY enables only these menus; MISTRAL_API_KEY also turns on
   // the older PDF, slide, image and Build-fallback uses of Mistral.
   mistral: { url: "https://api.mistral.ai/v1/chat/completions", key: ["NEXUS_MISTRAL_CHAT_KEY", "MISTRAL_API_KEY"], name: "Mistral" },
+  // Free models use only the chat-scoped key; the legacy OPENROUTER_API_KEY
+  // (paid DeepSeek in Build) must not enable or pay for them.
+  openrouter: { url: "https://openrouter.ai/api/v1/chat/completions", key: ["NEXUS_OPENROUTER_CHAT_KEY"], name: "OpenRouter" },
 });
 
 // `apiModel` is the provider's id, checked against each account's model list
@@ -22,6 +26,9 @@ export const HOSTED_MODELS = Object.freeze([
   { id: "gemini-4-neon", label: "Gemini 4 Neon", provider: "gemini", apiModel: "gemini-4-neon", tier: "premium", description: "Frontier quality with faster answers." },
   { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", provider: "gemini", apiModel: "gemini-4-hydrogen", tier: "fast", description: "Fast and efficient for everyday work." },
   { id: "mistral-small-4", label: "Mistral Small 4", provider: "mistral", apiModel: "mistral-small-2603", tier: "budget", description: "Mistral's efficient instruct, reasoning and coding model." },
+  { id: "muse-ember-free", label: "Muse Ember 1.1 (free)", provider: "openrouter", apiModel: "meta/muse-ember-1.1:free", tier: "free", description: "Meta's Muse Ember 1.1 on the free tier." },
+  { id: "nemotron-ultra-free", label: "Nemotron 3 Ultra (free)", provider: "openrouter", apiModel: "nvidia/nemotron-3-ultra-550b-a55b:free", tier: "free", description: "NVIDIA Nemotron 3 Ultra on the free tier." },
+  { id: "nemotron-super-vl-free", label: "Nemotron 3.5 Super VL (free)", provider: "openrouter", apiModel: "nvidia/nemotron-3.5-super-vl:free", tier: "free", description: "NVIDIA Nemotron 3.5 Super VL on the free tier." },
 ].map(Object.freeze));
 
 const MAX_RESPONSE_BYTES = 2_000_000;
@@ -84,7 +91,11 @@ export async function hostedChat(id, messages, { temperature = 0.7, maxTokens = 
         redirect: "error",
         signal: AbortSignal.timeout(timeoutMs),
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
-        body: JSON.stringify({ model: model.apiModel, messages, temperature, max_tokens: maxTokens }),
+        body: JSON.stringify({
+          model: model.apiModel, messages, temperature, max_tokens: maxTokens,
+          // Free endpoints only: cap this request at zero price either way.
+          ...(model.provider === "openrouter" ? { provider: { max_price: { prompt: 0, completion: 0 } } } : {}),
+        }),
       });
       if (!res.ok) {
         res.body?.cancel().catch(() => {});

@@ -8,6 +8,12 @@ import { createGraph } from "./graph/graph.js";
 
 const GEMINI = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
 const MISTRAL = "https://api.mistral.ai/v1/chat/completions";
+const OPENROUTER = "https://openrouter.ai/api/v1/chat/completions";
+const FREE_MODELS = [
+  { id: "muse-ember-free", label: "Muse Ember 1.1 (free)", apiModel: "meta/muse-ember-1.1:free" },
+  { id: "nemotron-ultra-free", label: "Nemotron 3 Ultra (free)", apiModel: "nvidia/nemotron-3-ultra-550b-a55b:free" },
+  { id: "nemotron-super-vl-free", label: "Nemotron 3.5 Super VL (free)", apiModel: "nvidia/nemotron-3.5-super-vl:free" },
+];
 const html = "<html>" + "a".repeat(220) + "</html>";
 
 function fakeFetch(t, reply = (url) => ({ choices: [{ message: { content: "Hello from " + url } }] })) {
@@ -133,6 +139,104 @@ test("a model whose key is not set is refused before any request", async (t) => 
   const calls = fakeFetch(t);
   await assert.rejects(chatAgent({ agent: "chat", model: "gemini-4-carbon", prompt: "hi" }), { code: "MODEL_UNAVAILABLE" });
   assert.equal(calls.length, 0);
+});
+
+test("free OpenRouter models are registered under their exact labels and upstream ids", () => {
+  const registered = HOSTED_MODELS.filter((m) => m.provider === "openrouter");
+  assert.deepEqual(registered.map((m) => ({ id: m.id, label: m.label, apiModel: m.apiModel, tier: m.tier })),
+    FREE_MODELS.map((m) => ({ ...m, tier: "free" })));
+  for (const model of FREE_MODELS) {
+    assert.equal(findModel(model.id).provider, "openrouter", `${model.id} is selectable in Build`);
+    assert.equal(CODING_MODELS.find((m) => m.id === model.id)?.label, model.label);
+  }
+});
+
+test("only NEXUS_OPENROUTER_CHAT_KEY enables the free models, never the legacy OpenRouter key", () => {
+  const ids = (env) => availableHostedModels(env).map((m) => m.id);
+  const freeIds = FREE_MODELS.map((m) => m.id);
+  assert.deepEqual(ids({ NEXUS_OPENROUTER_CHAT_KEY: "or-secret" }), freeIds);
+  assert.deepEqual(ids({ OPENROUTER_API_KEY: "legacy-secret" }), [], "legacy key must not enable the new models");
+  assert.deepEqual(ids({ NEXUS_OPENROUTER_CHAT_KEY: " ", OPENROUTER_API_KEY: "legacy-secret" }), []);
+  assert.deepEqual(ids({ NEXUS_OPENROUTER_CHAT_KEY: "or-secret", OPENROUTER_API_KEY: "legacy-secret" }), freeIds);
+});
+
+test("hostedChat sends each free model to OpenRouter with the chat key and zero max_price only", async (t) => {
+  withEnv(t, { NEXUS_OPENROUTER_CHAT_KEY: "or-secret", GEMINI_API_KEY: "gem-secret" });
+  delete process.env.OPENROUTER_API_KEY;
+  const calls = fakeFetch(t);
+  for (const model of FREE_MODELS) {
+    const reply = await hostedChat(model.id, [{ role: "user", content: "hi" }]);
+    assert.equal(reply.model, model.id);
+    assert.equal(reply.content, "Hello from " + OPENROUTER);
+  }
+  assert.deepEqual(calls.map((c) => [c.url, c.body.model, c.headers.Authorization, c.redirect]), [
+    [OPENROUTER, "meta/muse-ember-1.1:free", "Bearer or-secret", "error"],
+    [OPENROUTER, "nvidia/nemotron-3-ultra-550b-a55b:free", "Bearer or-secret", "error"],
+    [OPENROUTER, "nvidia/nemotron-3.5-super-vl:free", "Bearer or-secret", "error"],
+  ]);
+  for (const call of calls) {
+    assert.deepEqual(call.body.provider, { max_price: { prompt: 0, completion: 0 } });
+  }
+  await hostedChat("gemini-4-neon", [{ role: "user", content: "hi" }]);
+  assert.equal(calls.at(-1).body.provider, undefined, "zero-price cap applies only to OpenRouter free models");
+});
+
+test("free models refuse before any request without NEXUS_OPENROUTER_CHAT_KEY, and 429s stay single-provider", async (t) => {
+  withEnv(t, { OPENROUTER_API_KEY: "legacy-secret" });
+  delete process.env.NEXUS_OPENROUTER_CHAT_KEY;
+  const calls = fakeFetch(t);
+  for (const model of FREE_MODELS) {
+    await assert.rejects(hostedChat(model.id, [{ role: "user", content: "hi" }]), { code: "MODEL_UNAVAILABLE" });
+  }
+  assert.equal(calls.length, 0, "legacy OpenRouter key alone must not be sent anywhere");
+
+  process.env.NEXUS_OPENROUTER_CHAT_KEY = "or-secret";
+  delete process.env.OPENROUTER_API_KEY;
+  const limited = fakeFetch(t, () => new Response("quota or-secret", { status: 429 }));
+  await assert.rejects(hostedChat("nemotron-ultra-free", [{ role: "user", content: "hi" }]), (error) => {
+    assert.equal(error.code, "MODEL_UNAVAILABLE");
+    assert.match(error.message, /usage limit/i);
+    assert.doesNotMatch(error.message, /or-secret/);
+    return true;
+  });
+  assert.deepEqual(limited.map((c) => c.url), [OPENROUTER], "429 must not fall back to another provider");
+});
+
+test("Chat and Build use an explicit free model above Prefer local, and report single-provider failures", async (t) => {
+  withEnv(t, { NEXUS_OPENROUTER_CHAT_KEY: "or-secret", NEXUS_PREFER_LOCAL: "true" });
+  delete process.env.OPENROUTER_API_KEY;
+  const calls = fakeFetch(t, (url) => url === OPENROUTER
+    ? { choices: [{ message: { content: "```html\n" + html + "\n```" } }] }
+    : { choices: [{ message: { content: "Hello from " + url } }] });
+
+  const reply = await chatAgent({ agent: "chat", model: "muse-ember-free", prompt: "hi" });
+  assert.equal(reply.modelUsed, "muse-ember-free");
+  assert.equal(calls[0].url, OPENROUTER);
+  assert.equal(calls[0].body.model, "meta/muse-ember-1.1:free");
+  assert.deepEqual(calls[0].body.provider, { max_price: { prompt: 0, completion: 0 } });
+
+  const built = await codingAgent({ agent: "coding", model: "nemotron-super-vl-free", prompt: "site" });
+  assert.equal(built.artifacts[0].files[0].content, html);
+  assert.equal(built.artifacts[0].modelUsed, "nemotron-super-vl-free");
+  assert.equal(calls[1].url, OPENROUTER);
+  assert.equal(calls[1].body.model, "nvidia/nemotron-3.5-super-vl:free");
+
+  const failing = fakeFetch(t, () => new Response("down", { status: 503 }));
+  await assert.rejects(chatAgent({ agent: "chat", model: "muse-ember-free", prompt: "hi" }), { code: "MODEL_UNAVAILABLE" });
+  await assert.rejects(codingAgent({ agent: "coding", model: "nemotron-ultra-free", prompt: "site" }), { code: "MODEL_UNAVAILABLE" });
+  assert.deepEqual(failing.map((c) => c.url), [OPENROUTER, OPENROUTER], "neither agent silently switches provider");
+});
+
+test("selected context and LOCAL_ONLY_MODE keep free OpenRouter choices local", async (t) => {
+  withEnv(t, { NEXUS_OPENROUTER_CHAT_KEY: "or-secret" });
+  delete process.env.OPENROUTER_API_KEY;
+  const calls = fakeFetch(t, () => ({ choices: [{ message: { content: html } }] }));
+  const workspaceContext = { skills: [{ name: "S", body: "Use amber" }] };
+  await chatAgent({ agent: "chat", model: "muse-ember-free", prompt: "hi", workspaceContext });
+  await codingAgent({ agent: "coding", model: "nemotron-ultra-free", prompt: "site", workspaceContext });
+  process.env.LOCAL_ONLY_MODE = "true";
+  await chatAgent({ agent: "chat", model: "nemotron-super-vl-free", prompt: "hi" });
+  assert.equal(calls.filter((c) => c.url === OPENROUTER).length, 0, "hard local gates beat an explicit hosted choice");
 });
 
 test("graph passes the selected chat model through unchanged", async () => {

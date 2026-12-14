@@ -7,12 +7,16 @@ import {
   HiOutlineBars3,
   HiOutlineChatBubbleLeftRight,
   HiOutlineCpuChip,
+  HiOutlineBookOpen,
+  HiOutlinePuzzlePiece,
 } from "react-icons/hi2";
 import { auth } from "./firebase";
 import api from "./axios";
 import { setUserData, clearUserData } from "./slices/userSlice";
 import Chat from "./components/Chat";
 import Cookbook from "./components/Cookbook";
+import McpHub from "./components/McpHub";
+import { WorkspaceProvider, SkillsPanel, useWorkspace } from "./workspace";
 import ErrorBoundary from "./components/ErrorBoundary";
 import AuthScreen from "./components/AuthScreen";
 import ServicesGate from "./components/ServicesGate";
@@ -24,8 +28,19 @@ import { useToast } from "./ui/toast";
 
 const TABS = [
   { value: "chat", label: "Chat", icon: HiOutlineChatBubbleLeftRight },
+  { value: "skills", label: "Skills", icon: HiOutlineBookOpen },
+  { value: "mcp", label: "MCP", icon: HiOutlinePuzzlePiece },
   { value: "cookbook", label: "Cookbook", icon: HiOutlineCpuChip },
 ];
+
+function Connections() {
+  const { attachResult } = useWorkspace();
+  return (
+    <div className="mx-auto h-full w-full max-w-thread overflow-y-auto px-4 py-6 sm:px-6">
+      <McpHub onAttach={attachResult} />
+    </div>
+  );
+}
 
 function BootScreen() {
   return (
@@ -114,7 +129,8 @@ function IdentityMenu({ user, onLogout }) {
 }
 
 function App() {
-  const user = useSelector((state) => state.user.userData);
+  const sessionUser = useSelector((state) => state.user.userData);
+  const user = sessionUser?._id ? sessionUser : null;
   const dispatch = useDispatch();
   const toast = useToast();
   const [booting, setBooting] = useState(true);
@@ -260,6 +276,7 @@ function App() {
   }
 
   return (
+    <WorkspaceProvider key={user._id} owner={user._id}>
     <div className="relative flex h-[100dvh] flex-col overflow-hidden bg-bg text-ink">
       <div className="grain" aria-hidden="true" />
       <div className="ambient" aria-hidden="true" />
@@ -268,18 +285,18 @@ function App() {
         className="relative z-30 flex h-14 shrink-0 items-center gap-2 border-b border-line px-2.5 backdrop-blur-xl sm:gap-3 sm:px-4"
         style={{ background: "color-mix(in srgb, var(--bg-elev) 88%, transparent)" }}
       >
-        <IconButton
+        {tab === "chat" && <IconButton
           label={sidebarOpen ? "Close sidebar" : "Open sidebar"}
           className="lg:hidden"
           onClick={() => setSidebarOpen((open) => !open)}
         >
           <HiOutlineBars3 className="h-4 w-4" />
-        </IconButton>
+        </IconButton>}
 
-        <Wordmark tag />
+        <div className="hidden xl:block"><Wordmark tag /></div>
 
         <Segmented
-          className="ml-0.5 sm:ml-2"
+          className="ml-0.5 sm:ml-2 max-sm:[&>button]:px-2"
           label="Primary"
           options={TABS}
           value={tab}
@@ -303,19 +320,23 @@ function App() {
       </header>
 
       <div className="relative z-10 min-h-0 flex-1">
-        <ErrorBoundary name={tab === "cookbook" ? "Cookbook" : "Chat"}>
-          {tab === "cookbook" ? (
-            <Cookbook />
-          ) : (
+        <div hidden={tab !== "chat"} className="h-full">
+          <ErrorBoundary name="Chat">
             <Chat
               sidebarOpen={sidebarOpen}
               onSidebarOpenChange={setSidebarOpen}
               onLogout={handleLogout}
             />
-          )}
+          </ErrorBoundary>
+        </div>
+        <ErrorBoundary key={tab} name={TABS.find((item) => item.value === tab)?.label}>
+          {tab === "cookbook" && <Cookbook />}
+          {tab === "skills" && <SkillsPanel className="h-full overflow-y-auto" />}
+          {tab === "mcp" && <Connections />}
         </ErrorBoundary>
       </div>
     </div>
+    </WorkspaceProvider>
   );
 }
 

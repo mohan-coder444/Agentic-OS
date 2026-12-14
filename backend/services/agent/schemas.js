@@ -8,6 +8,7 @@
 // is accepted but those keys never reach a handler.
 
 import { z } from "zod";
+import { validateDefinition } from "./projects/definition.js";
 
 const MAX_PROMPT = 20000;
 const MAX_EXTRACTED = 500000;
@@ -49,9 +50,29 @@ const objectId = z
   .string()
   .regex(/^[0-9a-f]{24}$/i, "must be a 24-character hex id");
 
+const text = (max) => z.string().min(1).max(max).refine((v) => v.trim().length > 0);
+const workspaceContext = z.strictObject({
+  skills: z.array(z.strictObject({ name: text(100), body: text(6000) })).max(3),
+  toolResult: z.strictObject({ label: text(100), text: text(8000) }).optional(),
+}).optional();
+
+export const generateBodySchema = z.strictObject({
+  prompt: text(4000),
+  workspaceContext,
+  definition: z.unknown().transform((value, ctx) => {
+    try {
+      return validateDefinition(value);
+    } catch {
+      ctx.addIssue({ code: "custom", message: "Invalid starting definition." });
+      return z.NEVER;
+    }
+  }).optional(),
+});
+
 export const runBodySchema = z
   .object({
     prompt: z.string().min(1).max(MAX_PROMPT),
+    workspaceContext,
     agent: z
       .string()
       .transform((v) => v.trim().toLowerCase())

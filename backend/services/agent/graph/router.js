@@ -1,6 +1,7 @@
 import { getGroq as defaultGetGroq } from "../config/llm.js";
 import { track } from "../config/ledger.js";
 import { classifyWithLaya, LAYA_MIN_CONFIDENCE } from "./laya.js";
+import { localInference } from "../agents/workspace.js";
 
 const EXPLICIT = ["chat", "search", "coding", "pdf", "ppt", "image", "image_gen", "pdf-rag", "image-analyzer", "local"];
 const CLASSIFIED = ["chat", "search", "coding", "pdf", "ppt", "image", "image_gen"];
@@ -40,7 +41,8 @@ export async function decideRoute(state, deps = {}) {
   const prompt = state.prompt || "";
   let reason;
 
-  const localOnly = env.LOCAL_ONLY_MODE === "true";
+  // Routing sees the prompt only, so selected context cannot change it.
+  const localOnly = localInference({}, env);
   if (env.NEXUS_LAYA_URL) {
     const laya = await classify(prompt, { url: env.NEXUS_LAYA_URL, minConfidence: minConfidence(env), localOnly });
     if (laya.ok) return done(laya.route, "laya");

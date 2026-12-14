@@ -9,7 +9,11 @@ import path from "path";
 import { uploadDir } from "../config/multer.js";
 import { validate } from "../../../shared/http/validate.mjs";
 import { fail } from "../../../shared/http/errors.mjs";
-import { runBodySchema, vectorIngestSchema, vectorSearchSchema } from "../schemas.js";
+import { generateBodySchema, runBodySchema, vectorIngestSchema, vectorSearchSchema } from "../schemas.js";
+import { generateProject } from "../generation.js";
+import { checkAgentLimit } from "../config/agentLimits.js";
+import mcp from "../mcp/router.js";
+import projects from "../projects/router.js";
 
 // Identity comes only from the gateway, which verifies the session and sets
 // x-user-id (spec §3). This service is reachable only on the Docker network.
@@ -49,6 +53,24 @@ router.get("/models", async (req, res) => {
   res.json({ models });
 });
 router.post("/run", validate({ body: runBodySchema }), runAgent);
+router.use("/mcp", mcp);
+router.use("/projects", projects);
+router.post("/generate-project", validate({ body: generateBodySchema }), async (req, res) => {
+  const user = await getUser(req);
+  if (!user) return fail(res, "NOT_AUTHENTICATED");
+  const controller = new AbortController();
+  res.once("close", () => controller.abort());
+  try {
+    await checkAgentLimit("coding", user.userId);
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(120_000)]);
+    res.json(await generateProject(req.valid.body, { signal }));
+  } catch (error) {
+    if (controller.signal.aborted) return;
+    if (error.code === "RATE_LIMITED") return res.status(429).json({ message: error.message });
+    if (error.status === 422) return res.status(422).json({ message: "Two local proposals failed validation. Refine the request or edit the fields manually." });
+    res.status(503).json({ message: "Local generation unavailable. Check Ollama and qwen2.5-coder:3b, or edit the fields manually." });
+  }
+});
 
 // Token ledger — per-request LLM usage totals. No prompts or contents,
 // only counts and timings. Session-gated like /models; same sensitivity class.

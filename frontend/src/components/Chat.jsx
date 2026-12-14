@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { useSelector, useDispatch } from "react-redux";
+import { useSelector } from "react-redux";
+import { useWorkspaceDispatch } from "../store";
 import {
   HiOutlineArrowDownTray,
   HiOutlineArrowRightStartOnRectangle,
@@ -28,6 +29,7 @@ import CodePreview from "./CodePreview";
 import ArtifactPanel from "./ArtifactPanel";
 import LoadingAnimation from "./LoadingAnimation";
 import BuildView from "./BuildView";
+import { ContextBar, useWorkspace } from "../workspace";
 import api from "../axios";
 import { describeAgentError } from "../agentError";
 import { Avatar, Mark } from "../brand";
@@ -94,7 +96,8 @@ function requireReply(data) {
 }
 
 export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
-  const dispatch = useDispatch();
+  const { workspaceContext } = useWorkspace();
+  const dispatch = useWorkspaceDispatch();
   const toast = useToast();
   const confirm = useConfirm();
   const { conversations, activeId, messages, view, errors } = useSelector((s) => s.chat);
@@ -302,6 +305,7 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
     setSending(true);
     const body = {
       prompt: content,
+      workspaceContext,
       conversationId: activeId,
       agent,
       ...(upload ? { fileName: upload.fileName, fileType: upload.fileType } : {}),
@@ -316,6 +320,8 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
         _id: `a-${Date.now() + 1}`,
         role: "assistant",
         content: realContent,
+        routing: agentRes.data.routing,
+        route: agentRes.data.route,
         artifacts,
         createdAt: new Date().toISOString(),
       };
@@ -327,7 +333,7 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
         dispatch(updateConversationTitle({ id: activeId, title: content.slice(0, 50) }));
       }
     } catch (e) {
-      console.error("agent error:", e);
+      console.error("agent error:", e.response?.status || e.code);
       // Keep the user's message on screen. The agent stores it before it runs,
       // so for a model failure it already exists in the transcript; for a
       // request refused before that (400/403/413/429) it was never stored, so
@@ -350,6 +356,7 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
           prompt: content,
           agent,
           model: body.model,
+          workspaceContext: body.workspaceContext,
           fileName: body.fileName,
           fileType: body.fileType,
         },
@@ -369,6 +376,7 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
       // if any earlier attempt already stored it.
       const res = await api.post("/agent/run", {
         prompt: error.prompt,
+        workspaceContext: error.workspaceContext,
         conversationId: activeId,
         agent: error.agent,
         ...(error.model ? { model: error.model } : {}),
@@ -379,6 +387,8 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
         _id: `a-${Date.now()}`,
         role: "assistant",
         content: requireReply(res.data),
+        routing: res.data.routing,
+        route: res.data.route,
         artifacts: res.data.artifacts || [],
         createdAt: new Date().toISOString(),
       };
@@ -386,7 +396,11 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
       dispatch(clearError(activeId));
       const messages = await api.get(`/chat/conversations/${activeId}/messages`).catch(() => null);
       if (messages?.data?.messages) {
-        dispatch(setMessages({ conversationId: activeId, messages: messages.data.messages }));
+        const restored = messages.data.messages;
+        if (restored.at(-1)?.role === "assistant" && restored.at(-1).content === assistantMsg.content) {
+          Object.assign(restored.at(-1), { routing: assistantMsg.routing, route: assistantMsg.route });
+        }
+        dispatch(setMessages({ conversationId: activeId, messages: restored }));
       }
     } catch (e) {
       const info = describeAgentError(e);
@@ -688,7 +702,7 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
 
             <div
               ref={threadRef}
-              className="scroll-none min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4 pb-[210px] pt-6 sm:px-6"
+              className="scroll-none min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4 pb-4 pt-6 sm:px-6"
             >
               {!activeId ? (
                 <div className="mx-auto flex h-full max-w-thread items-center justify-center">
@@ -755,6 +769,11 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
                         <div className="min-w-0 flex-1">
                           <div className="mb-1.5 flex flex-wrap items-center gap-2">
                             <b className="text-[12.5px] font-semibold tracking-[-0.005em] text-ink">Nexus</b>
+                            {m.routing && (
+                              <span className="mono text-[10.5px] text-muted" title={m.routing.reason}>
+                                {m.route} · {m.routing.source} · {m.routing.elapsedMs} ms
+                              </span>
+                            )}
                             {artifact?.modelUsed && (
                               <span className="rounded border border-line px-1.5 py-px text-[9.5px] uppercase tracking-[0.08em] text-subtle">
                                 {artifact.modelUsed}
@@ -799,13 +818,10 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
 
             {/* ── composer ── */}
             <div
-              className="pointer-events-none absolute inset-x-0 bottom-0 z-[5] px-4 pb-3 pt-[58px] sm:px-6"
-              style={{
-                background:
-                  "linear-gradient(to bottom, transparent 0, color-mix(in srgb, var(--bg) 72%, transparent) 24px, var(--bg) 58px)",
-              }}
+              className="relative z-[5] shrink-0 bg-bg px-4 pb-3 pt-2 sm:px-6"
             >
               <div className="pointer-events-auto mx-auto max-w-thread">
+                <ContextBar className="mb-2" />
                 <div
                   className="scroll-none mb-2 flex items-center gap-1 overflow-x-auto px-0.5 pb-1"
                   role="group"

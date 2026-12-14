@@ -3,8 +3,11 @@
 Nexus AI is a multi-agent workspace for chatting with AI models and generating web prototypes. Use it in a browser or through the Windows desktop app. It runs against a separately configured backend, with support for local models through Ollama.
 
 - **Chat:** Sign in with Google, start conversations, and return to saved messages.
-- **Build:** Generate HTML web prototypes, preview them, and reopen saved builds.
+- **Build:** Generate websites or editable data apps with a form, filters, persistent records and a downloadable Node project.
+- **Skills and MCP:** Import instruction text, review tool calls and attach selected context to a request.
 - **Cookbook:** Browse compatible local models and manage downloads.
+
+See [Workspace setup and verification](docs/workspace.md) for the source-branch preview, offline Auto routing, MCP configuration and storage. The installer linked below predates these additions.
 
 ## Windows desktop prerelease
 

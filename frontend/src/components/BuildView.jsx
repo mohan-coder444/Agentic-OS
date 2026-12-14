@@ -1,5 +1,6 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
-import { useSelector, useDispatch } from "react-redux";
+import { useSelector } from "react-redux";
+import { useWorkspaceDispatch } from "../store";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   HiOutlineArrowDownTray,
@@ -21,6 +22,8 @@ import api from "../axios";
 import { describeAgentError } from "../agentError";
 import LoadingAnimation from "./LoadingAnimation";
 import DesktopAttendanceBuild from "./DesktopAttendanceBuild";
+import DataApps from "../dataApps/DataApps";
+import { ContextBar, useWorkspace } from "../workspace";
 import { Badge, Button, Dot, IconButton, Skeleton, cx } from "../ui/primitives";
 import { desktopBridge } from "../ui/desktopBridge";
 import { useToast } from "../ui/toast";
@@ -77,7 +80,9 @@ const DEVICES = [
  * survives view toggles and reloads.
  */
 export default function BuildView() {
-  const dispatch = useDispatch();
+  const { workspaceContext } = useWorkspace();
+  const [dataOpen, setDataOpen] = useState(false);
+  const dispatch = useWorkspaceDispatch();
   const toast = useToast();
   const { models, selectedModel, activeBuildId, buildsById } = useSelector((s) => s.builder);
 
@@ -217,6 +222,7 @@ export default function BuildView() {
     try {
       const res = await api.post("/agent/run", {
         prompt: request,
+        workspaceContext,
         agent: "coding",
         model: selectedModel,
         ...(ref ? { extractedText: ref, fileName: refName } : {}),
@@ -264,6 +270,7 @@ export default function BuildView() {
           code: "NO_CODE",
           prompt: request,
           model: selectedModel,
+          workspaceContext,
           fileName: ref ? refName : undefined,
           extractedText: ref,
           stored: true,
@@ -281,6 +288,7 @@ export default function BuildView() {
         // `ref` and `refName` are declared above `try`, so they are in scope.
         prompt: request,
         model: selectedModel,
+        workspaceContext,
         fileName: ref ? refName : undefined,
         extractedText: ref,
       });
@@ -300,6 +308,7 @@ export default function BuildView() {
       // says whether the failed attempt already stored it.
       const res = await api.post("/agent/run", {
         prompt: attempt.prompt,
+        workspaceContext: attempt.workspaceContext,
         agent: "coding",
         model: attempt.model || selectedModel,
         // A document-backed build must send its reference material again:
@@ -395,11 +404,30 @@ export default function BuildView() {
     );
   }
 
+  if (dataOpen) {
+    return (
+      <div className="flex h-full min-h-0 flex-col bg-bg">
+        <div className="flex items-center gap-3 border-b border-line px-4 py-2 text-[13px]">
+          <button type="button" className="font-medium text-muted hover:text-ink" onClick={() => setDataOpen(false)}>Back to Website</button>
+          <span className="text-subtle">/</span>
+          <strong>Data app</strong>
+        </div>
+        <div className="min-h-0 flex-1">
+          <DataApps workspaceContext={workspaceContext} contextBar={<ContextBar placement="below" />} />
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="flex h-full min-h-0 flex-col bg-bg">
       {/* ── top bar ── */}
       <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-3 py-2 sm:px-4">
         <span className="text-[13px] font-semibold tracking-[-0.005em] text-ink">Build</span>
+        <button type="button" onClick={() => setDataOpen(true)}
+          className="h-7 rounded-[7px] border border-brass-line bg-brass-soft px-2.5 text-[11px] font-medium text-brass hover:bg-surface3">
+          Data app
+        </button>
         <span className="hidden min-w-0 flex-1 truncate text-[11.5px] text-subtle sm:block">
           {artifact ? `${files.length} file${files.length === 1 ? "" : "s"}` : "AI website builder"}
         </span>
@@ -682,6 +710,8 @@ export default function BuildView() {
       {/* ── prompt ── */}
       <div className="shrink-0 border-t border-line bg-bg px-3 pb-3 pt-2.5 sm:px-4">
         <div className="mx-auto max-w-3xl">
+          <ContextBar className="mb-2" />
+          {workspaceContext && <p className="mb-2 text-xs text-muted">Selected context uses local inference only.</p>}
           <AnimatePresence>
             {sending && artifact && (
               <motion.div

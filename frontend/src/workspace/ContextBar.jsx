@@ -22,7 +22,7 @@ function Chip({ icon: Icon, label, onRemove, removeLabel }) {
   );
 }
 
-export function ContextBar({ className }) {
+export function ContextBar({ className, placement = "above" }) {
   const ws = useWorkspaceInternal();
   const [open, setOpen] = useState(false);
   const [message, setMessage] = useState("");
@@ -72,7 +72,8 @@ export function ContextBar({ className }) {
         ref={trigger}
         type="button"
         aria-expanded={open}
-        aria-controls={menuId}
+        aria-controls={open ? menuId : undefined}
+        onKeyDown={onMenuKey}
         aria-describedby={hintId}
         onClick={() => setOpen((v) => !v)}
         className={cx(
@@ -126,7 +127,8 @@ export function ContextBar({ className }) {
         <div
           id={menuId}
           onKeyDown={onMenuKey}
-          className="absolute bottom-full left-0 z-30 mb-2 w-[min(20rem,calc(100vw-2rem))] rounded-xl border border-line bg-elev p-2 shadow-float"
+          className={cx("absolute left-0 z-30 w-[min(20rem,calc(100vw-2rem))] rounded-xl border border-line bg-elev p-2 shadow-float",
+            placement === "below" ? "top-full mt-2" : "bottom-full mb-2")}
         >
           <fieldset>
             <legend className="micro px-1.5 pb-1.5 pt-0.5">

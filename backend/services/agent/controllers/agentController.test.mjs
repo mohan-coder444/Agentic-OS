@@ -88,6 +88,23 @@ function installFakes(invoke, { lookup, write, cached = [] } = {}) {
 const posts = (calls) => calls.map(([url, payload]) => ({ url, payload }));
 const userMessage = { role: "user", content: "hi" };
 
+test("workspace context reaches inference separately from the routed, stored and cached prompt", async (t) => {
+  t.after(__resetControllerDepsForTest);
+  const workspaceContext = { skills: [{ name: "Format", body: "Return a table" }] };
+  let seen;
+  const { axiosCalls, savedMemory } = installFakes(async (state) => {
+    seen = state;
+    return { aiResponse: "ok" };
+  });
+  const res = fakeRes();
+  await runAgent(fakeReq({ workspaceContext }), res);
+  assert.deepEqual(seen.workspaceContext, workspaceContext);
+  assert.equal(seen.prompt, "hi");
+  assert.deepEqual(axiosCalls[0][1], { content: "hi" });
+  assert.deepEqual(savedMemory[0][2], [userMessage]);
+  assert.equal(res.body.workspaceContext, undefined);
+});
+
 // --- the pure helpers ----------------------------------------------------
 
 test("an AgentError keeps its own status, code and retryable flag", () => {

@@ -9,6 +9,7 @@
 // with plain fetch — no extra deps.
 
 import { AgentError } from "../utils/agentError.js";
+import { localInference, ollamaEndpoint, workspaceMessages } from "./workspace.js";
 
 const OLLAMA_URL = (process.env.LOCAL_LLM_URL || "http://host.docker.internal:11434/v1").replace(/\/$/, "");
 const COOKBOOK_URL = (process.env.COOKBOOK_SERVICE_URL || "http://cookbook:8004").replace(/\/$/, "");
@@ -48,14 +49,17 @@ async function resolveModel(explicit) {
   return null;
 }
 
-export async function localChat(messages, { temperature = 0.7, maxTokens = 2000, model: explicit, ledgerAgent = "local" } = {}) {
+export async function localChat(messages, { temperature = 0.7, maxTokens = 2000, model: explicit, ledgerAgent = "local", localOnly = false } = {}) {
+  const endpoint = localOnly ? ollamaEndpoint(`${OLLAMA_URL}/`, "chat/completions") : `${OLLAMA_URL}/chat/completions`;
   const model = await resolveModel(explicit);
   if (!model) throw new Error("no local model available — Run one from the Cookbook tab first");
+  if (localOnly && /(?:^|[:-])cloud$/i.test(model.trim())) throw new Error("Choose an installed offline model.");
   const options = await modelOptions(model.replace(/:latest$/, ""));
   const { track } = await import("../config/ledger.js");
   const data = await track(ledgerAgent, "ollama-local", model, async () => {
-    const res = await fetch(`${OLLAMA_URL}/chat/completions`, {
+    const res = await fetch(endpoint, {
       method: "POST",
+      redirect: "error",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ model, messages, temperature, max_tokens: maxTokens, options: { ...options, temperature } }),
       signal: AbortSignal.timeout(300000),
@@ -81,8 +85,9 @@ export const localAgent = async (state) => {
   }
   try {
     const { content, model } = await localChat(
-      [{ role: "system", content: "You are Nexus AI, a helpful AI assistant running locally. Use conversation history to answer." }, ...messages],
-      { model: state.model }
+      [{ role: "system", content: "You are Nexus AI, a helpful AI assistant running locally. Use conversation history to answer." },
+        ...workspaceMessages(state.workspaceContext), ...messages],
+      { model: state.model, localOnly: localInference(state) }
     );
     return { aiResponse: content, route: "local", modelUsed: `local:${model}` };
   } catch (e) {

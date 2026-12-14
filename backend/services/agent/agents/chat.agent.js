@@ -1,8 +1,14 @@
 import { getGroq } from "../config/llm.js";
 import { track } from "../config/ledger.js";
 import { AgentError } from "../utils/agentError.js";
+import { localAgent } from "./local.agent.js";
+import { localInference } from "./workspace.js";
 
 export const chatAgent = async (state) => {
+  if (localInference(state)) {
+    const model = state.model?.startsWith("local:") && state.model.length > 6 ? state.model : "local:qwen2.5-coder:3b";
+    return localAgent({ ...state, model });
+  }
   const prompt = state.prompt || "";
   const history = state.history || [];
   // Build messages with history (last 20) + current prompt

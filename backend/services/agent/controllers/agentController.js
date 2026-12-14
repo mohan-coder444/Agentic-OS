@@ -162,7 +162,10 @@ export const runAgent = async (req, res) => {
       }
     }
     console.log(`[agent] history len=${history.length} agent=${agent || "auto"} conv ${conversationId} file=${fileName || "-"}`);
-    const result = await deps.graph.invoke({ prompt, history, conversationId, agent: agent?.toLowerCase(), fileName, fileType, model, extractedText, userId: user.userId });
+    const result = await deps.graph.invoke({
+      prompt, history, conversationId, agent: agent?.toLowerCase(), fileName,
+      fileType, model, extractedText, userId: user.userId, workspaceContext: req.valid.body.workspaceContext,
+    });
 
     // Auto-save Build sessions. Trigger: coding agent + artifacts produced +
     // NO conversationId (means the request came from the Build view, not the

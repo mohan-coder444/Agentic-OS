@@ -2,10 +2,13 @@ import { getMistral, getOpenRouterCoding, getModelForIntent, getGroq, getBedrock
 import { findModel } from "../config/models.js";
 import { track } from "../config/ledger.js";
 import { AgentError } from "../utils/agentError.js";
+import { localInference, workspaceMessages } from "./workspace.js";
 
 export const codingAgent = async (state) => {
   const prompt = state.prompt || "";
-  const modelChoice = findModel(state.model);
+  const localOnly = localInference(state);
+  const requested = findModel(state.model);
+  const modelChoice = localOnly && requested.provider !== "local" ? findModel("local:qwen2.5-coder:3b") : requested;
   // Intent classification (as per Part 2 Hour 1)
   let intent = "code-generation";
   if (modelChoice.provider !== "local") {
@@ -21,7 +24,7 @@ export const codingAgent = async (state) => {
       }
     } catch {}
   }
-  console.log(`[coding] intent=${intent} for "${prompt.slice(0,30)}"`);
+  console.log(`[coding] intent=${intent}`);
 
   // If not code-generation, return markdown explanation (no artifacts)
   if (intent !== "code-generation") {
@@ -103,8 +106,9 @@ User request: ${prompt}`;
             systemPrompt +
             "\n\nOUTPUT OVERRIDE for this call: instead of the JSON format above, output ONE complete runnable HTML file with embedded <style> and <script>, wrapped in a ```html code block. Nothing before or after the fence.",
         },
+        ...workspaceMessages(state.workspaceContext),
         { role: "user", content: prompt },
-      ], { temperature: 0.3, maxTokens: 8000, model: modelChoice.id, ledgerAgent: "coding" });
+      ], { temperature: 0.3, maxTokens: 8000, model: modelChoice.id, ledgerAgent: "coding", localOnly });
       const match = content.match(/```html\s*([\s\S]*?)```/i) || content.match(/```\s*([\s\S]*?)```/);
       const html = (match ? match[1] : content).trim();
       if (html.length > 200) {

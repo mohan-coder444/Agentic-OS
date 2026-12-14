@@ -8,6 +8,8 @@ import { imageAgent } from "../agents/image.agent.js";
 import { pdfRagAgent } from "../agents/pdf-rag.agent.js";
 import { imageAnalyzerAgent } from "../agents/image-analyzer.agent.js";
 import { localAgent } from "../agents/local.agent.js";
+import { localInference } from "../agents/workspace.js";
+import { AgentError } from "../utils/agentError.js";
 
 // Simple graph without LangGraph dependency (stub)
 // When you install @langchain/langgraph, replace this with StateGraph workflow
@@ -29,14 +31,23 @@ export function createGraph(deps) {
     // invoke(state) -> {aiResponse, route, routing:{source, reason?, elapsedMs}}
     async invoke(state) {
       const { route, routing } = await deps.decide(state);
+      const env = deps.env || process.env;
+      const local = ["chat", "local", "coding"].includes(route) || !deps.agents[route] && route !== "search";
+      // LOCAL_ONLY_MODE is a hard boundary; local preference only stops Auto.
+      const blocked = env.LOCAL_ONLY_MODE === "true" || localInference({}, env) && routing.source !== "explicit";
+      if (blocked && !local) {
+        throw new AgentError("FORBIDDEN", "This agent needs external services. Choose Chat, Local or Coding for local inference.");
+      }
+      // Selected text stays with local inference; network agents get the request only.
+      const { workspaceContext, ...external } = state;
       // Search special: search -> chat -> END
       if (route === "search") {
-        const searchRes = await deps.searchAgent(state);
-        const chatRes = await deps.chatAgent({ prompt: searchRes.aiResponse, workspaceContext: state.workspaceContext });
+        const searchRes = await deps.searchAgent(external);
+        const chatRes = await deps.chatAgent({ prompt: searchRes.aiResponse, workspaceContext });
         return { aiResponse: chatRes.aiResponse, route: "search->chat", routing };
       }
       const agent = deps.agents[route] || deps.chatAgent;
-      const result = await agent(state);
+      const result = await agent(local ? state : external);
       return { ...result, route, routing };
     },
   };

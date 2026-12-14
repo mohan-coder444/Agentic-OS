@@ -144,8 +144,81 @@ test("records latency in the ledger without the prompt", async () => {
   const bad = await serve(json(503, {}));
   await classifyWithLaya("secret-prompt-text", { url: bad });
   const s = summary();
-  const row = s.totals.find((t) => t.agent === "router" && t.provider === "laya");
-  assert.ok(row && row.calls >= 2 && row.errCount >= 1);
+  const rows = s.totals.filter((t) => t.agent === "router" && t.provider === "laya");
+  assert.ok(rows.reduce((n, r) => n + r.calls, 0) >= 2 && rows.reduce((n, r) => n + r.errCount, 0) >= 1);
+  assert.ok(rows.some((r) => r.model === "laya-typed-decisions:pdf"));
   assert.ok(!JSON.stringify(s).includes("secret-prompt-text"));
   assert.ok(s.recent.some((e) => e.provider === "laya" && e.ok === false && e.error === "busy"));
+});
+
+test("records the validated label, never an unvalidated one", async () => {
+  const url = await serve(json(200, { route: "ppt", confidence: 0.7 }));
+  await classifyWithLaya("x", { url });
+  const bad = await serve(json(200, { route: "secret-label", confidence: 0.9 }));
+  await classifyWithLaya("x", { url: bad });
+  const s = summary();
+  assert.ok(s.recent.some((e) => e.provider === "laya" && e.ok && e.model === "laya-typed-decisions:ppt"));
+  assert.ok(!JSON.stringify(s).includes("secret-label"));
+  assert.ok(s.recent.some((e) => e.provider === "laya" && !e.ok && e.error === "invalid" && e.model === "laya-typed-decisions"));
+});
+
+test("local-only accepts loopback and host.docker.internal only, without sending", async () => {
+  const { isLocalLayaUrl } = await import("./laya.js");
+  for (const u of ["http://127.0.0.1:8768/classify", "http://127.9.9.9/c", "http://localhost:8768/classify", "http://[::1]:8768/classify", "http://host.docker.internal:8768/classify", "http://LOCALHOST/c"]) {
+    assert.equal(isLocalLayaUrl(u), true, u);
+  }
+  for (const u of ["http://10.0.0.5/c", "http://192.168.1.2/c", "https://laya.example.com/classify", "http://127.0.0.1.evil.com/c", "http://localhost.evil.com/c", "http://0.0.0.0/c", "http://[::ffff:8.8.8.8]/c", "not a url"]) {
+    assert.equal(isLocalLayaUrl(u), false, u);
+  }
+  let originalFetch = globalThis.fetch;
+  let called = 0;
+  globalThis.fetch = async () => { called += 1; throw new Error("must not fetch"); };
+  try {
+    const r = await classifyWithLaya("hello", { url: "https://laya.example.com/classify", localOnly: true });
+    assert.equal(r.reason, "remote_blocked");
+    assert.equal(called, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  const url = await serve(json(200, { route: "chat", confidence: 0.9 }));
+  assert.equal((await classifyWithLaya("hello", { url, localOnly: true })).route, "chat");
+});
+
+test("oversized responses are rejected while streaming", async () => {
+  let finished = false;
+  const url = await serve((_req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.write("[" + " ".repeat(8192));
+    const timer = setInterval(() => res.write(" ".repeat(8192)), 5);
+    res.on("close", () => { clearInterval(timer); finished = true; });
+  });
+  const start = Date.now();
+  const r = await classifyWithLaya("hello", { url });
+  assert.equal(r.reason, "invalid");
+  assert.ok(Date.now() - start < 1000, "body was not cut off early");
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.ok(finished, "connection was not cancelled");
+});
+
+test("declared oversized Content-Length is rejected", async () => {
+  const url = await serve((_req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json", "Content-Length": "100000" });
+    res.write("{");
+  });
+  assert.equal((await classifyWithLaya("hello", { url })).reason, "invalid");
+});
+
+test("error bodies are cancelled, not read", async () => {
+  let closed = false;
+  const url = await serve((_req, res) => {
+    res.writeHead(503, { "Content-Type": "application/json" });
+    res.write("{");
+    const timer = setInterval(() => res.write(" ".repeat(8192)), 5);
+    res.on("close", () => { clearInterval(timer); closed = true; });
+  });
+  const start = Date.now();
+  assert.equal((await classifyWithLaya("hello", { url })).reason, "busy");
+  assert.ok(Date.now() - start < 1000);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.ok(closed, "error body stream was not cancelled");
 });

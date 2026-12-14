@@ -16,8 +16,9 @@ function keywordRoute(prompt) {
 }
 
 function minConfidence(env) {
-  const n = Number(env.NEXUS_LAYA_MIN_CONFIDENCE);
-  return env.NEXUS_LAYA_MIN_CONFIDENCE != null && Number.isFinite(n) && n >= 0 && n <= 1 ? n : LAYA_MIN_CONFIDENCE;
+  const raw = String(env.NEXUS_LAYA_MIN_CONFIDENCE ?? "").trim();
+  const n = Number(raw);
+  return raw !== "" && Number.isFinite(n) && n >= 0 && n <= 1 ? n : LAYA_MIN_CONFIDENCE;
 }
 
 // decideRoute(state) -> { route, routing: { source, reason?, elapsedMs } }.
@@ -39,13 +40,14 @@ export async function decideRoute(state, deps = {}) {
   const prompt = state.prompt || "";
   let reason;
 
+  const localOnly = env.LOCAL_ONLY_MODE === "true";
   if (env.NEXUS_LAYA_URL) {
-    const laya = await classify(prompt, { url: env.NEXUS_LAYA_URL, minConfidence: minConfidence(env) });
+    const laya = await classify(prompt, { url: env.NEXUS_LAYA_URL, minConfidence: minConfidence(env), localOnly });
     if (laya.ok) return done(laya.route, "laya");
     reason = laya.reason;
   }
 
-  if (env.LOCAL_ONLY_MODE === "true") return done(keywordRoute(prompt), "keyword", reason || "local_only");
+  if (localOnly) return done(keywordRoute(prompt), "keyword", reason || "local_only");
 
   try {
     const groq = getGroq();

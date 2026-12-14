@@ -117,6 +117,41 @@ test("LOCAL_ONLY_MODE disables cloud routing", async () => {
   assert.equal(groqCalls.length, 0);
 });
 
+test("LOCAL_ONLY_MODE passes localOnly so remote Laya URLs are refused", async () => {
+  const layaCalls = [];
+  await decideRoute(
+    { prompt: "x" },
+    { env: { LOCAL_ONLY_MODE: "true", NEXUS_LAYA_URL: "https://laya.example.com/classify" }, classify: laya({ ok: false, reason: "remote_blocked" }, layaCalls), getGroq: () => null },
+  );
+  assert.equal(layaCalls[0].opts.localOnly, true);
+  await decideRoute({ prompt: "x" }, { env: { NEXUS_LAYA_URL: "http://127.0.0.1:8768/classify" }, classify: laya({ ok: false, reason: "busy" }, layaCalls), getGroq: () => null });
+  assert.equal(layaCalls[1].opts.localOnly, false);
+});
+
+test("LOCAL_ONLY_MODE with a real remote URL never sends the prompt", async () => {
+  const originalFetch = globalThis.fetch;
+  let called = 0;
+  globalThis.fetch = async () => { called += 1; throw new Error("must not fetch"); };
+  try {
+    const d = await decideRoute({ prompt: "make a pdf" }, { env: { LOCAL_ONLY_MODE: "true", NEXUS_LAYA_URL: "https://laya.example.com/classify" }, getGroq: () => null });
+    assert.deepEqual([d.route, d.routing.source, d.routing.reason], ["pdf", "keyword", "remote_blocked"]);
+    assert.equal(called, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("blank or invalid NEXUS_LAYA_MIN_CONFIDENCE uses the default floor", async () => {
+  for (const value of ["", "  ", "abc", "-1", "2", undefined]) {
+    const calls = [];
+    await decideRoute({ prompt: "x" }, { env: { NEXUS_LAYA_URL: "http://127.0.0.1:8768/classify", NEXUS_LAYA_MIN_CONFIDENCE: value }, classify: laya({ ok: false, reason: "busy" }, calls), getGroq: () => null });
+    assert.equal(calls[0].opts.minConfidence, 0.05, JSON.stringify(value));
+  }
+  const calls = [];
+  await decideRoute({ prompt: "x" }, { env: { NEXUS_LAYA_URL: "http://127.0.0.1:8768/classify", NEXUS_LAYA_MIN_CONFIDENCE: "0.3" }, classify: laya({ ok: false, reason: "busy" }, calls), getGroq: () => null });
+  assert.equal(calls[0].opts.minConfidence, 0.3);
+});
+
 test("routing metadata never contains prompt or context text", async () => {
   const d = await decideRoute(
     { prompt: "PROMPT-MARK", workspaceContext: "CONTEXT-MARK" },

@@ -30,7 +30,7 @@ $env:NEXUS_LAYA_URL = 'http://127.0.0.1:8768/classify'   # full POST URL; unset 
 $env:NEXUS_LAYA_MIN_CONFIDENCE = '0.05'                  # optional; default 0.05
 ```
 
-Only Auto consults Laya; an explicit agent choice wins. A decision that times out (1500 ms), is busy, invalid, oversized or below the minimum confidence falls back to Groq, then keywords. With `LOCAL_ONLY_MODE=true`, Groq is skipped. Responses include `routing: {source, reason?, elapsedMs}` where `source` is `explicit`, `laya`, `groq` or `keyword`. The token ledger records Laya latency and outcome under agent `router`, provider `laya`, never the prompt. The Agent must share the host loopback with this process; a containerised Agent needs a different address.
+Only Auto consults Laya; an explicit agent choice wins. A decision that times out (1500 ms), is busy, invalid, oversized or below the minimum confidence falls back to Groq, then keywords. With `LOCAL_ONLY_MODE=true`, Groq is skipped and `NEXUS_LAYA_URL` must point at loopback (`127.x.x.x`, `localhost`, `[::1]`) or `host.docker.internal`; any other host is refused before the prompt is sent (reason `remote_blocked`). A blank or out-of-range `NEXUS_LAYA_MIN_CONFIDENCE` uses the default. Responses over 4 KB are cut off while streaming. Responses include `routing: {source, reason?, elapsedMs}` where `source` is `explicit`, `laya`, `groq` or `keyword`. The token ledger records Laya latency, outcome and the validated label (model `laya-typed-decisions:<route>`) under agent `router`, provider `laya`, never the prompt. The Agent must share the host loopback with this process; a containerised Agent needs a different address.
 
 ## Tests
 

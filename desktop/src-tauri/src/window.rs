@@ -6,7 +6,10 @@
 // core plugin. Popups get no IPC at all: they are WebView2's own windows,
 // without Tauri's scripts or protocol handlers.
 
+use std::collections::HashSet;
+use std::future::Future;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -14,6 +17,11 @@ use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent};
 use tauri::window::Color;
 use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
+use nexus_desktop::attendance::edit::{
+    Build, IsCurrent, RealStore, RealVerifier, SessionResolver, sanitize_result,
+};
+use nexus_desktop::attendance::store::{Store, attendance_root};
+use nexus_desktop::attendance::worker::{BoxFut, PinnedWorker};
 use nexus_desktop::policy::{
     APP_DOCUMENT, APP_ORIGIN, Leases, MAIN, WindowLease, WindowOpen, is_allowed_navigation,
     resolve_window_open, revokes_on_process_failure,
@@ -33,6 +41,8 @@ pub struct Shell {
     health: Health,
     compose: Compose,
     sign_in: SignIn,
+    attendance_store: Store,
+    attendance_in_flight: Arc<Mutex<HashSet<String>>>,
 }
 
 fn check(webview: &tauri::Webview, shell: &Shell, secret: &str) -> Result<WindowLease, String> {
@@ -144,6 +154,128 @@ async fn nexus_sign_in(
     serde_json::to_value(outcome).map_err(|error| error.to_string())
 }
 
+// --- Attendance commands (Task 6) ----------------------------------------------
+
+fn check_window(
+    window: &tauri::WebviewWindow,
+    shell: &Shell,
+    secret: &str,
+) -> Result<WindowLease, String> {
+    let url = window.url().map_err(|_| DENIED.to_string())?;
+    shell
+        .leases
+        .check(window.label(), url.as_str(), secret)
+        .ok_or_else(|| DENIED.to_string())
+}
+
+/// The document guard for one attendance build: the lease held by the
+/// exact document that sent the call must still be current.
+struct LeaseCurrent(WindowLease);
+
+impl IsCurrent for LeaseCurrent {
+    fn is_current(&self) -> BoxFut<'_, bool> {
+        let lease = self.0.clone();
+        Box::pin(async move { lease.current() })
+    }
+}
+
+/// The gateway owner for this window, read from its own WebView2 cookie
+/// store (the first live use of the Task 3 cookie read).
+struct WindowSession {
+    window: tauri::WebviewWindow,
+    lease: WindowLease,
+}
+
+impl SessionResolver for WindowSession {
+    fn resolve_owner(&self) -> BoxFut<'_, Option<String>> {
+        let window = self.window.clone();
+        let lease = self.lease.clone();
+        Box::pin(async move {
+            #[cfg(windows)]
+            {
+                resolve_window_owner(&window, &lease).await
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (&window, &lease);
+                None
+            }
+        })
+    }
+}
+
+fn attendance_build(shell: &Shell, window: &tauri::WebviewWindow, held: &WindowLease) -> Build {
+    Build::new(
+        Arc::new(RealStore(shell.attendance_store.clone())),
+        Arc::new(WindowSession {
+            window: window.clone(),
+            lease: held.clone(),
+        }),
+        Arc::new(PinnedWorker::new()),
+        Arc::new(RealVerifier),
+        Arc::new(LeaseCurrent(held.clone())),
+        Arc::clone(&shell.attendance_in_flight),
+    )
+}
+
+/// RC3's `answerAttendance`: sanitize whatever the build answered; an
+/// unexpected fault is still an outcome, not a rejected IPC call.
+async fn answer_attendance(run: impl Future<Output = Value>) -> Value {
+    sanitize_result(&run.await)
+}
+
+// A caller that is not the app document gets RC3's not-authenticated
+// object rather than a rejection: the sender guard failed, so the build
+// never ran and nothing was read or written.
+fn not_authenticated() -> Value {
+    json!({ "ok": false, "code": "not-authenticated" })
+}
+
+#[tauri::command]
+async fn nexus_attendance_open(
+    window: tauri::WebviewWindow,
+    shell: tauri::State<'_, Shell>,
+    lease: String,
+    request: Option<Value>,
+) -> Result<Value, String> {
+    let held = match check_window(&window, &shell, &lease) {
+        Ok(held) => held,
+        Err(_) => return Ok(not_authenticated()),
+    };
+    let build = attendance_build(&shell, &window, &held);
+    Ok(answer_attendance(build.open(request.as_ref())).await)
+}
+
+#[tauri::command]
+async fn nexus_attendance_save(
+    window: tauri::WebviewWindow,
+    shell: tauri::State<'_, Shell>,
+    lease: String,
+    request: Option<Value>,
+) -> Result<Value, String> {
+    let held = match check_window(&window, &shell, &lease) {
+        Ok(held) => held,
+        Err(_) => return Ok(not_authenticated()),
+    };
+    let build = attendance_build(&shell, &window, &held);
+    Ok(answer_attendance(build.save(request.as_ref())).await)
+}
+
+#[tauri::command]
+async fn nexus_attendance_edit(
+    window: tauri::WebviewWindow,
+    shell: tauri::State<'_, Shell>,
+    lease: String,
+    request: Option<Value>,
+) -> Result<Value, String> {
+    let held = match check_window(&window, &shell, &lease) {
+        Ok(held) => held,
+        Err(_) => return Ok(not_authenticated()),
+    };
+    let build = attendance_build(&shell, &window, &held);
+    Ok(answer_attendance(build.edit(request.as_ref())).await)
+}
+
 #[tauri::command]
 fn nexus_sign_in_cancel(
     webview: tauri::Webview,
@@ -169,16 +301,32 @@ pub fn run(context: tauri::Context, server: Server, sign_in: SignIn) {
             nexus_pick_project_folder,
             nexus_sign_in,
             nexus_sign_in_cancel,
+            nexus_attendance_open,
+            nexus_attendance_save,
+            nexus_attendance_edit,
         ])
         .setup(move |app| {
             let profile = Profile::resolve(app)?;
             let leases = Leases::default();
+            // `<userData>/attendance`, where the profile's settings live in
+            // RC3's userData folder. Never an empty path: the store refuses
+            // one, and the fallback is RC3's relative profile name.
+            let attendance_root_path = {
+                let root = attendance_root(profile.settings.clone());
+                if root.as_os_str().is_empty() {
+                    attendance_root(RC3_PROFILE)
+                } else {
+                    root
+                }
+            };
             app.manage(Shell {
                 leases: leases.clone(),
                 settings: Settings::new(&profile.settings),
                 health: Health::gateway(),
                 compose: Compose::docker(),
                 sign_in: sign_in.clone(),
+                attendance_store: Store::new(attendance_root_path),
+                attendance_in_flight: Arc::new(Mutex::new(HashSet::new())),
             });
             create_main(app, leases, profile.webview, sign_in)?;
             Ok(())
@@ -346,7 +494,6 @@ fn save_as(window: &tauri::Window, suggested: &std::path::Path) -> Option<PathBu
 // store. Task 6 is the first caller; in Task 3 nothing can reach this from
 // the renderer, by design — session identity must stay a native decision.
 #[cfg(windows)]
-#[allow(dead_code)]
 async fn resolve_window_owner(
     window: &tauri::WebviewWindow,
     lease: &WindowLease,
@@ -362,7 +509,6 @@ async fn resolve_window_owner(
 // thread and answers over the channel, while this caller waits off it —
 // blocking the UI thread here would deadlock the callback.
 #[cfg(windows)]
-#[allow(dead_code)]
 async fn session_cookie(window: &tauri::WebviewWindow) -> Option<String> {
     use std::sync::{Arc, Mutex};
 
@@ -426,7 +572,6 @@ async fn session_cookie(window: &tauri::WebviewWindow) -> Option<String> {
 // The `sessionId` value in a cookie list, if present: only that cookie's
 // name and value are ever read out of the manager, and neither is logged.
 #[cfg(windows)]
-#[allow(dead_code)]
 fn session_cookie_from_list(
     error: windows_core::Result<()>,
     list: Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2CookieList>,

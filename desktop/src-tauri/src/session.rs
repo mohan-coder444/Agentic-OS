@@ -184,13 +184,42 @@ fn decode_chunked(mut body: &[u8]) -> Option<Vec<u8>> {
         if size == 0 {
             return Some(out);
         }
-        if body.len() < size + 2 {
+        // A chunk size near usize::MAX must not overflow the bounds checks
+        // below: checked arithmetic, and a size larger than what remains of
+        // the body is malformed, never a slice.
+        let end = size.checked_add(2)?;
+        if body.len() < end || body.get(size..end) != Some(b"\r\n" as &[u8]) {
             return None;
         }
         out.extend_from_slice(&body[..size]);
         if out.len() > MAX_BODY_BYTES {
             return None;
         }
-        body = &body[size + 2..];
+        body = &body[end..];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_chunked;
+
+    #[test]
+    fn an_overflowing_chunk_size_is_none_not_a_panic() {
+        assert_eq!(
+            decode_chunked(b"ffffffffffffffff\r\nabc\r\n0\r\n\r\n"),
+            None
+        );
+        assert_eq!(decode_chunked(b"ffffffff\r\nabc\r\n"), None);
+        // One past what the body holds is malformed too.
+        assert_eq!(decode_chunked(b"4\r\nabc\r\n0\r\n\r\n"), None);
+    }
+
+    #[test]
+    fn a_well_formed_chunked_body_decodes() {
+        assert_eq!(
+            decode_chunked(b"3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"),
+            Some(b"abcde".to_vec())
+        );
+        assert_eq!(decode_chunked(b"0\r\n\r\n"), Some(Vec::new()));
     }
 }

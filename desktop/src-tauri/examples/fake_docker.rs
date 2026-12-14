@@ -21,6 +21,20 @@ fn main() {
     let cwd = std::env::current_dir().expect("cwd");
     append(&format!("{}\t{}", cwd.display(), args.join("|")));
 
+    // The Tauri smoke points this shim at the real docker for `run` calls
+    // only (the attendance verifier's isolated runner), so a live edit can
+    // execute for real while compose up/stop stay faked. Unset elsewhere:
+    // the service tests never set it and keep the behaviour below.
+    if args.first().map(String::as_str) == Some("run")
+        && let Ok(real) = std::env::var("NEXUS_REAL_DOCKER")
+        && !real.is_empty()
+    {
+        match std::process::Command::new(&real).args(&args).status() {
+            Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+            Err(_) => std::process::exit(1),
+        }
+    }
+
     match std::env::var("NEXUS_FAKE_DOCKER").as_deref() {
         Ok("ok") => println!("Container nexus-gateway  Started"),
         Ok("daemon-down") => {

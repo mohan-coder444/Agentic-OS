@@ -6,7 +6,8 @@
 // this closure and sends it with every call; the native side refuses any
 // call without it. A frame, a popup or a later page script cannot read it.
 //
-// Each action is one fixed command. Task 6 adds its three to ACTIONS.
+// Each action is one fixed command; the attendance save/edit actions pass
+// their single argument through as the command's `request`.
 (() => {
   "use strict";
   const APP_DOCUMENT = "http://localhost:4321/";
@@ -22,22 +23,30 @@
     pickProjectFolder: "nexus_pick_project_folder",
     signIn: "nexus_sign_in",
     cancelSignIn: "nexus_sign_in_cancel",
+    attendanceOpen: "nexus_attendance_open",
+    attendanceSave: "nexus_attendance_save",
+    attendanceEdit: "nexus_attendance_edit",
   };
+  const WITH_REQUEST = new Set(["attendanceSave", "attendanceEdit"]);
 
   const lease = invoke("nexus_claim", {}).then(
     (secret) => (typeof secret === "string" ? secret : null),
     () => null
   );
 
-  async function call(command) {
+  async function call(command, request) {
     const secret = await lease;
     if (secret === null) throw new Error("The desktop bridge is not available in this window.");
-    return invoke(command, { lease: secret });
+    const payload = { lease: secret };
+    if (request !== undefined) payload.request = request;
+    return invoke(command, payload);
   }
 
   const nexus = {};
   for (const [name, command] of Object.entries(ACTIONS)) {
-    nexus[name] = () => call(command);
+    nexus[name] = WITH_REQUEST.has(name)
+      ? (request) => call(command, request)
+      : () => call(command);
   }
   Object.defineProperty(window, "nexus", {
     value: Object.freeze(nexus),

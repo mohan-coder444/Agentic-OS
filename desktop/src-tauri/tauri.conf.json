@@ -23,7 +23,10 @@
             "allow-nexus-stop-services",
             "allow-nexus-pick-project-folder",
             "allow-nexus-sign-in",
-            "allow-nexus-sign-in-cancel"
+            "allow-nexus-sign-in-cancel",
+            "allow-nexus-attendance-open",
+            "allow-nexus-attendance-save",
+            "allow-nexus-attendance-edit"
           ]
         }
       ]

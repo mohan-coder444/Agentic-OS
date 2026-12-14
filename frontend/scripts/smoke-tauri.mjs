@@ -20,6 +20,8 @@
 
 import { chromium } from "playwright";
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { createTestSession } from "./test-session.mjs";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
@@ -39,7 +41,11 @@ const FAKE_CHROME = ["debug", "release"]
 
 const APP_DOCUMENT = "http://localhost:4321/";
 const CDP_PORT = 9333;
-const BRIDGE_FUNCTIONS = "cancelSignIn,pickProjectFolder,signIn,startServices,status,stopServices";
+const BRIDGE_FUNCTIONS =
+  "attendanceEdit,attendanceOpen,attendanceSave,cancelSignIn,pickProjectFolder,signIn,startServices,status,stopServices";
+const TEST_ROOT = process.env.NEXUS_TEST_ROOT || process.cwd();
+const PINNED_DIGEST = "f72c60cabf6237b07f6e632b2c48d533cef25eda2efbd34bed21c5e9c01e6225";
+const RUNNER_IMAGE = "nexus-attendance-runner:desktop-v1";
 
 const run = join(tmpdir(), `nexus-tauri-smoke-${process.pid}`);
 const profile = join(run, "profile");
@@ -267,9 +273,17 @@ async function main() {
       childEnv[key] = value;
     }
   }
+  // The real docker, resolved from this script's own PATH (the child's
+  // PATH puts the fake first). The fake passes only `run` invocations —
+  // the attendance verifier's isolated runner — through to it, so the
+  // optional live edit below executes for real; compose stays faked.
+  const realDocker = spawnSync("where.exe", ["docker.exe"], { encoding: "utf8" }).stdout
+    ?.split(/\r?\n/)
+    .find(Boolean);
   Object.assign(childEnv, {
     NEXUS_USER_DATA: profile,
     PATH: `${bin};${process.env.PATH}`,
+    ...(realDocker ? { NEXUS_REAL_DOCKER: realDocker } : {}),
     NEXUS_FAKE_DOCKER: "ok",
     NEXUS_FAKE_DOCKER_LOG: fakeLog,
     ProgramFiles: pfDir,
@@ -289,6 +303,7 @@ async function main() {
   app.stdout.on("data", (chunk) => { appOutput = (appOutput + chunk).slice(-1_000_000); });
   app.stderr.on("data", (chunk) => { appErrors = (appErrors + chunk).slice(-1_000_000); });
   let browser = null;
+  let liveToken = null;
   try {
     browser = await until("the WebView2 debugging endpoint", 30000, () =>
       chromium.connectOverCDP(`http://127.0.0.1:${CDP_PORT}`)
@@ -314,7 +329,7 @@ async function main() {
       globalTauri: "__TAURI__" in window,
     }));
     step("window is 1440x900", shape.width === 1440 && shape.height === 900, `${shape.width}x${shape.height}`);
-    step("bridge exposes exactly the six Task 2+3 actions", shape.keys === BRIDGE_FUNCTIONS, shape.keys);
+    step("bridge exposes exactly the nine actions", shape.keys === BRIDGE_FUNCTIONS, shape.keys);
     step("bridge is frozen", shape.frozen);
     step("no global Tauri API", !shape.globalTauri);
 
@@ -356,6 +371,16 @@ async function main() {
         signInNoLease: await attempt("nexus_sign_in", {}),
         signInBadLease: await attempt("nexus_sign_in", { lease: "A".repeat(43) }),
         signInCancelBad: await attempt("nexus_sign_in_cancel", { lease: "A".repeat(43) }),
+        attOpenNoLease: await attempt("nexus_attendance_open", {}),
+        attOpenBad: await attempt("nexus_attendance_open", { lease: "A".repeat(43) }),
+        attSaveBad: await attempt("nexus_attendance_save", {
+          lease: "A".repeat(43),
+          request: { snapshotId: "snap-00000000000000000000000000000000", record: { student: "Alex Demo", status: "present" } },
+        }),
+        attEditBad: await attempt("nexus_attendance_edit", {
+          lease: "A".repeat(43),
+          request: { snapshotId: "snap-00000000000000000000000000000000", brief: "Add an Absent view" },
+        }),
         plugin: await attempt("plugin:window|close", { label: "main" }),
       };
     });
@@ -366,6 +391,15 @@ async function main() {
     // A missing lease argument is refused by Tauri's own argument check;
     // a wrong one reaches the command and gets RC3's unavailable object.
     // Either way: no token.
+    step(
+      "attendance IPC without/with a wrong lease is refused",
+      "err" in raw.attOpenNoLease &&
+        ["attOpenBad", "attSaveBad", "attEditBad"].every(
+          (k) => raw[k].ok?.ok === false && raw[k].ok?.code === "not-authenticated" && !("snapshot" in raw[k].ok)
+        ),
+      JSON.stringify({ noLease: raw.attOpenNoLease, openBad: raw.attOpenBad, saveBad: raw.attSaveBad, editBad: raw.attEditBad })
+    );
+
     step(
       "sign-in IPC without the lease gets no token",
       "err" in raw.signInNoLease &&
@@ -412,6 +446,15 @@ async function main() {
         result.calls.pick = await attempt("nexus_pick_project_folder", { lease: "" });
         result.calls.signIn = await attempt("nexus_sign_in", { lease: "A".repeat(43) });
         result.calls.signInCancel = await attempt("nexus_sign_in_cancel", { lease: "A".repeat(43) });
+        result.calls.attOpen = await attempt("nexus_attendance_open", { lease: "A".repeat(43) });
+        result.calls.attSave = await attempt("nexus_attendance_save", {
+          lease: "A".repeat(43),
+          request: { snapshotId: "snap-00000000000000000000000000000000", record: { student: "Alex Demo", status: "present" } },
+        });
+        result.calls.attEdit = await attempt("nexus_attendance_edit", {
+          lease: "A".repeat(43),
+          request: { snapshotId: "snap-00000000000000000000000000000000", brief: "Add an Absent view" },
+        });
       }
       // Force Tauri's own fallback: when fetch rejects, its invoke resends
       // over postMessage with the frame's real invoke key.
@@ -445,8 +488,19 @@ async function main() {
     step("preview frame cannot reach the parent bridge", String(framed.parent).startsWith("blocked"), framed.parent);
     const frameCalls = Object.entries(framed.calls);
     const frameRefused = frameCalls
-      .filter(([k]) => !k.startsWith("signIn"))
+      .filter(([k]) => !k.startsWith("signIn") && !k.startsWith("att"))
       .every(([, r]) => !("ok" in r) || r.ok === null);
+    // The attendance commands answer a leaseless caller with the
+    // not-authenticated object rather than a rejection, so there the
+    // refusal is: no snapshot, no data.
+    const frameAttendanceSafe = ["attOpen", "attSave", "attEdit"].every((k) => {
+      const r = framed.calls[k];
+      return (
+        !r ||
+        "err" in r ||
+        (r.ok?.ok === false && r.ok?.code === "not-authenticated" && !("snapshot" in r.ok))
+      );
+    });
     // The sign-in commands answer a leaseless caller with the unavailable
     // object rather than a rejection, so there the refusal is: no token.
     const frameSignInSafe = ["signIn", "signInCancel"].every((k) => {
@@ -455,7 +509,7 @@ async function main() {
     });
     step(
       "preview frame raw IPC is refused",
-      frameRefused && frameSignInSafe,
+      frameRefused && frameSignInSafe && frameAttendanceSafe,
       `internals ${framed.internals}, window.ipc ${framed.ipc}, chrome.webview ${framed.webview}; ${frameCalls.map(([k, r]) => `${k}: ${r.err ?? JSON.stringify(r.ok)}`).join("; ")}`
     );
     await page.evaluate(() => document.getElementById("nexus-smoke-preview").remove());
@@ -591,18 +645,172 @@ async function main() {
     const reloaded = await page.evaluate(() => window.nexus.status().then((s) => typeof s.reachable));
     step("a reloaded document gets a fresh lease", reloaded === "boolean");
 
+    // Attendance against a real (synthetic, revocable) gateway session:
+    // the first runtime check of the Task 3 WebView2 cookie read. The
+    // store stays under this run's temp NEXUS_USER_DATA profile.
+    const signedOut = await page.evaluate(() => window.nexus.attendanceOpen());
+    step(
+      "signed-out attendanceOpen() is not-authenticated",
+      signedOut?.ok === false && signedOut?.code === "not-authenticated",
+      JSON.stringify(signedOut)
+    );
+
+    let liveSession = null;
+    try {
+      const userId = `tauri-smoke-${Math.random().toString(36).slice(2, 10)}`;
+      liveSession = await createTestSession({
+        root: TEST_ROOT,
+        userId,
+        name: "Tauri Smoke",
+        email: "tauri-smoke@example.test",
+      });
+      liveToken = liveSession.token;
+      const cdpSession = await page.context().newCDPSession(page);
+      await cdpSession.send("Network.enable");
+      await cdpSession.send("Network.setCookie", {
+        name: "sessionId",
+        value: liveSession.token,
+        domain: "localhost",
+        path: "/",
+        httpOnly: true,
+        sameSite: "Lax",
+      });
+      await cdpSession.detach();
+
+      const openedLive = await page.evaluate(() => window.nexus.attendanceOpen());
+      step(
+        "live cookie read: attendanceOpen() opens the owner snapshot",
+        openedLive?.ok === true &&
+          Array.isArray(openedLive?.snapshot?.records) &&
+          openedLive.snapshot.records.length === 0,
+        `code=${openedLive?.code ?? ""}`
+      );
+      const savedLive = await page.evaluate(
+        (snapshotId) =>
+          window.nexus.attendanceSave({
+            snapshotId,
+            record: { student: "Alex Demo", status: "present" },
+          }),
+        openedLive?.snapshot?.snapshotId
+      );
+      step(
+        "attendanceSave() saves the record under the live session",
+        savedLive?.ok === true &&
+          savedLive?.snapshot?.records?.length === 1 &&
+          savedLive.snapshot.records[0].student === "Alex Demo",
+        `code=${savedLive?.code ?? ""}`
+      );
+
+      await page.reload();
+      await page.waitForFunction(() => window.nexus && document.readyState === "complete");
+      const reopenedLive = await page.evaluate(() => window.nexus.attendanceOpen());
+      step(
+        "a second document reopens the same records",
+        reopenedLive?.ok === true &&
+          reopenedLive?.snapshot?.records?.length === 1 &&
+          reopenedLive.snapshot.records[0].status === "present",
+        ""
+      );
+
+      // Optional live edit, only when the pinned model and the runner image
+      // are both really there. The model's choice is not judged; a
+      // rejection that changed the saved bytes is a failure.
+      const activePath = join(
+        profile,
+        "attendance",
+        "owners",
+        createHash("sha256").update(userId).digest("hex"),
+        "active.json"
+      );
+      const beforeBytes = existsSync(activePath) ? readFileSync(activePath) : null;
+      const pinned = await (async () => {
+        try {
+          const res = await fetch("http://127.0.0.1:11434/api/tags", {
+            signal: AbortSignal.timeout(5000),
+          });
+          if (!res.ok) return false;
+          const data = await res.json();
+          return (
+            Array.isArray(data?.models) &&
+            data.models.some((m) => m?.name === "qwen2.5-coder:3b" && m?.digest === PINNED_DIGEST)
+          );
+        } catch {
+          return false;
+        }
+      })();
+      const runner =
+        spawnSync("docker", ["image", "inspect", RUNNER_IMAGE], { encoding: "utf8", windowsHide: true })
+          .status === 0;
+      if (pinned && runner && beforeBytes) {
+        await page.evaluate((snapshotId) => {
+          window.__smokeEdit = window.nexus
+            .attendanceEdit({ snapshotId, brief: "Add an Absent view" })
+            .then(
+              (r) => {
+                window.__smokeEditResult = r;
+                return r;
+              },
+              (e) => {
+                window.__smokeEditResult = { error: String(e) };
+                return window.__smokeEditResult;
+              }
+            );
+        }, reopenedLive.snapshot.snapshotId);
+        const editResult = await until("the live attendanceEdit", 600000, async () =>
+          page.evaluate(() => window.__smokeEditResult ?? null)
+        );
+        const afterBytes = existsSync(activePath) ? readFileSync(activePath) : null;
+        const unchanged = Boolean(beforeBytes && afterBytes && beforeBytes.equals(afterBytes));
+        const promoted = editResult?.ok === true;
+        step(
+          "live attendanceEdit with the pinned model",
+          (promoted &&
+            Array.isArray(editResult.checks) &&
+            editResult.checks.length === 12 &&
+            editResult.checks.every((c) => c.ok === true)) ||
+            (!promoted && editResult?.code === "verification-failed"),
+          JSON.stringify({
+            ok: editResult?.ok,
+            code: editResult?.code,
+            checks: editResult?.checks?.length,
+          })
+        );
+        step(
+          "live edit outcome matches the saved bytes",
+          promoted ? !unchanged : unchanged,
+          promoted ? "promoted (bytes changed)" : "rejected (bytes identical)"
+        );
+      } else {
+        step(
+          "live attendanceEdit with the pinned model (optional)",
+          true,
+          pinned && runner ? "active snapshot not found; not exercised" : "prerequisites unavailable; not exercised"
+        );
+      }
+    } catch (error) {
+      step("live attendance session section", false, String(error?.message ?? error).slice(0, 200));
+    } finally {
+      await liveSession?.close().catch(() => {});
+    }
+
     // The synthetic token must exist only in this script's memory and in
     // the one resolved result above: no run file, no app output.
-    let leaked = appOutput.includes("aaa.bbb.ccc") || appErrors.includes("aaa.bbb.ccc") ? "app output" : null;
+    let leaked =
+      appOutput.includes("aaa.bbb.ccc") ||
+      appErrors.includes("aaa.bbb.ccc") ||
+      (liveToken && (appOutput.includes(liveToken) || appErrors.includes(liveToken)))
+        ? "app output"
+        : null;
     if (!leaked) {
-      const needle = Buffer.from("aaa.bbb.ccc");
+      const needles = [Buffer.from("aaa.bbb.ccc"), ...(liveToken ? [Buffer.from(liveToken)] : [])];
       const walk = (dir) => {
         for (const entry of readdirSync(dir, { withFileTypes: true })) {
           const path = join(dir, entry.name);
           if (entry.isDirectory()) walk(path);
           else {
             try {
-              if (readFileSync(path).includes(needle)) { leaked = path; return; }
+              const bytes = readFileSync(path);
+              if (needles.some((needle) => bytes.includes(needle))) { leaked = path; return; }
             } catch {}
           }
           if (leaked) return;
@@ -639,7 +847,12 @@ async function main() {
         process.kill(pid);
       } catch {}
     }
-    const port = await fetchHead("/");
+    let port = await fetchHead("/");
+    const portDeadline = Date.now() + 10000;
+    while (port !== null && Date.now() < portDeadline) {
+      await sleep(250);
+      port = await fetchHead("/");
+    }
     step("port 4321 is released", port === null);
     rmSync(run, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
   }

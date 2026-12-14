@@ -3,10 +3,28 @@
   "productName": "Nexus AI",
   "version": "1.0.1",
   "identifier": "com.nexusai.desktop",
-  "build": {
-    "frontendDist": "../../frontend/dist"
-  },
+  "build": {},
   "app": {
-    "windows": []
+    "windows": [],
+    "withGlobalTauri": false,
+    "security": {
+      "capabilities": [
+        {
+          "identifier": "nexus-main",
+          "description": "The bridge commands, for the main window's app document only. No core plugin is granted.",
+          "local": false,
+          "windows": ["main"],
+          "webviews": ["main"],
+          "remote": { "urls": ["http://localhost:4321"] },
+          "permissions": [
+            "allow-nexus-claim",
+            "allow-nexus-status",
+            "allow-nexus-start-services",
+            "allow-nexus-stop-services",
+            "allow-nexus-pick-project-folder"
+          ]
+        }
+      ]
+    }
   }
 }

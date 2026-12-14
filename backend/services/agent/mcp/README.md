@@ -12,7 +12,9 @@ The agent service mounts `router.js` at `/mcp`; the browser reaches it at `/agen
 - `tokenEnv` names a variable that holds a bearer token. It must start with `NEXUS_MCP_`, so a registry entry cannot forward `JWT_SECRET` or a provider key. Tokens are never returned to the browser and are redacted from tool output and errors.
 - Each call needs `POST /review` (arguments validated against the tool's schema) and then `POST /call` with the same arguments, the one-time `reviewId` and `confirm: true`. A `reviewId` is spent on first use, belongs to one user and expires after 5 minutes.
 - No call is retried. A timed-out call answers `retryable: false`, because the tool may already have run.
-- Results are capped at 20,000 characters, stripped of control characters and marked `untrusted: true`. Treat them as data.
+- Results are capped at 20,000 characters, stripped of control characters and marked `untrusted: true`. Treat them as data. Each call result also carries `attachment: {label, text}` sized for the workspace (label at most 100 characters, text at most 8,000 including the untrusted-data header and a `[truncated: ...]` note when shortened).
+- Connect fails closed (`mcpError: "reflected_credential"`) if the bearer token appears anywhere in discovery or initialize metadata, serverInfo, instructions, tool names, descriptions or schemas.
+- Connect and disconnect for the same user and server run one at a time, so parallel requests cannot leave a legacy session open. An approval is bound to the connection it was reviewed on; a reconnect or disconnect voids it.
 - With `LOCAL_ONLY_MODE=true`, connect, review and call answer 403.
 - Connections are held in memory per user and are lost when the service restarts.
 

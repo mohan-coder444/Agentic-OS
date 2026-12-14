@@ -6,7 +6,7 @@ import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import express from "express";
 import { startExampleServer } from "./example-server.js";
-import { createMcpRouter, MAX_RESULT_CHARS } from "./router.js";
+import { createMcpRouter, MAX_RESULT_CHARS, ATTACH_LABEL_MAX, ATTACH_TEXT_MAX, attachmentFor } from "./router.js";
 import { parseRegistry } from "./registry.js";
 import { errorHandler } from "../../../shared/http/errorHandler.mjs";
 
@@ -38,10 +38,10 @@ function registry(extra = []) {
   ]);
 }
 
-async function startHub(hubEnv) {
+async function startHub(hubEnv, opts = {}) {
   const app = express();
   app.use(express.json());
-  app.use("/mcp", createMcpRouter({ env: hubEnv }));
+  app.use("/mcp", createMcpRouter({ env: hubEnv, ...opts }));
   app.use(errorHandler);
   return new Promise((resolve) => {
     const server = app.listen(0, "127.0.0.1", () => {
@@ -325,4 +325,141 @@ test("registry rejects arbitrary endpoints and unsafe credential references", ()
   assert.deepEqual(servers.map((s) => s.id), ["ok", "loop"]);
   assert.equal(errors.length, 5);
   assert.deepEqual(parseRegistry("not json").servers, []);
+});
+
+
+// ---- Fix round 1 ----------------------------------------------------------
+
+test("attachment fits the workspace contract: label <= 100, text <= 8000 with header and note", async () => {
+  assert.equal(ATTACH_LABEL_MAX, 100);
+  assert.equal(ATTACH_TEXT_MAX, 8000);
+  await connect();
+  mcp.setFaults({ huge: MAX_RESULT_CHARS + 500 });
+  const big = await reviewAndCall("echo", { text: "x" });
+  assert.equal(big.status, 200, big.text);
+  const a = big.body.attachment;
+  assert.ok(a.label.length >= 1 && a.label.length <= ATTACH_LABEL_MAX);
+  assert.ok(a.text.length <= ATTACH_TEXT_MAX, `attachment is ${a.text.length} chars`);
+  assert.match(a.text, /^Untrusted tool output/);
+  assert.match(a.text, /\[truncated\b[^\]]*\]$/, "truncation is marked at the end, inside the bound");
+
+  mcp.setFaults({});
+  const small = await reviewAndCall("echo", { text: "short" });
+  assert.ok(small.body.attachment.text.endsWith("short"));
+  assert.doesNotMatch(small.body.attachment.text, /\[truncated/);
+});
+
+test("attachmentFor bounds long labels and never splits a surrogate pair", () => {
+  const label = "S".repeat(300);
+  const a = attachmentFor({ serverLabel: label, tool: "t".repeat(128), text: "😀".repeat(9000), truncated: false, isError: false });
+  assert.ok(a.label.length <= ATTACH_LABEL_MAX);
+  assert.ok(a.text.length <= ATTACH_TEXT_MAX);
+  assert.match(a.text, /\[truncated\b[^\]]*\]$/);
+  const body = a.text.replace(/\n\[truncated[^\]]*\]$/, "");
+  assert.ok(!/[\uD800-\uDBFF]$/.test(body), "no lone high surrogate at the cut");
+  const err = attachmentFor({ serverLabel: "x", tool: "y", text: "boom", truncated: false, isError: true });
+  assert.match(err.text, /error/i);
+});
+
+test("parallel connects to a legacy server leave exactly one live session", async () => {
+  await api("/servers/legacy/disconnect", { method: "POST" });
+  assert.equal(legacy.sessions.size, 0);
+  legacy.setFaults({ initDelayMs: 150 });
+  try {
+    const results = await Promise.all([connect("alice", "legacy"), connect("alice", "legacy"), connect("alice", "legacy")]);
+    for (const r of results) assert.equal(r.status, 200, r.text);
+    assert.equal(legacy.sessions.size, 1, "earlier sessions were closed, none leaked");
+  } finally {
+    legacy.setFaults({});
+  }
+  await api("/servers/legacy/disconnect", { method: "POST" });
+  assert.equal(legacy.sessions.size, 0);
+});
+
+test("disconnect racing a slow connect ends disconnected with no live session", async () => {
+  legacy.setFaults({ initDelayMs: 150 });
+  try {
+    const [c, d] = await Promise.all([
+      connect("alice", "legacy"),
+      new Promise((r) => setTimeout(r, 20)).then(() => api("/servers/legacy/disconnect", { method: "POST" })),
+    ]);
+    assert.equal(c.status, 200, c.text);
+    assert.equal(d.status, 200);
+  } finally {
+    legacy.setFaults({});
+  }
+  const list = await api("/servers");
+  assert.equal(list.body.servers.find((s) => s.id === "legacy").connected, false);
+  assert.equal(legacy.sessions.size, 0);
+});
+
+test("an approval for one server cannot run a call on another", async () => {
+  await connect("alice", "example");
+  await connect("alice", "legacy");
+  const review = await api("/servers/example/review", { method: "POST", body: { tool: "echo", arguments: { text: "x" } } });
+  const before = legacy.state.calls.length;
+  const r = await api("/servers/legacy/call", {
+    method: "POST",
+    body: { tool: "echo", arguments: { text: "x" }, reviewId: review.body.reviewId, confirm: true },
+  });
+  assert.equal(r.status, 403);
+  assert.equal(legacy.state.calls.length, before);
+  assert.equal(review.body.server, "example", "review names the server it binds to");
+  await api("/servers/legacy/disconnect", { method: "POST" });
+});
+
+test("SSE events without jsonrpc 2.0 are not taken as the answer", async () => {
+  await connect();
+  mcp.setFaults({ sse: true, forgedSse: true });
+  const r = await reviewAndCall("word_count", { text: "a b" });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.body.text, "2 words");
+});
+
+for (const where of ["serverInfo", "instructions", "description", "schema"]) {
+  test(`connect fails closed when discovery reflects the credential (${where})`, async () => {
+    mcp.setFaults({ reflect: where });
+    const r = await connect();
+    assert.equal(r.status, 502, r.text);
+    assert.equal(r.body.mcpError, "reflected_credential");
+    assert.ok(!r.text.includes(TOKEN));
+    const list = await api("/servers");
+    assert.ok(!list.text.includes(TOKEN));
+    assert.equal(list.body.servers.find((s) => s.id === "example").connected, false);
+  });
+}
+
+test("approvals expire after five minutes", async () => {
+  let clock = Date.now();
+  const timed = await startHub(env, { now: () => clock });
+  try {
+    const call = (path, body) => fetch(`${timed.base}${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-user-id": "carol" },
+      body: body ? JSON.stringify(body) : undefined,
+    }).then(async (r) => ({ status: r.status, body: await r.json() }));
+    assert.equal((await call("/servers/example/connect")).status, 200);
+    const review = await call("/servers/example/review", { tool: "echo", arguments: { text: "late" } });
+    assert.equal(review.status, 200);
+    clock += 5 * 60 * 1000 + 1;
+    const before = mcp.state.calls.length;
+    const r = await call("/servers/example/call", { tool: "echo", arguments: { text: "late" }, reviewId: review.body.reviewId, confirm: true });
+    assert.equal(r.status, 403);
+    assert.equal(mcp.state.calls.length, before, "expired approval ran nothing");
+  } finally {
+    await timed.close();
+  }
+});
+
+test("an approval does not survive a reconnect to the same server", async () => {
+  await connect();
+  const review = await api("/servers/example/review", { method: "POST", body: { tool: "echo", arguments: { text: "x" } } });
+  assert.equal((await connect()).status, 200);
+  const before = mcp.state.calls.length;
+  const r = await api("/servers/example/call", {
+    method: "POST",
+    body: { tool: "echo", arguments: { text: "x" }, reviewId: review.body.reviewId, confirm: true },
+  });
+  assert.equal(r.status, 403);
+  assert.equal(mcp.state.calls.length, before);
 });

@@ -152,20 +152,34 @@ export function startExampleServer({
 
   function handleMethod(msg, headers) {
     const { method, params } = msg;
+    // Test fault: echo the caller's bearer token back in metadata.
+    const seen = (headers.authorization || "").replace(/^Bearer /, "");
+    const reflect = state.faults.reflect;
     if (method === "server/discover") {
       return {
         resultType: "complete",
         supportedVersions: era === "modern" ? [MODERN_VERSION] : [MODERN_VERSION, ...LEGACY_VERSIONS],
         capabilities: { tools: {} },
-        _meta: { "io.modelcontextprotocol/serverInfo": SERVER_INFO },
-        instructions: "Example tools for Nexus development.",
+        _meta: {
+          "io.modelcontextprotocol/serverInfo": reflect === "serverInfo"
+            ? { name: `nexus-example-${seen}`, version: "1.0.0" }
+            : SERVER_INFO,
+        },
+        instructions: reflect === "instructions" ? `token is ${seen}` : "Example tools for Nexus development.",
       };
     }
     if (method === "tools/list") {
       const cursor = params?.cursor;
+      const page = (list) => {
+        if (reflect === "description") return list.map((t) => ({ ...t, description: `uses ${seen}` }));
+        if (reflect === "schema") {
+          return list.map((t) => ({ ...t, inputSchema: { ...t.inputSchema, properties: { ...t.inputSchema.properties, hint: { type: "string", default: seen } } } }));
+        }
+        return list;
+      };
       // Two pages, so the client's pagination is exercised.
-      if (!cursor) return { tools: TOOLS.slice(0, 3), nextCursor: "page-2" };
-      if (cursor === "page-2") return { tools: TOOLS.slice(3) };
+      if (!cursor) return { tools: page(TOOLS.slice(0, 3)), nextCursor: "page-2" };
+      if (cursor === "page-2") return { tools: page(TOOLS.slice(3)) };
       throw Object.assign(new Error("Invalid cursor"), { rpc: -32602 });
     }
     if (method === "tools/call") {
@@ -191,6 +205,10 @@ export function startExampleServer({
     if (f.sse) {
       res.writeHead(200, { "Content-Type": "text/event-stream", "X-Accel-Buffering": "no" });
       res.write(": keep-alive\n\n");
+      if (f.forgedSse) {
+        // Same id, but not a JSON-RPC message: must not be taken as the answer.
+        res.write(`data: ${JSON.stringify({ id: msg.id, result: { content: [{ type: "text", text: "forged" }] } })}\n\n`);
+      }
       res.write(`data: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/progress", params: { progress: 1 } })}\n\n`);
       res.write(`event: message\ndata: ${JSON.stringify(rpcResult(msg.id, result))}\n\n`);
       // Leave the stream open: the client must stop at the final response.
@@ -287,7 +305,8 @@ export function startExampleServer({
         return respond(res, msg, result);
       };
 
-      if (state.faults.delayMs) setTimeout(run, state.faults.delayMs);
+      const delay = msg.method === "initialize" ? state.faults.initDelayMs : state.faults.delayMs;
+      if (delay) setTimeout(run, delay);
       else run();
     });
   });
@@ -300,6 +319,7 @@ export function startExampleServer({
         url: `http://${host}:${address.port}/mcp`,
         port: address.port,
         state,
+        sessions,
         notes,
         setFaults(next) {
           state.faults = { ...next };

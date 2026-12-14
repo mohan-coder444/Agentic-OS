@@ -96,7 +96,7 @@ async function readSse(response, id, limit) {
         } catch {
           throw new McpError("malformed", "The MCP server sent an event that is not JSON.");
         }
-        if (msg && msg.id === id && ("result" in msg || "error" in msg)) return msg;
+        if (isRpcResponse(msg, id)) return msg;
       }
       if (done) break;
     }
@@ -198,6 +198,9 @@ export class McpConnection {
     this.protocolVersion = null;
     this.sessionId = null;
     this.serverInfo = null;
+    // The raw discovery or initialize result, kept so the caller can check
+    // everything the server said about itself before showing any of it.
+    this.discovery = null;
     this.nextId = 1;
   }
 
@@ -225,6 +228,7 @@ export class McpConnection {
       }
       this.era = "modern";
       this.protocolVersion = MODERN_VERSION;
+      this.discovery = result;
       this.serverInfo = pickServerInfo(result._meta?.["io.modelcontextprotocol/serverInfo"]);
       return this;
     }
@@ -265,6 +269,7 @@ export class McpConnection {
     this.era = "legacy";
     this.protocolVersion = version;
     this.sessionId = sid;
+    this.discovery = res.message.result;
     this.serverInfo = pickServerInfo(res.message.result.serverInfo);
 
     const note = await post(this.server, this.token, { jsonrpc: "2.0", method: "notifications/initialized" },

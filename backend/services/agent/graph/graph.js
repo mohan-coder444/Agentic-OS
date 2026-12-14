@@ -1,4 +1,4 @@
-import { routerAgent } from "./router.js";
+import { decideRoute } from "./router.js";
 import { chatAgent } from "../agents/chat.agent.js";
 import { searchAgent } from "../agents/search.agent.js";
 import { codingAgent } from "../agents/coding.agent.js";
@@ -24,21 +24,25 @@ const agents = {
   local: localAgent,
 };
 
-export const graph = {
-  // invoke({prompt}) -> {aiResponse, route}
-  async invoke(state) {
-    const route = await routerAgent(state);
-    // Search special: search -> chat -> END
-    if (route === "search") {
-      const searchRes = await searchAgent(state);
-      const chatRes = await chatAgent({ prompt: searchRes.aiResponse });
-      return { aiResponse: chatRes.aiResponse, route: "search->chat" };
-    }
-    const agent = agents[route] || chatAgent;
-    const result = await agent(state);
-    return { ...result, route };
-  },
-};
+export function createGraph(deps) {
+  return {
+    // invoke(state) -> {aiResponse, route, routing:{source, reason?, elapsedMs}}
+    async invoke(state) {
+      const { route, routing } = await deps.decide(state);
+      // Search special: search -> chat -> END
+      if (route === "search") {
+        const searchRes = await deps.searchAgent(state);
+        const chatRes = await deps.chatAgent({ prompt: searchRes.aiResponse, workspaceContext: state.workspaceContext });
+        return { aiResponse: chatRes.aiResponse, route: "search->chat", routing };
+      }
+      const agent = deps.agents[route] || deps.chatAgent;
+      const result = await agent(state);
+      return { ...result, route, routing };
+    },
+  };
+}
+
+export const graph = createGraph({ decide: (state) => decideRoute(state), agents, chatAgent, searchAgent });
 
 // For future LangGraph version, export workflow for inspection
 export const workflow = null;

@@ -6,7 +6,7 @@ import express from "express";
 import { validateDefinition, validateChange, invalid } from "./definition.js";
 import { validateValues } from "./records.js";
 import { renderFiles } from "./files.js";
-import { runChecks } from "./checks.js";
+import { runChecks, checksPassed, requiredChecks } from "./checks.js";
 import { createStore, newId, ID_PATTERN } from "./store.js";
 
 export const PROJECT_LIMITS = Object.freeze({ projectsPerUser: 50, recordsPerProject: 5000, history: 50, userId: 200 });
@@ -84,9 +84,9 @@ export function createProjectsRouter({ dataDir } = {}) {
     const { definition: raw } = body(req, ["definition"]);
     const definition = validateDefinition(raw);
     const checks = runChecks(definition);
-    if (!checks.every((check) => check.ok)) throw failedChecks(checks);
+    if (!checksPassed(checks, requiredChecks(false))) throw failedChecks(checks);
     const doc = await store.forOwner(req.userId, async () => {
-      if ((await store.list(req.userId)).length >= PROJECT_LIMITS.projectsPerUser) {
+      if ((await store.count(req.userId)) >= PROJECT_LIMITS.projectsPerUser) {
         throw invalid(`You can keep up to ${PROJECT_LIMITS.projectsPerUser} projects.`);
       }
       const now = new Date().toISOString();
@@ -119,7 +119,7 @@ export function createProjectsRouter({ dataDir } = {}) {
     const doc = await store.update(req.userId, req.params.id, (current) => {
       if (current.revision !== revision) throw stale();
       const checks = runChecks(definition, { previous: current.definition, records: current.records });
-      if (!checks.every((check) => check.ok)) throw failedChecks(checks);
+      if (!checksPassed(checks, requiredChecks(true))) throw failedChecks(checks);
       validateChange(current.definition, definition);
       const next = current.revision + 1;
       return {

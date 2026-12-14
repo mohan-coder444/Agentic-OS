@@ -87,6 +87,32 @@ async function saveRecords(records) {
 
 class BadRequest extends Error {}
 
+// DNS rebinding and cross-site requests: only loopback Host names are served,
+// and a write must be JSON with either no Origin or this server's own origin.
+const LOOPBACK_HOST = /^(127\.0\.0\.1|localhost|\[::1\])(:\d{1,5})?$/i;
+
+function guard(req, res) {
+  const host = String(req.headers.host || "");
+  if (!LOOPBACK_HOST.test(host)) {
+    send(res, 421, { message: "This app only answers on 127.0.0.1." });
+    return false;
+  }
+  if (req.method === "GET" || req.method === "HEAD") return true;
+  const origin = req.headers.origin;
+  if (origin !== undefined && origin !== "http://" + host.toLowerCase()) {
+    send(res, 403, { message: "Cross-site requests are not allowed." });
+    return false;
+  }
+  if (req.method === "POST") {
+    const type = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+    if (type !== "application/json") {
+      send(res, 415, { message: "Send JSON with Content-Type: application/json." });
+      return false;
+    }
+  }
+  return true;
+}
+
 function cleanValues(values) {
   if (values === null || typeof values !== "object" || Array.isArray(values)) throw new BadRequest("values must be an object.");
   const clean = {};
@@ -146,6 +172,7 @@ function readBody(req) {
 }
 
 async function handle(req, res) {
+  if (!guard(req, res)) return;
   const url = new URL(req.url, "http://127.0.0.1");
   const route = url.pathname;
   if (req.method === "GET" && Object.hasOwn(STATIC, route)) {

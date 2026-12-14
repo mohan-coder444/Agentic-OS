@@ -21,9 +21,17 @@ function sampleValue(field, index) {
   return `Sample ${field.id} ${index}`;
 }
 
+// Returns `base`, or `base` with a numeric suffix, that is not in `taken`.
+function unusedName(base, taken) {
+  const used = new Set(taken);
+  let name = base;
+  for (let n = 2; used.has(name); n += 1) name = `${base}${n}`;
+  return name;
+}
+
 function badValues(field) {
   if (field.type === "number") return ["12", Number.POSITIVE_INFINITY, true];
-  if (field.type === "choice") return [`${field.options[0]}?`, 1];
+  if (field.type === "choice") return [unusedName(`${field.options[0]}?`, field.options), 1];
   return [42, "x".repeat(2001), {}];
 }
 
@@ -65,7 +73,8 @@ function checkRecords(definition) {
   const full = Object.fromEntries(definition.fields.map((field, i) => [field.id, sampleValue(field, i)]));
   fixture.push({ id: "fixture-full", values: validateValues(definition, full) });
   if (attempt(() => validateValues(definition, {}))) return false;
-  if (attempt(() => validateValues(definition, { not_a_field: "x" }))) return false;
+  const unknown = unusedName("not_a_field", definition.fields.map((field) => field.id));
+  if (attempt(() => validateValues(definition, { [unknown]: "x" }))) return false;
   const kept = fixture.filter((record) => record.id !== "fixture-0");
   return fixture.length === definition.fields.length + 1 && kept.length === fixture.length - 1;
 }
@@ -111,4 +120,28 @@ export function runChecks(definition, { previous, records = [] } = {}) {
     });
   }
   return checks;
+}
+
+const CREATE_CHECKS = Object.freeze(["definition schema", "files rendered", "fixed runtime sources", "record operations", "filter"]);
+const EDIT_CHECKS = Object.freeze([...CREATE_CHECKS, "compatible change", "existing records"]);
+
+/** The check names that must all be present and pass before a save. */
+export function requiredChecks(isEdit) {
+  return isEdit ? EDIT_CHECKS : CREATE_CHECKS;
+}
+
+/**
+ * Fails closed: true only when `checks` holds exactly the required names,
+ * once each, every one with `ok === true`. A missing, duplicate, extra or
+ * non-boolean entry blocks promotion.
+ */
+export function checksPassed(checks, required) {
+  if (!Array.isArray(checks) || checks.length !== required.length) return false;
+  const seen = new Set();
+  for (const check of checks) {
+    if (!check || typeof check.name !== "string" || check.ok !== true) return false;
+    if (!required.includes(check.name) || seen.has(check.name)) return false;
+    seen.add(check.name);
+  }
+  return seen.size === required.length;
 }

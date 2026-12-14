@@ -10,6 +10,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 
 export const ID_PATTERN = /^[a-f0-9]{24}$/;
+const LIST_CONCURRENCY = 4;
 
 export function defaultDataDir() {
   return process.env.NEXUS_DATA_DIR || path.join(homedir(), ".nexus");
@@ -70,18 +71,43 @@ export function createStore(dataDir) {
   const ownerDir = (userId) => path.join(root(), ownerKey(userId));
   const fileFor = (userId, id) => path.join(ownerDir(userId), `${id}.json`);
 
+  async function projectIds(userId) {
+    let names;
+    try {
+      names = await readdir(ownerDir(userId));
+    } catch (error) {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    }
+    return names.filter((name) => name.endsWith(".json")).map((name) => name.slice(0, -5)).filter((id) => ID_PATTERN.test(id));
+  }
+
   return {
-    async list(userId) {
-      let names;
-      try {
-        names = await readdir(ownerDir(userId));
-      } catch (error) {
-        if (error.code === "ENOENT") return [];
-        throw error;
-      }
-      const ids = names.filter((name) => name.endsWith(".json")).map((name) => name.slice(0, -5)).filter((id) => ID_PATTERN.test(id));
-      const docs = await Promise.all(ids.map((id) => serialized(fileFor(userId, id), () => readJson(fileFor(userId, id)))));
-      return docs.filter(Boolean);
+    async count(userId) {
+      return (await projectIds(userId)).length;
+    },
+
+    /**
+     * Returns `{id, revision, definition, updatedAt}` summaries. Documents are
+     * read LIST_CONCURRENCY at a time, and each full document is dropped as
+     * soon as its summary is taken. `onRead` is a test hook.
+     */
+    async list(userId, { onRead } = {}) {
+      const ids = await projectIds(userId);
+      const summaries = [];
+      let next = 0;
+      const worker = async () => {
+        while (next < ids.length) {
+          const file = fileFor(userId, ids[next++]);
+          const doc = await serialized(file, async () => {
+            if (onRead) await onRead();
+            return readJson(file);
+          });
+          if (doc) summaries.push({ id: doc.id, revision: doc.revision, definition: doc.definition, updatedAt: doc.updatedAt });
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(LIST_CONCURRENCY, ids.length) }, worker));
+      return summaries;
     },
 
     async get(userId, id) {

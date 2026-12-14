@@ -22,6 +22,7 @@ socket2 = "0.6"
 # devUrl, no dev CSP. It is always on so every build behaves the same.
 tauri = { version = "2.11", features = ["custom-protocol"] }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio-util = "0.7"
 url = "2"
 
 [build-dependencies]

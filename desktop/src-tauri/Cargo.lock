@@ -1854,6 +1854,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tokio",
+ "tokio-util",
  "url",
  "webview2-com",
  "windows-core 0.61.2",

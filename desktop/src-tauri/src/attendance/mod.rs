@@ -1,5 +1,6 @@
 pub mod store;
 pub mod template;
+pub mod verify;
 
 pub use store::{RC3_PROFILE, Record, Snapshot, Store, StoreError, attendance_root, default_root};
 pub use template::{

@@ -7,6 +7,7 @@
 
 import { track } from "./ledger.js";
 import { AgentError } from "../utils/agentError.js";
+import { readCapped } from "../utils/readCapped.js";
 
 const PROVIDERS = Object.freeze({
   gemini: { url: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", key: ["GEMINI_API_KEY"], name: "Gemini" },
@@ -32,28 +33,6 @@ export const HOSTED_MODELS = Object.freeze([
 ].map(Object.freeze));
 
 const MAX_RESPONSE_BYTES = 2_000_000;
-
-// Reads at most `limit` bytes, including chunked bodies without a length header.
-async function readCapped(res, limit) {
-  if (Number(res.headers.get("content-length")) > limit) {
-    res.body?.cancel().catch(() => {});
-    throw new Error("response too large");
-  }
-  const reader = res.body.getReader();
-  const chunks = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > limit) {
-      reader.cancel().catch(() => {});
-      throw new Error("response too large");
-    }
-    chunks.push(value);
-  }
-  return Buffer.concat(chunks).toString("utf8");
-}
 
 function keyFor(provider, env) {
   for (const name of PROVIDERS[provider].key) {
@@ -86,10 +65,11 @@ export async function hostedChat(id, messages, { temperature = 0.7, maxTokens = 
   let data;
   try {
     data = await track(ledgerAgent, model.provider, model.apiModel, async () => {
+      const signal = AbortSignal.timeout(timeoutMs);
       const res = await fetch(provider.url, {
         method: "POST",
         redirect: "error",
-        signal: AbortSignal.timeout(timeoutMs),
+        signal,
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
         body: JSON.stringify({
           model: model.apiModel, messages, temperature, max_tokens: maxTokens,
@@ -101,7 +81,7 @@ export async function hostedChat(id, messages, { temperature = 0.7, maxTokens = 
         res.body?.cancel().catch(() => {});
         throw Object.assign(new Error(`HTTP ${res.status}`), { status: res.status });
       }
-      return JSON.parse(await readCapped(res, MAX_RESPONSE_BYTES));
+      return JSON.parse(await readCapped(res, MAX_RESPONSE_BYTES, { signal }));
     });
   } catch (error) {
     console.warn(`[hosted] ${model.id} failed:`, String(error?.message || error).split(key).join("[redacted]").slice(0, 120));

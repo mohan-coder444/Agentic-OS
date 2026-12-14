@@ -1,4 +1,5 @@
 import { record } from "../config/ledger.js";
+import { readCapped } from "../utils/readCapped.js";
 
 // Client for the local Laya classifier (tools/laya/serve.py). Only the prompt
 // is sent; the ledger stores only timing, outcome and the validated label.
@@ -45,30 +46,6 @@ function cancel(res) {
   res.body?.cancel().catch(() => {});
 }
 
-// Reads at most `limit` bytes; returns null and cancels the stream past it.
-async function readCapped(res, limit) {
-  const declared = Number(res.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > limit) {
-    cancel(res);
-    return null;
-  }
-  if (!res.body) return "";
-  const reader = res.body.getReader();
-  const chunks = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > limit) {
-      reader.cancel().catch(() => {});
-      return null;
-    }
-    chunks.push(value);
-  }
-  return Buffer.concat(chunks).toString("utf8");
-}
-
 export async function classifyWithLaya(prompt, { url, timeoutMs = LAYA_TIMEOUT_MS, minConfidence = LAYA_MIN_CONFIDENCE, localOnly = false } = {}) {
   const start = Date.now();
   if (!url) return { ok: false, reason: "unset", elapsedMs: 0 };
@@ -79,19 +56,25 @@ export async function classifyWithLaya(prompt, { url, timeoutMs = LAYA_TIMEOUT_M
   if (Buffer.byteLength(prompt, "utf8") > LAYA_MAX_PROMPT_BYTES) return { ok: false, reason: "oversized", elapsedMs: 0 };
 
   let text;
+  const signal = AbortSignal.timeout(timeoutMs);
   try {
     const res = await fetch(target, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ prompt }),
       redirect: "error",
-      signal: AbortSignal.timeout(timeoutMs),
+      signal,
     });
     if (!res.ok) {
       cancel(res);
       return finish(start, { ok: false, reason: res.status === 503 || res.status === 429 ? "busy" : "unavailable" });
     }
-    text = await readCapped(res, MAX_RESPONSE_BYTES);
+    try {
+      text = await readCapped(res, MAX_RESPONSE_BYTES, { signal });
+    } catch (e) {
+      if (e?.message !== "response too large") throw e;
+      text = null;
+    }
   } catch (e) {
     const timedOut = e?.name === "TimeoutError" || e?.name === "AbortError";
     return finish(start, { ok: false, reason: timedOut ? "timeout" : "unavailable" });

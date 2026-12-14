@@ -1,6 +1,7 @@
 import { getGroq as defaultGetGroq } from "../config/llm.js";
 import { track } from "../config/ledger.js";
 import { classifyWithLaya, LAYA_MIN_CONFIDENCE } from "./laya.js";
+import { classifyWithDecider, DECIDER_TIMEOUT_MS } from "./decider.js";
 import { isLocalOnly, localInference } from "../agents/workspace.js";
 
 const EXPLICIT = ["chat", "search", "coding", "pdf", "ppt", "image", "image_gen", "pdf-rag", "image-analyzer", "local"];
@@ -23,12 +24,15 @@ function minConfidence(env) {
 }
 
 // decideRoute(state) -> { route, routing: { source, reason?, elapsedMs } }.
-// Order: explicit pick, local Laya (Auto only, when configured), Groq (unless
-// LOCAL_ONLY_MODE), keywords. `reason` is the first fallback cause.
+// Order: explicit pick, Decider (prompt only, not under hard-local or
+// selected context), local Laya (when configured), Groq (unless hard-local,
+// Prefer local or LOCAL_ONLY_MODE), keywords. `reason` is the first
+// fallback cause. Decider and Laya each get an independent 1500 ms deadline.
 export async function decideRoute(state, deps = {}) {
   const env = deps.env || process.env;
   const getGroq = deps.getGroq || defaultGetGroq;
   const classify = deps.classify || classifyWithLaya;
+  const classifyDecider = deps.classifyDecider || deps.decideWithDecider || deps.decider || classifyWithDecider;
   const start = Date.now();
   const done = (route, source, reason) => ({
     route,
@@ -42,14 +46,37 @@ export async function decideRoute(state, deps = {}) {
   let reason;
 
   // Routing sees the prompt only, so selected context cannot change it.
-  const localOnly = localInference({}, env);
-  if (env.NEXUS_LAYA_URL) {
-    const laya = await classify(prompt, { url: env.NEXUS_LAYA_URL, minConfidence: minConfidence(env), localOnly: isLocalOnly(env) });
-    if (laya.ok) return done(laya.route, "laya");
-    reason = laya.reason;
+  // Hard local (LOCAL_ONLY_MODE or selected context) allows only loopback
+  // Laya and keywords. Prefer local still allows Decider, but not Groq.
+  const hardLocal = isLocalOnly(env) || Boolean(state.workspaceContext);
+  const preferLocal = !hardLocal && localInference({}, env);
+  if (!hardLocal) {
+    const deciderOpts = {
+      env,
+      key: typeof env.NEXUS_OPENROUTER_CHAT_KEY === "string" ? env.NEXUS_OPENROUTER_CHAT_KEY : undefined,
+      timeoutMs: deps.deciderTimeoutMs ?? deps.deciderTimeout ?? DECIDER_TIMEOUT_MS,
+    };
+    const fetchImpl = deps.fetchImpl || deps.fetch;
+    if (fetchImpl) deciderOpts.fetchImpl = fetchImpl;
+    let decider;
+    try {
+      decider = await classifyDecider(prompt, deciderOpts);
+    } catch {
+      decider = { ok: false, reason: "unavailable" };
+    }
+    if (decider.ok) return done(decider.route, "decider", reason);
+    if (decider.reason && decider.reason !== "unset") reason = decider.reason;
   }
 
-  if (localOnly) return done(keywordRoute(prompt), "keyword", reason || "local_only");
+  if (env.NEXUS_LAYA_URL) {
+    const layaOpts = { url: env.NEXUS_LAYA_URL, minConfidence: minConfidence(env), localOnly: hardLocal };
+    if (deps.layaTimeoutMs !== undefined) layaOpts.timeoutMs = deps.layaTimeoutMs;
+    const laya = await classify(prompt, layaOpts);
+    if (laya.ok) return done(laya.route, "laya", reason);
+    reason ||= laya.reason;
+  }
+
+  if (hardLocal || preferLocal) return done(keywordRoute(prompt), "keyword", reason || "local_only");
 
   try {
     const groq = getGroq();

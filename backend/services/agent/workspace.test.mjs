@@ -11,13 +11,30 @@ const skill = { name: "Style", body: "Use amber" };
 const toolResult = { label: "Stock", text: "14 pears" };
 const workspaceContext = { skills: [skill], toolResult };
 
-test("selected context does not change prompt-only routing", async () => {
-  const groq = () => ({ chat: { completions: { create: async ({ messages }) => {
-    assert.doesNotMatch(JSON.stringify(messages), /Use amber|14 pears/);
-    return { choices: [{ message: { content: "search" } }] };
-  } } } });
-  const routed = await decideRoute({ prompt: "news on pears", workspaceContext }, { env: {}, getGroq: groq });
-  assert.deepEqual([routed.route, routed.routing.source], ["search", "groq"]);
+test("selected context does not change prompt-only routing", async (t) => {
+  // Private routing: selected context skips Decider and Groq entirely; only
+  // loopback Laya (prompt only) and keywords may classify.
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async () => { calls.push(1); throw new Error("must not fetch"); });
+  let groqCalled = false;
+  const layaCalls = [];
+  const routed = await decideRoute(
+    { prompt: "news on pears", workspaceContext },
+    {
+      env: { NEXUS_OPENROUTER_CHAT_KEY: "decider-secret", NEXUS_LAYA_URL: "http://127.0.0.1:8768/classify" },
+      classify: async (prompt, opts) => {
+        layaCalls.push({ prompt, opts });
+        assert.doesNotMatch(prompt, /Use amber|14 pears/);
+        return { ok: true, route: "search", confidence: 0.9 };
+      },
+      getGroq: () => { groqCalled = true; return null; },
+    },
+  );
+  assert.deepEqual([routed.route, routed.routing.source], ["search", "laya"]);
+  assert.equal(calls.length, 0, "selected context must not reach Decider");
+  assert.equal(groqCalled, false, "selected context must not reach Groq");
+  assert.equal(layaCalls[0].prompt, "news on pears");
+  assert.equal(layaCalls[0].opts.localOnly, true);
 });
 
 test("local preference skips hosted classification after a Laya timeout", async () => {

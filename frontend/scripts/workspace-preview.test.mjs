@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applyPreviewModelKeys, previewPort, scrubPreviewEnv } from "./workspace-preview-env.mjs";
+import { applyPreviewModelKeys, previewDataDirName, previewPort, scrubPreviewEnv } from "./workspace-preview-env.mjs";
 
 test("preview port defaults to 5174 and honours a valid PREVIEW_PORT override", () => {
   assert.equal(previewPort({}), 5174);
@@ -14,11 +14,18 @@ test("preview port falls back to 5174 for invalid overrides", () => {
   }
 });
 
-test("scrub clears inherited provider keys including the dedicated OpenRouter chat key", () => {
+test("non-default preview ports get a port-suffixed data directory, the default keeps its name", () => {
+  assert.equal(previewDataDirName(5174), "workspace-preview-data");
+  assert.equal(previewDataDirName(5177), "workspace-preview-data-5177");
+  assert.notEqual(previewDataDirName(5177), previewDataDirName(5174), "simultaneous previews must not share one data directory");
+});
+
+test("scrub clears inherited provider keys including both dedicated chat keys", () => {
   const env = {
     PATH: "keep",
     PREVIEW_PORT: "5177",
     NEXUS_OPENROUTER_CHAT_KEY: "inherited-secret",
+    NEXUS_MISTRAL_CHAT_KEY: "inherited-mistral-secret",
     OPENROUTER_API_KEY: "legacy-secret",
     GROQ_API_KEY: "groq-secret",
     GEMINI_API_KEY: "gemini-secret",
@@ -32,6 +39,7 @@ test("scrub clears inherited provider keys including the dedicated OpenRouter ch
   };
   scrubPreviewEnv(env);
   assert.equal(env.NEXUS_OPENROUTER_CHAT_KEY, undefined, "inherited dedicated key must be cleared before loading");
+  assert.equal(env.NEXUS_MISTRAL_CHAT_KEY, undefined, "inherited Mistral chat key must be cleared before loading");
   assert.equal(env.OPENROUTER_API_KEY, undefined);
   assert.equal(env.GEMINI_API_KEY, undefined);
   assert.equal(env.PATH, "keep");

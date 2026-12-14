@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { existsSync, readFileSync } from "node:fs";
 import { parseEnv } from "node:util";
 import { startExampleServer } from "../../backend/services/agent/mcp/example-server.js";
-import { applyPreviewModelKeys, previewPort, scrubPreviewEnv } from "./workspace-preview-env.mjs";
+import { applyPreviewModelKeys, previewDataDirName, previewPort, scrubPreviewEnv } from "./workspace-preview-env.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const host = "127.0.0.1";
@@ -30,7 +30,9 @@ if (existsSync(agentEnv)) {
 const token = randomBytes(32).toString("hex");
 const example = await startExampleServer({ token });
 Object.assign(process.env, {
-  NEXUS_DATA_DIR: fileURLToPath(new URL("../../.superpowers/sdd/workspace-preview-data/", import.meta.url)),
+  // One process per data directory: a non-default port gets its own
+  // suffixed directory so simultaneous previews never share storage.
+  NEXUS_DATA_DIR: fileURLToPath(new URL(`../../.superpowers/sdd/${previewDataDirName(port)}/`, import.meta.url)),
   // Loopback only; a separate port lets the preview avoid a busy Ollama.
   LOCAL_LLM_URL: `http://127.0.0.1:${Number(process.env.PREVIEW_OLLAMA_PORT) || 11434}/v1`,
   LOCAL_LLM_MODEL: "qwen2.5-coder:3b",

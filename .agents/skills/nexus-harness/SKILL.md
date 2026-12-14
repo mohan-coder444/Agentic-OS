@@ -20,7 +20,7 @@ For background and further reading, open [references/awesome-harness-engineering
 | Rate limits | `config/agentLimits.js:6` `limits` | Per user, per agent, per minute |
 | Routing | `graph/router.js` `EXPLICIT`, `CLASSIFIED`, `keywordRoute`; `graph/decider.js` `DECIDER_ROUTES` (6 labels), 1500 ms, confidence 0.5; `graph/laya.js` `LAYA_ROUTES` (6 trained labels), 1500 ms, confidence 0.05 | Explicit pick wins; Auto tries Decider (`NEXUS_OPENROUTER_CHAT_KEY`, prompt only) unless hard-local or selected context, then Laya, then Groq (skipped under Prefer local / local-only), then keywords. Prefer local still allows Decider |
 | Dispatch gates | `graph/graph.js:35` `local` list, `:37` `blocked`, `:43` `typed` list; `agents/workspace.js` `isLocalOnly`, `localInference` | `LOCAL_ONLY_MODE` hard-blocks network agents; selected context never leaves the machine |
-| Providers | `config/llm.js`, `config/hosted.js` (`hostedChat`, `readCapped`) | Keys server-side, bounded responses, no silent provider switch |
+| Providers | `config/llm.js`, `config/hosted.js` (`hostedChat`), `utils/readCapped.js` (`readCapped`) | Keys server-side, bounded responses, no silent provider switch |
 | Errors | `utils/agentError.js`, `backend/shared/http/errors.mjs`, `controllers/agentController.js` `decideFailure` | Typed codes, never a stub answer, never `err.message` to the browser |
 | Untrusted content | `agents/workspace.js` `workspaceMessages`, MCP `boundResult` | Third-party text is data in a user turn, never the system role |
 | Tool approval | `mcp/router.js` `/review` then `/call` with a one-time `reviewId` | No ambient tool calls, no retries of writes |
@@ -38,7 +38,7 @@ Work through every row. A row you skip goes in your report as "not done" with th
    - Explicit pick that cannot use selected skills or tool results? Add it to the `typed` list at line 43 AND the matching list in `schemas.js` line 90. Both, or context is dropped silently.
 4. **Limits:** add a per-minute entry in `config/agentLimits.js`.
 5. **Errors:** throw `AgentError` with an existing code. A new code must be added to `utils/agentError.js` AND `backend/shared/http/errors.mjs`, or `decideFailure` turns it into a 500.
-6. **Untrusted input:** fetched pages, files and tool output go through a bounded reader and into a user message marked as untrusted data, as `workspaceMessages` does. `readCapped` in `config/hosted.js` is private; if a second caller needs it, move it to `utils/` and export it from there rather than exporting it from a provider file.
+6. **Untrusted input:** fetched pages, files and tool output go through a bounded reader and into a user message marked as untrusted data, as `workspaceMessages` does. Import the bounded reader from `utils/readCapped.js`; do not re-export it from a provider file such as `config/hosted.js`.
 7. **Telemetry:** wrap every model call in `track(agent, provider, model, fn)`.
 8. **Tests first:** add a `*.test.mjs` beside the change (node:test, mocked `fetch`). Cover routing, the gates in step 3, limits, every error path and the untrusted-input path. Watch it fail before the fix.
 9. **Preview and UI:** the synthetic preview only allows some agents (`backend/gateway/scripts/workspace-preview.mjs:78`); add yours there to try it. Add a pill to `AGENTS` in `frontend/src/components/Chat.jsx:51` only if users should pick it.

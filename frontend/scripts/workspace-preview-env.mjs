@@ -10,14 +10,23 @@ export function previewPort(env = process.env) {
   return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : DEFAULT_PREVIEW_PORT;
 }
 
+// Storage is one-process-per-directory, so simultaneous previews on
+// different ports must not share a data directory. The default port keeps
+// the original directory name; any other port gets a `-<port>` suffix.
+export function previewDataDirName(port) {
+  return port === DEFAULT_PREVIEW_PORT ? "workspace-preview-data" : `workspace-preview-data-${port}`;
+}
+
 const SENSITIVE_ENV = /^(AWS_|GROQ_|GEMINI_|MISTRAL_|TAVILY_|OPENROUTER_|OPENCODE_ZEN_|REDIS_URL|NEXUS_MCP_|JWT_SECRET)/;
 
 // Clears inherited provider keys before any are loaded from the agent .env.
-// The dedicated OpenRouter chat key does not match the OPENROUTER_ prefix,
-// so it is cleared explicitly: only the value loaded from the file may
+// The dedicated chat keys (NEXUS_OPENROUTER_CHAT_KEY and
+// NEXUS_MISTRAL_CHAT_KEY) do not match the OPENROUTER_ / MISTRAL_ prefixes,
+// so they are cleared explicitly: only values loaded from the file may
 // survive. PREVIEW_PORT is deliberately not sensitive.
 export function scrubPreviewEnv(env = process.env) {
   delete env.NEXUS_OPENROUTER_CHAT_KEY;
+  delete env.NEXUS_MISTRAL_CHAT_KEY;
   for (const key of Object.keys(env)) {
     if (SENSITIVE_ENV.test(key)) delete env[key];
   }

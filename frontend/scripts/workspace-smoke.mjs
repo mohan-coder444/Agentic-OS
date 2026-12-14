@@ -1,8 +1,11 @@
 // Run only against the synthetic loopback preview, never a user's session.
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
+import { previewPort } from "./workspace-preview-env.mjs";
 
-const origin = "http://127.0.0.1:5174";
+// Same PREVIEW_PORT as the preview under test (default 5174), so the smoke
+// targets that instance — and its per-port data directory — not another one.
+const origin = `http://127.0.0.1:${previewPort()}`;
 const browser = await chromium.launch();
 const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
 page.setDefaultTimeout(8000);

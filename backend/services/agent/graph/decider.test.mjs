@@ -1,7 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { decideRoute } from "./router.js";
+import * as deciderModule from "./decider.js";
 import { summary } from "../config/ledger.js";
+
+const { classifyWithDecider } = deciderModule;
 
 const DECIDER_URL = "https://openrouter.ai/api/alpha/decisions";
 const KEY_ENV = { NEXUS_OPENROUTER_CHAT_KEY: "decider-secret" };
@@ -215,6 +218,11 @@ test("invalid Decider answers fall back with reason invalid", async (t) => {
     { answers: { route: { type: "choice", choice: "chat", confidence: -0.1 } } },
     { answers: { route: { type: "choice", choice: "chat" } } },
     { answers: { route: { type: "choice", choice: 7, confidence: 0.9 } } },
+    // Strict typed contract: only answers.route.choice is the chosen label.
+    { answers: { route: { type: "choice", value: "chat", confidence: 0.9 } } },
+    { answers: { route: { type: "choice", answer: "chat", confidence: 0.9 } } },
+    { answers: { route: { type: "choice", selected: "chat", confidence: 0.9 } } },
+    { answers: { route: { type: "choice", selected_choice: "chat", confidence: 0.9 } } },
   ];
   for (const bad of invalidBodies) {
     body = bad;
@@ -270,6 +278,70 @@ test("Decider fetch errors are sanitized in the ledger", async (t) => {
   assert.ok(!text.includes("boom with"));
   const s = summary();
   assert.ok(s.recent.some((e) => e.provider === "openrouter" && e.model === "perplexity/pplx-decider-v1.3:free" && !e.ok && e.error === "unavailable"));
+});
+
+test("live Decider usage reaches ledger tokens but not the public result", async (t) => {
+  let usage = { prompt_tokens: 184, completion_tokens: 1 };
+  mockFetch(t, () => Response.json({ ...decision("chat", 0.9), usage }));
+  const deciderTotals = () => summary().totals
+    .filter((row) => row.provider === "openrouter" && row.model === "perplexity/pplx-decider-v1.3:free")
+    .reduce((a, row) => ({ calls: a.calls + row.calls, inTok: a.inTok + row.inTok, outTok: a.outTok + row.outTok }), { calls: 0, inTok: 0, outTok: 0 });
+
+  const before = deciderTotals();
+  const d = await decideRoute({ prompt: "hi" }, { env: KEY_ENV, getGroq: () => null });
+  assert.deepEqual([d.route, d.routing.source], ["chat", "decider"]);
+  assert.equal(d.usage, undefined);
+  assert.deepEqual(Object.keys(d.routing).sort(), ["elapsedMs", "source"]);
+  const after = deciderTotals();
+  assert.deepEqual(
+    { calls: after.calls - before.calls, inTok: after.inTok - before.inTok, outTok: after.outTok - before.outTok },
+    { calls: 1, inTok: 184, outTok: 1 },
+  );
+
+  // The classifier's own public result strips usage too, and non-numeric
+  // usage values are sanitized instead of reaching the ledger.
+  usage = { input_tokens: "184", output_tokens: { evil: 1 } };
+  const beforeDirect = deciderTotals();
+  const direct = await classifyWithDecider("hi", { env: KEY_ENV });
+  assert.equal(direct.ok, true);
+  assert.equal(direct.usage, undefined);
+  assert.deepEqual(Object.keys(direct).sort(), ["confidence", "elapsedMs", "ok", "route"]);
+  const afterDirect = deciderTotals();
+  assert.deepEqual(
+    { calls: afterDirect.calls - beforeDirect.calls, inTok: afterDirect.inTok - beforeDirect.inTok, outTok: afterDirect.outTok - beforeDirect.outTok },
+    { calls: 1, inTok: 0, outTok: 0 },
+  );
+});
+
+test("decider module exposes only the canonical classifier", () => {
+  assert.equal(typeof deciderModule.classifyWithDecider, "function");
+  assert.equal(deciderModule.decideWithDecider, undefined);
+  assert.equal(deciderModule.classifyDecider, undefined);
+  assert.equal(deciderModule.default, undefined);
+});
+
+test("router uses the canonical classifyDecider dep, passing env only (no duplicate key)", async (t) => {
+  const calls = mockFetch(t, () => Response.json(decision("chat")));
+  const seen = [];
+  const env = { ...KEY_ENV };
+  const d = await decideRoute(
+    { prompt: "slides" },
+    {
+      env,
+      classifyDecider: async (prompt, opts) => {
+        seen.push({ prompt, opts });
+        return { ok: true, route: "ppt", confidence: 0.9 };
+      },
+      getGroq: () => null,
+    },
+  );
+  assert.deepEqual([d.route, d.routing.source], ["ppt", "decider"]);
+  assert.equal(calls.length, 0);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].prompt, "slides");
+  assert.equal(seen[0].opts.env, env);
+  assert.equal(Object.hasOwn(seen[0].opts, "key"), false, "key must not be passed alongside env");
+  assert.equal(seen[0].opts.timeoutMs, 1500);
 });
 
 test("Decider timeouts fall back to Laya with reason timeout", async (t) => {

@@ -32,7 +32,7 @@ export async function decideRoute(state, deps = {}) {
   const env = deps.env || process.env;
   const getGroq = deps.getGroq || defaultGetGroq;
   const classify = deps.classify || classifyWithLaya;
-  const classifyDecider = deps.classifyDecider || deps.decideWithDecider || deps.decider || classifyWithDecider;
+  const classifyDecider = deps.classifyDecider || classifyWithDecider;
   const start = Date.now();
   const done = (route, source, reason) => ({
     route,
@@ -53,11 +53,9 @@ export async function decideRoute(state, deps = {}) {
   if (!hardLocal) {
     const deciderOpts = {
       env,
-      key: typeof env.NEXUS_OPENROUTER_CHAT_KEY === "string" ? env.NEXUS_OPENROUTER_CHAT_KEY : undefined,
-      timeoutMs: deps.deciderTimeoutMs ?? deps.deciderTimeout ?? DECIDER_TIMEOUT_MS,
+      timeoutMs: deps.deciderTimeoutMs ?? DECIDER_TIMEOUT_MS,
     };
-    const fetchImpl = deps.fetchImpl || deps.fetch;
-    if (fetchImpl) deciderOpts.fetchImpl = fetchImpl;
+    if (deps.fetchImpl) deciderOpts.fetchImpl = deps.fetchImpl;
     let decider;
     try {
       decider = await classifyDecider(prompt, deciderOpts);

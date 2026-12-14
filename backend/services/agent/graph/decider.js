@@ -38,7 +38,7 @@ function validate(body) {
   const answer = body.answers?.route;
   if (!answer || typeof answer !== "object" || Array.isArray(answer)) throw safeError("invalid");
   if (answer.type !== "choice") throw safeError("invalid");
-  const choice = answer.choice ?? answer.value ?? answer.answer ?? answer.selected;
+  const choice = answer.choice;
   if (typeof choice !== "string" || !DECIDER_ROUTES.includes(choice)) throw safeError("invalid");
   const confidence = answer.confidence;
   if (typeof confidence !== "number" || !Number.isFinite(confidence) || confidence < 0 || confidence > 1) {
@@ -48,11 +48,18 @@ function validate(body) {
   return { route: choice, confidence };
 }
 
-export async function classifyWithDecider(prompt, { env = process.env, key, timeoutMs = DECIDER_TIMEOUT_MS, fetchImpl } = {}) {
+function safeUsage(usage) {
+  if (!usage || typeof usage !== "object" || Array.isArray(usage)) return undefined;
+  const count = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
+  return {
+    input_tokens: count(usage.input_tokens ?? usage.prompt_tokens),
+    output_tokens: count(usage.output_tokens ?? usage.completion_tokens),
+  };
+}
+
+export async function classifyWithDecider(prompt, { env = process.env, timeoutMs = DECIDER_TIMEOUT_MS, fetchImpl } = {}) {
   const start = Date.now();
-  const apiKey = typeof key === "string" && key.trim()
-    ? key.trim()
-    : typeof env?.NEXUS_OPENROUTER_CHAT_KEY === "string" ? env.NEXUS_OPENROUTER_CHAT_KEY.trim() : "";
+  const apiKey = typeof env?.NEXUS_OPENROUTER_CHAT_KEY === "string" ? env.NEXUS_OPENROUTER_CHAT_KEY.trim() : "";
   if (!apiKey) return { ok: false, reason: "unset", elapsedMs: 0 };
   if (typeof prompt !== "string" || !prompt.trim()) return { ok: false, reason: "empty", elapsedMs: 0 };
 
@@ -101,7 +108,9 @@ export async function classifyWithDecider(prompt, { env = process.env, key, time
       } catch {
         throw safeError("invalid");
       }
-      return validate(body);
+      // Usage rides along only so `track` can record token counts; the
+      // public result below picks explicit fields and strips it.
+      return { ...validate(body), usage: safeUsage(body.usage) };
     });
   } catch (e) {
     const reason = REASONS.has(e?.message) ? e.message : "unavailable";
@@ -111,7 +120,3 @@ export async function classifyWithDecider(prompt, { env = process.env, key, time
   }
   return { ok: true, route: result.route, confidence: result.confidence, elapsedMs: Date.now() - start };
 }
-
-export const decideWithDecider = classifyWithDecider;
-export const classifyDecider = classifyWithDecider;
-export default classifyWithDecider;

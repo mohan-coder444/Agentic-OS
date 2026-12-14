@@ -6,7 +6,7 @@ import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import express from "express";
 import { startExampleServer } from "./example-server.js";
-import { createMcpRouter, MAX_RESULT_CHARS, ATTACH_LABEL_MAX, ATTACH_TEXT_MAX, attachmentFor } from "./router.js";
+import { createMcpRouter, MAX_RESULT_CHARS, ATTACH_LABEL_MAX, ATTACH_TEXT_MAX, attachmentFor, requireUser, USER_ID_MAX } from "./router.js";
 import { parseRegistry } from "./registry.js";
 import { errorHandler } from "../../../shared/http/errorHandler.mjs";
 
@@ -462,4 +462,43 @@ test("an approval does not survive a reconnect to the same server", async () => 
   });
   assert.equal(r.status, 403);
   assert.equal(mcp.state.calls.length, before);
+});
+
+// ---- Fix round 2: gateway identity validation -------------------------------
+
+test("x-user-id must be a non-blank string of at most 200 characters", async () => {
+  assert.equal(USER_ID_MAX, 200);
+  for (const user of ["", "   ", "u".repeat(201)]) {
+    for (const path of ["/servers", "/servers/example/connect"]) {
+      const r = await api(path, { user, method: path === "/servers" ? "GET" : "POST" });
+      assert.equal(r.status, 401, `${JSON.stringify(user.slice(0, 10))} (${user.length}) on ${path}`);
+      assert.equal(r.body.code, "NOT_AUTHENTICATED");
+    }
+  }
+  const atLimit = await api("/servers", { user: "u".repeat(200) });
+  assert.equal(atLimit.status, 200);
+});
+
+test("requireUser rejects non-string identities and keeps the exact id", () => {
+  const run = (value) => {
+    const req = { headers: value === undefined ? {} : { "x-user-id": value } };
+    let status = 0;
+    let body = null;
+    let nexted = false;
+    const res = {
+      status(s) { status = s; return this; },
+      json(b) { body = b; return this; },
+    };
+    requireUser(req, res, () => { nexted = true; });
+    return { status, body, nexted, req };
+  };
+  for (const bad of [undefined, ["alice", "bob"], 42, null, {}]) {
+    const r = run(bad);
+    assert.equal(r.nexted, false, `rejects ${JSON.stringify(bad)}`);
+    assert.equal(r.status, 401);
+    assert.equal(r.body.code, "NOT_AUTHENTICATED");
+  }
+  const ok = run("alice");
+  assert.equal(ok.nexted, true);
+  assert.equal(ok.req.mcpUser, "alice");
 });

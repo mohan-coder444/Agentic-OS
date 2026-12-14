@@ -28,6 +28,20 @@ export const MAX_RESULT_CHARS = 20000;
 export const ATTACH_LABEL_MAX = 100;
 export const ATTACH_TEXT_MAX = 8000;
 const REVIEW_TTL_MS = 5 * 60 * 1000;
+// Same rule as userOf in projects/router.js (PROJECT_LIMITS.userId).
+export const USER_ID_MAX = 200;
+
+// The gateway sets x-user-id from the verified session. Anything that is not
+// one non-blank string within the limit (missing, repeated, blank, too long)
+// is refused, so it can never become a key for another user's connections.
+export function requireUser(req, res, next) {
+  const userId = req.headers?.["x-user-id"];
+  if (typeof userId !== "string" || !userId.trim() || userId.length > USER_ID_MAX) {
+    return fail(res, "NOT_AUTHENTICATED");
+  }
+  req.mcpUser = userId;
+  return next();
+}
 const MAX_PENDING_REVIEWS = 20;
 
 const serverParams = z.object({ id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,39}$/) });
@@ -198,12 +212,7 @@ export function createMcpRouter({ env = process.env, fetchImpl = fetch, now = ()
 
   const router = express.Router();
 
-  router.use((req, res, next) => {
-    const userId = req.headers["x-user-id"];
-    if (!userId) return fail(res, "NOT_AUTHENTICATED");
-    req.mcpUser = String(userId);
-    return next();
-  });
+  router.use(requireUser);
 
   const localOnly = () => String(env.LOCAL_ONLY_MODE || "").toLowerCase() === "true";
 

@@ -26,7 +26,10 @@ export function describeAgentError(err) {
   const resetIn = typeof data?.resetIn === "number" ? data.resetIn : null;
   const code = typeof data?.code === "string" ? data.code : null;
 
-  let text = message || (status ? FALLBACKS[status] : null) || err?.message || "Something went wrong.";
+  // A validation refusal names the actual problem in its issues; show that, not "Invalid input".
+  const issue = code === "INVALID_INPUT" && Array.isArray(data?.issues) && typeof data.issues[0]?.message === "string"
+    ? data.issues[0].message : null;
+  let text = issue || message || (status ? FALLBACKS[status] : null) || err?.message || "Something went wrong.";
   // The rate limiter's own text already ends "Try again in 42s."; appending
   // the wait again would print it twice. Only add it when the seconds are
   // not already in the sentence.

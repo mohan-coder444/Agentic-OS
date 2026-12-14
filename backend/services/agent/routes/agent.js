@@ -13,7 +13,7 @@ import { fail } from "../../../shared/http/errors.mjs";
 import { generateBodySchema, runBodySchema, vectorIngestSchema, vectorSearchSchema } from "../schemas.js";
 import { generateProject } from "../generation.js";
 import { checkAgentLimit } from "../config/agentLimits.js";
-import mcp from "../mcp/router.js";
+import mcp, { requireUser } from "../mcp/router.js";
 import projects from "../projects/router.js";
 
 // Identity comes only from the gateway, which verifies the session and sets
@@ -60,9 +60,9 @@ router.get("/models/chat", (req, res) => res.json({ chatModels: availableHostedM
 router.post("/run", validate({ body: runBodySchema }), runAgent);
 router.use("/mcp", mcp);
 router.use("/projects", projects);
-router.post("/generate-project", validate({ body: generateBodySchema }), async (req, res) => {
-  const user = await getUser(req);
-  if (!user) return fail(res, "NOT_AUTHENTICATED");
+// Same identity rule as the MCP and project routers: present, non-blank, at most 200 characters.
+router.post("/generate-project", requireUser, validate({ body: generateBodySchema }), async (req, res) => {
+  const user = { userId: req.headers["x-user-id"] };
   const controller = new AbortController();
   res.once("close", () => controller.abort());
   try {

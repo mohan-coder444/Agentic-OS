@@ -20,6 +20,7 @@ import { fail } from "../../../shared/http/errors.mjs";
 import { registryReader, tokenFor } from "./registry.js";
 import { McpConnection, McpError } from "./client.js";
 import { cleanText, normalizeTool, validateArguments } from "./toolSchema.js";
+import { isLocalOnly } from "../agents/workspace.js";
 
 export const MAX_RESULT_CHARS = 20000;
 // The workspace's attachment contract (frontend/src/workspace/skills.js
@@ -214,7 +215,7 @@ export function createMcpRouter({ env = process.env, fetchImpl = fetch, now = ()
 
   router.use(requireUser);
 
-  const localOnly = () => String(env.LOCAL_ONLY_MODE || "").toLowerCase() === "true";
+  const localOnly = () => isLocalOnly(env);
 
   function refuseLocalOnly(req, res, next) {
     if (localOnly()) {

@@ -8,7 +8,7 @@ import { imageAgent } from "../agents/image.agent.js";
 import { pdfRagAgent } from "../agents/pdf-rag.agent.js";
 import { imageAnalyzerAgent } from "../agents/image-analyzer.agent.js";
 import { localAgent } from "../agents/local.agent.js";
-import { localInference } from "../agents/workspace.js";
+import { isLocalOnly, localInference } from "../agents/workspace.js";
 import { AgentError } from "../utils/agentError.js";
 
 // Simple graph without LangGraph dependency (stub)
@@ -34,9 +34,15 @@ export function createGraph(deps) {
       const env = deps.env || process.env;
       const local = ["chat", "local", "coding"].includes(route) || !deps.agents[route] && route !== "search";
       // LOCAL_ONLY_MODE is a hard boundary; local preference only stops Auto.
-      const blocked = env.LOCAL_ONLY_MODE === "true" || localInference({}, env) && routing.source !== "explicit";
+      const blocked = isLocalOnly(env) || localInference({}, env) && routing.source !== "explicit";
       if (blocked && !local) {
         throw new AgentError("FORBIDDEN", "This agent needs external services. Choose Chat, Local or Coding for local inference.");
+      }
+      // A deliberate PDF, slide or image pick can't use selected skills or tool
+      // results, so say so instead of quietly dropping them. Uploads and Auto proceed without them.
+      const typed = ["pdf", "ppt", "image", "image_gen"].includes(route) && routing.source === "explicit";
+      if (typed && state.workspaceContext) {
+        throw new AgentError("INVALID_INPUT", "PDF, slide and image agents can't use selected skills or a tool result. Clear them, or choose Chat, Local or Coding.");
       }
       // Selected text stays with local inference; network agents get the request only.
       const { workspaceContext, ...external } = state;

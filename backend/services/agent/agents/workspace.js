@@ -1,7 +1,12 @@
+// One reading of LOCAL_ONLY_MODE for routing, agents, graph and MCP.
+export function isLocalOnly(env = process.env) {
+  return String(env.LOCAL_ONLY_MODE ?? "").trim().toLowerCase() === "true";
+}
+
 // Selected context and LOCAL_ONLY_MODE always stay local. NEXUS_PREFER_LOCAL
 // is only a default: an explicit hosted choice (`hostedChoice`) overrides it.
 export function localInference(state, env = process.env, { hostedChoice = false } = {}) {
-  if (state.workspaceContext || env.LOCAL_ONLY_MODE === "true") return true;
+  if (state.workspaceContext || isLocalOnly(env)) return true;
   return env.NEXUS_PREFER_LOCAL === "true" && !hostedChoice;
 }
 

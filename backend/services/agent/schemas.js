@@ -86,6 +86,14 @@ export const runBodySchema = z
     retry: z.boolean().optional().default(false),
   })
   .superRefine((body, ctx) => {
+    // Refused here, before the prompt is stored, rather than dropping the context.
+    if (body.workspaceContext && ["pdf", "ppt", "image", "image_gen"].includes(body.agent)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["workspaceContext"],
+        message: "PDF, slide and image agents can't use selected skills or a tool result. Clear them, or choose Chat, Local or Coding.",
+      });
+    }
     if (body.agent === "image-analyzer" && !body.fileName) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,

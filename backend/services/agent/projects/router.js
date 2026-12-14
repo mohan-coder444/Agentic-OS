@@ -158,6 +158,9 @@ export function createProjectsRouter({ dataDir } = {}) {
     res.status(201).json({ record });
   });
 
+  // No revision check: records belong to the project, not to a definition
+  // revision, and removing one can't conflict with a schema change. Adding
+  // checks the revision because values are validated against that definition.
   router.delete("/:id/records/:recordId", async (req, res) => {
     if (!ID_PATTERN.test(req.params.id)) throw notFound();
     let found = false;

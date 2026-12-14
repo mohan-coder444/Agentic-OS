@@ -59,6 +59,15 @@ test("a typed 503 is retryable and keeps the server's message", () => {
   assert.equal(out.stored, true);
 });
 
+test("a validation refusal shows the specific issue instead of 'Invalid input'", () => {
+  const out = describeAgentError(fromServer(400, {
+    message: "Invalid input", code: "INVALID_INPUT", retryable: false,
+    issues: [{ path: "workspaceContext", message: "PDF, slide and image agents can't use selected skills or a tool result." }],
+  }));
+  assert.equal(out.text, "PDF, slide and image agents can't use selected skills or a tool result.");
+  assert.equal(out.stored, false);
+});
+
 test("a 400 is not retryable and stored nothing", () => {
   const out = describeAgentError(fromServer(400, {
     message: "Invalid input",

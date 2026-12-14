@@ -25,18 +25,23 @@ function Switch({ checked, onChange, label }) {
       aria-label={label}
       title={label}
       onClick={() => onChange(!checked)}
-      className={cx(
-        "relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors duration-150",
-        checked ? "border-brass-line bg-brass" : "border-line-strong bg-surface3"
-      )}
+      className="relative inline-flex min-h-6 shrink-0 items-center justify-center py-0.5"
     >
       <span
         aria-hidden="true"
         className={cx(
-          "inline-block h-3.5 w-3.5 rounded-full shadow-sm transition-transform duration-150",
-          checked ? "translate-x-[18px] bg-brass-ink" : "translate-x-[2px] bg-muted"
+          "inline-flex h-5 w-9 items-center rounded-full border transition-colors duration-150",
+          checked ? "border-brass-line bg-brass" : "border-line-strong bg-surface3"
         )}
-      />
+      >
+        <span
+          aria-hidden="true"
+          className={cx(
+            "inline-block h-3.5 w-3.5 rounded-full shadow-sm transition-transform duration-150",
+            checked ? "translate-x-[18px] bg-brass-ink" : "translate-x-[2px] bg-muted"
+          )}
+        />
+      </span>
     </button>
   );
 }
@@ -243,14 +248,14 @@ export function SkillsPanel({ className }) {
 
   return (
     <div className={cx("mx-auto w-full max-w-thread space-y-5 px-4 py-6 sm:px-6", className)}>
-      <header className="space-y-1.5">
-        <h2 className="font-display text-[30px] leading-none tracking-[-0.01em] text-ink">Skills</h2>
+      <div className="space-y-1.5">
+        <h1 className="font-display text-[30px] leading-none tracking-[-0.01em] text-ink">Skills</h1>
         <p id={helpId} className="max-w-prose text-[13px] leading-relaxed text-muted">
           Skills are saved instructions. Turn one on here, then choose it from <strong className="font-medium text-ink">Skills</strong> above
           the message box in Chat or Build. You can use up to {LIMITS.selected} at once. Only the instruction text is
           sent with your request. Scripts and linked files are never run or opened.
         </p>
-      </header>
+      </div>
 
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
         <div className="relative min-w-0 flex-1">

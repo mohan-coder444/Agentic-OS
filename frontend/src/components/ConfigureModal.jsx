@@ -1,4 +1,4 @@
-import { HiOutlineClipboardDocument, HiOutlineSparkles } from "react-icons/hi2";
+import { HiOutlineCheckBadge, HiOutlineClipboardDocument } from "react-icons/hi2";
 import Modal from "../ui/Modal";
 import { Badge, Button, Input, Select, cx } from "../ui/primitives";
 import { useToast } from "../ui/toast";
@@ -122,7 +122,7 @@ export default function ConfigureModal({
               <span className="text-[9.5px] uppercase tracking-[0.12em] text-subtle">
                 Ollama flags
               </span>
-              <Button size="xs" variant="accentSoft" icon={HiOutlineSparkles} onClick={applyRecommended}>
+              <Button size="xs" variant="accentSoft" icon={HiOutlineCheckBadge} onClick={applyRecommended}>
                 Apply recommended
               </Button>
             </div>

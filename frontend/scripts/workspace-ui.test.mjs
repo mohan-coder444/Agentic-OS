@@ -81,7 +81,8 @@ test("useWorkspace outside a provider is inert", () => {
 test("SkillsPanel renders a labelled search, built-ins and the import control", () => {
   const { createElement: h, SkillsPanel } = mod;
   const html = render(h(SkillsPanel));
-  assert.match(html, /<h2[^>]*>Skills<\/h2>/);
+  // The Skills tab is its own screen, so its title is the page's level-1 heading.
+  assert.match(html, /<h1[^>]*>Skills<\/h1>/);
   assert.match(html, /type="search"/);
   assert.match(html, /aria-label="Search skills"/);
   assert.match(html, /Concise answers/);

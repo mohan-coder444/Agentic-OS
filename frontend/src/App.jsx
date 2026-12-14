@@ -1,6 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { useSelector, useDispatch } from "react-redux";
-import { GoogleAuthProvider, signInWithPopup } from "firebase/auth";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   HiOutlineArrowRightStartOnRectangle,
@@ -10,12 +9,14 @@ import {
   HiOutlineBookOpen,
   HiOutlinePuzzlePiece,
 } from "react-icons/hi2";
-import { auth } from "./firebase";
 import api from "./axios";
 import { setUserData, clearUserData } from "./slices/userSlice";
-import Chat from "./components/Chat";
-import Cookbook from "./components/Cookbook";
-import McpHub from "./components/McpHub";
+
+// Split by screen: the sign-in page does not need the workspace, and the
+// workspace does not need Firebase until someone signs in on the web.
+const Chat = lazy(() => import("./components/Chat"));
+const Cookbook = lazy(() => import("./components/Cookbook"));
+const McpHub = lazy(() => import("./components/McpHub"));
 import { WorkspaceProvider, SkillsPanel, useWorkspace } from "./workspace";
 import ErrorBoundary from "./components/ErrorBoundary";
 import AuthScreen from "./components/AuthScreen";
@@ -196,6 +197,10 @@ function App() {
         idToken = result.idToken;
         setLoginPhase("finishing");
       } else {
+        const [{ GoogleAuthProvider, signInWithPopup }, { auth }] = await Promise.all([
+          import("firebase/auth"),
+          import("./firebase"),
+        ]);
         const result = await signInWithPopup(auth, new GoogleAuthProvider());
         idToken = await result.user.getIdToken();
       }
@@ -309,17 +314,12 @@ function App() {
 
         <div className="flex-1" />
 
-        <span className="hidden items-center gap-2 rounded-full border border-line bg-surface px-2.5 py-1 text-[11px] text-muted lg:inline-flex">
-          <span className="font-medium text-ink">Nexus</span>
-          <span className="h-2.5 w-px bg-line-strong" aria-hidden="true" />
-          <span className="mono text-[10.5px]">5 services</span>
-        </span>
-
         <ThemeToggle />
         <IdentityMenu user={user} onLogout={handleLogout} />
       </header>
 
       <div className="relative z-10 min-h-0 flex-1">
+        <Suspense fallback={<div className="flex h-full flex-col gap-2 p-4" aria-busy="true"><Skeleton className="h-4 w-40" /><Skeleton className="h-16 w-full" /></div>}>
         <div hidden={tab !== "chat"} className="h-full">
           <ErrorBoundary name="Chat">
             <Chat
@@ -329,11 +329,17 @@ function App() {
             />
           </ErrorBoundary>
         </div>
-        <ErrorBoundary key={tab} name={TABS.find((item) => item.value === tab)?.label}>
-          {tab === "cookbook" && <Cookbook />}
-          {tab === "skills" && <SkillsPanel className="h-full overflow-y-auto" />}
-          {tab === "mcp" && <Connections />}
-        </ErrorBoundary>
+        {tab !== "chat" && (
+          // Chat renders its own <main>; the other tabs get one here so each screen has a single main landmark.
+          <main className="h-full">
+            <ErrorBoundary key={tab} name={TABS.find((item) => item.value === tab)?.label}>
+              {tab === "cookbook" && <Cookbook />}
+              {tab === "skills" && <SkillsPanel className="h-full overflow-y-auto" />}
+              {tab === "mcp" && <Connections />}
+            </ErrorBoundary>
+          </main>
+        )}
+        </Suspense>
       </div>
     </div>
     </WorkspaceProvider>

@@ -3,8 +3,8 @@ import {
   HiOutlineArrowDownTray,
   HiOutlineArrowPath,
   HiOutlineCheckCircle,
+  HiOutlineCpuChip,
   HiOutlinePlus,
-  HiOutlineSparkles,
   HiOutlineStop,
   HiOutlineTrash,
   HiOutlineXCircle,
@@ -353,6 +353,7 @@ export default function DataApps({ workspaceContext, contextBar }) {
 
   return (
     <section aria-label="Data apps" data-testid="data-apps" className="flex h-full min-h-0 flex-col bg-bg">
+      <h1 className="sr-only">Data apps</h1>
       {/* project bar */}
       <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-3 py-2 sm:px-4">
         <label htmlFor="data-app-project" className="sr-only">
@@ -368,7 +369,9 @@ export default function DataApps({ workspaceContext, contextBar }) {
           <option value="">{listLoading ? "Loading projects…" : "New data app (unsaved)"}</option>
           {list.map((item) => (
             <option key={item.id} value={item.id}>
+              {/* Two projects can share a title; the short id keeps the options distinguishable. */}
               {item.title} · r{item.revision}
+              {list.some((other) => other.id !== item.id && other.title === item.title) ? ` · ${item.id.slice(-4)}` : ""}
             </option>
           ))}
         </Select>
@@ -438,7 +441,7 @@ export default function DataApps({ workspaceContext, contextBar }) {
                   type="submit"
                   size="sm"
                   variant="accentSoft"
-                  icon={HiOutlineSparkles}
+                  icon={HiOutlineCpuChip}
                   disabled={!prompt.trim() || saving || opening}
                 >
                   Generate draft

@@ -5,6 +5,7 @@ import {
   HiOutlineArrowDownTray,
   HiOutlineArrowRightStartOnRectangle,
   HiOutlineArrowUp,
+  HiOutlineArrowsRightLeft,
   HiOutlineChatBubbleLeftRight,
   HiOutlineChevronDown,
   HiOutlineCodeBracket,
@@ -13,12 +14,10 @@ import {
   HiOutlineDocumentText,
   HiOutlineEllipsisHorizontal,
   HiOutlineGlobeAlt,
-  HiOutlineMicrophone,
   HiOutlinePaperClip,
   HiOutlinePhoto,
   HiOutlinePlus,
   HiOutlinePresentationChartBar,
-  HiOutlineSparkles,
   HiOutlineTrash,
   HiOutlineXMark,
 } from "react-icons/hi2";
@@ -50,7 +49,7 @@ import {
 } from "../slices/chatSlice";
 
 const AGENTS = [
-  { id: "auto", label: "Auto", icon: HiOutlineSparkles },
+  { id: "auto", label: "Auto", icon: HiOutlineArrowsRightLeft },
   { id: "chat", label: "Chat", icon: HiOutlineChatBubbleLeftRight },
   { id: "local", label: "Local", icon: HiOutlineCpuChip },
   { id: "search", label: "Search", icon: HiOutlineGlobeAlt },
@@ -115,6 +114,7 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
   const [chatModels, setChatModels] = useState([]);
   const [selectedChatModel, setSelectedChatModel] = useState("default");
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [conversationsError, setConversationsError] = useState(false);
 
   const fileInputRef = useRef(null);
   const textareaRef = useRef(null);
@@ -191,19 +191,26 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
   useEffect(() => setModelMenuOpen(false), [selectedAgent]);
 
   // Load conversations on mount.
-  useEffect(() => {
+  const loadConversations = () => {
     api
       .get("/chat/conversations")
-      .then((r) => dispatch(setConversations(r.data.conversations)))
-      .catch(() => {});
-  }, [dispatch]);
+      .then((r) => {
+        setConversationsError(false);
+        dispatch(setConversations(r.data.conversations));
+      })
+      .catch(() => setConversationsError(true));
+  };
+
+  useEffect(() => {
+    loadConversations();
+  }, [dispatch]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Load build sessions on mount — same pattern as conversations.
   useEffect(() => {
     api
       .get("/chat/builds")
       .then((r) => dispatch(setBuilds(r.data.builds || [])))
-      .catch(() => {});
+      .catch((e) => console.warn("builds failed to load:", e?.response?.status || e?.message));
   }, [dispatch]);
 
   // Load messages when active changes.
@@ -212,7 +219,7 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
     api
       .get(`/chat/conversations/${activeId}/messages`)
       .then((r) => dispatch(setMessages({ conversationId: activeId, messages: r.data.messages })))
-      .catch(() => {});
+      .catch((e) => console.warn("messages failed to load:", e?.response?.status || e?.message));
   }, [activeId, messages, dispatch]);
 
   // Auto-grow the composer up to a ceiling; scroll the thread to the latest turn.
@@ -522,6 +529,11 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
   };
 
   const isChats = view === "chats";
+  // Several untitled threads would all be announced as "New chat"; number them for screen readers.
+  const untitledNames = new Map();
+  conversations.forEach((c) => {
+    if (!c.title || c.title === "New chat") untitledNames.set(c._id, `New chat ${untitledNames.size + 1}`);
+  });
   const chatMenu = selectedAgent === "chat" && chatModels.length > 0;
   const localMenu = selectedAgent === "local" && localModels.length > 0;
   const modelLabel =
@@ -616,22 +628,37 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
             <>
               <SideLabel text="Recent" count={conversations.length} />
               {conversations.length === 0 ? (
-                <p className="px-2.5 pb-2 pt-1 text-[11.5px] leading-relaxed text-subtle">
-                  No conversations yet. Start one above.
-                </p>
+                conversationsError ? (
+                  <>
+                    <div role="alert" className="mx-1 mb-2 rounded-lg border border-[color:var(--danger-line)] bg-[color:var(--danger-soft)] px-2.5 py-2">
+                      <p className="text-[12px] font-medium leading-snug text-ink">Couldn't load conversations.</p>
+                      <p className="mt-0.5 text-[11.5px] leading-snug text-muted">
+                        The chat service didn't answer. New messages still work.
+                      </p>
+                      <Button size="sm" variant="secondary" className="mt-2" onClick={loadConversations}>
+                        Try again
+                      </Button>
+                    </div>
+                  </>
+                ) : (
+                  <p className="px-2.5 pb-2 pt-1 text-[11.5px] leading-relaxed text-subtle">
+                    No conversations yet. Start one above.
+                  </p>
+                )
               ) : (
                 conversations.map((c) => (
                   <SideRow
                     key={c._id}
                     icon={HiOutlineChatBubbleLeftRight}
                     title={c.title || "New chat"}
+                    accessibleTitle={untitledNames.get(c._id)}
                     active={activeId === c._id}
                     onActivate={() => {
                       dispatch(setActiveId(c._id));
                       onSidebarOpenChange?.(false);
                     }}
                     onDelete={(event) => handleDeleteConversation(event, c)}
-                    deleteLabel={`Delete conversation: ${c.title || "New chat"}`}
+                    deleteLabel={`Delete conversation: ${untitledNames.get(c._id) || c.title}`}
                   />
                 ))
               )}
@@ -712,6 +739,10 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
                   <Dot tone={sending ? "warn" : "ok"} />
                   <span className="mono">{selectedAgent === "auto" ? "auto routing" : selectedAgent}</span>
                 </span>
+                {/* The dot only changes colour; say the same thing to screen readers. */}
+                <span className="sr-only" role="status" aria-live="polite">
+                  {sending ? "Nexus is answering" : ""}
+                </span>
                 <span className="hidden items-center rounded-md border border-line bg-surface px-2 py-[3px] text-[10.5px] text-muted md:inline-flex">
                   <span className="mono">20-turn memory</span>
                 </span>
@@ -742,9 +773,11 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
                     <Mark size={38} />
                     <h2 className="font-display text-[30px] leading-none text-ink">Nothing open yet</h2>
                     <p className="text-[13px] leading-relaxed text-muted">
-                      Pick a thread in the sidebar, or start a fresh one.
+                      <span className="hidden lg:inline">Pick a conversation in the sidebar, or start a fresh one.</span>
+                      <span className="lg:hidden">Open your conversations from the menu, or start a fresh one.</span>
                     </p>
-                    <Button variant="primary" icon={HiOutlinePlus} className="mt-1" onClick={handleNewChat}>
+                    {/* The sidebar already has New chat on wide screens; keep one primary action there. */}
+                    <Button variant="primary" icon={HiOutlinePlus} className="mt-1 lg:hidden" onClick={handleNewChat}>
                       New chat
                     </Button>
                   </div>
@@ -942,14 +975,6 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
                     <IconButton label="Attach a PDF or image" size="md" onClick={() => fileInputRef.current?.click()}>
                       <HiOutlinePaperClip className="h-4 w-4" />
                     </IconButton>
-                    <IconButton
-                      label="Voice input"
-                      size="md"
-                      onClick={() => toast.info("Voice input isn't available yet", "Type your prompt for now.")}
-                    >
-                      <HiOutlineMicrophone className="h-4 w-4" />
-                    </IconButton>
-
                     <div className="flex-1" />
 
                     <div className="relative" ref={modelMenuRef}>
@@ -959,6 +984,7 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
                         onClick={() => setModelMenuOpen((value) => !value)}
                         aria-haspopup="true"
                         aria-expanded={modelMenuOpen}
+                        aria-controls={modelMenuOpen ? "chat-model-menu" : undefined}
                         aria-label={`Model: ${modelLabel}`}
                         title={
                           selectedAgent === "local"
@@ -969,7 +995,7 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
                         }
                         className="inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-[7px] border border-line bg-surface2 px-2 text-[10.5px] text-muted transition-colors hover:border-line-strong hover:text-ink disabled:cursor-default disabled:hover:border-line disabled:hover:text-muted"
                       >
-                        <HiOutlineSparkles className="h-3 w-3 text-brass" aria-hidden="true" />
+                        <HiOutlineCpuChip className="h-3 w-3 text-brass" aria-hidden="true" />
                         <span className="mono max-w-[150px] truncate">{modelLabel}</span>
                         {(chatMenu || localMenu) && (
                           <HiOutlineChevronDown className="h-2.5 w-2.5" aria-hidden="true" />
@@ -977,8 +1003,13 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
                       </button>
 
                       {modelMenuOpen && (chatMenu || localMenu) && (
-                        <div className="absolute bottom-[calc(100%+6px)] right-0 z-30 w-60 overflow-hidden rounded-xl border border-line bg-elev p-1 shadow-float">
-                          <p className="px-2.5 py-1.5 text-[9.5px] uppercase tracking-[0.12em] text-subtle">
+                        <div
+                          id="chat-model-menu"
+                          role="group"
+                          aria-labelledby="chat-model-menu-label"
+                          className="absolute bottom-[calc(100%+6px)] right-0 z-30 w-60 overflow-hidden rounded-xl border border-line bg-elev p-1 shadow-float"
+                        >
+                          <p id="chat-model-menu-label" className="px-2.5 py-1.5 text-[11px] font-medium text-subtle">
                             {chatMenu ? "Chat models" : "Local models"}
                           </p>
                           {menuOptions.map((m) => {
@@ -1031,12 +1062,12 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
                     ↵
                   </kbd>
                   send
-                  <span className="opacity-50">·</span>
+                  <span aria-hidden="true">·</span>
                   <kbd className="mono rounded border border-line border-b-2 bg-surface px-1 text-[9.5px] text-muted">
                     ⇧↵
                   </kbd>
                   newline
-                  <span className="opacity-50">·</span>
+                  <span aria-hidden="true">·</span>
                   messages stay in this workspace
                 </p>
               </div>
@@ -1057,40 +1088,39 @@ function SideLabel({ text, count, className }) {
   );
 }
 
-function SideRow({ icon: Icon, title, active, onActivate, onDelete, deleteLabel }) {
+function SideRow({ icon: Icon, title, accessibleTitle, active, onActivate, onDelete, deleteLabel }) {
   return (
     <div
-      role="button"
-      tabIndex={0}
-      onClick={onActivate}
-      onKeyDown={(event) => {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          onActivate();
-        }
-      }}
       className={cx(
-        "group relative flex h-[38px] cursor-pointer select-none items-center gap-2.5 rounded-lg px-2.5 transition-colors duration-150",
+        "group relative flex h-[38px] items-center rounded-lg transition-colors duration-150",
         active
           ? "bg-brass-soft text-ink shadow-[inset_2px_0_0_var(--accent)]"
           : "text-muted hover:bg-surface2 hover:text-ink"
       )}
     >
-      <span
-        className={cx(
-          "grid h-[22px] w-[22px] shrink-0 place-items-center rounded-md transition-colors duration-150",
-          active ? "bg-brass text-brass-ink" : "bg-surface2 text-subtle"
-        )}
+      <button
+        type="button"
+        onClick={onActivate}
+        className="flex h-full min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2.5 text-left"
+        aria-current={active ? "true" : undefined}
+        aria-label={accessibleTitle}
       >
-        <Icon className="h-3 w-3" aria-hidden="true" />
-      </span>
-      <span className="min-w-0 flex-1 truncate text-[13px]">{title}</span>
+        <span
+          className={cx(
+            "grid h-[22px] w-[22px] shrink-0 place-items-center rounded-md transition-colors duration-150",
+            active ? "bg-brass text-brass-ink" : "bg-surface2 text-subtle"
+          )}
+        >
+          <Icon className="h-3 w-3" aria-hidden="true" />
+        </span>
+        <span className="min-w-0 flex-1 truncate text-[13px]">{title}</span>
+      </button>
       <button
         type="button"
         onClick={onDelete}
         aria-label={deleteLabel}
         title="Delete"
-        className="grid h-[22px] w-[22px] shrink-0 place-items-center rounded-md text-subtle opacity-0 transition-[opacity,background-color,color] duration-150 hover:bg-surface3 hover:text-danger focus:opacity-100 group-hover:opacity-100"
+        className="mr-1.5 grid h-6 w-6 shrink-0 place-items-center rounded-md text-subtle opacity-0 transition-[opacity,background-color,color] duration-150 hover:bg-surface3 hover:text-danger focus-visible:opacity-100 group-focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100"
       >
         <HiOutlineTrash className="h-3 w-3" />
       </button>

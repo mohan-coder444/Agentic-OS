@@ -302,7 +302,7 @@ export default function McpHub({ onAttach }) {
     <section aria-label="MCP tools" className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center gap-2">
         <HiOutlinePuzzlePiece className="h-4 w-4 text-brass" aria-hidden="true" />
-        <h2 className="text-[14px] font-medium text-ink">MCP tools</h2>
+        <h1 className="text-[14px] font-medium text-ink">MCP tools</h1>
         <span className="flex-1" />
         <Button size="sm" variant="ghost" icon={HiOutlineArrowPath} onClick={load} disabled={loading}>
           Refresh

@@ -72,8 +72,14 @@ button {
   transition: filter 120ms ease, transform 60ms ease;
 }
 
-button:hover:not(:disabled) {
+button:hover:not(:disabled),
+button:focus-visible:not(:disabled) {
   filter: brightness(1.06);
+}
+
+button:focus-visible:not(:disabled) {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
 }
 
 button:active:not(:disabled) {

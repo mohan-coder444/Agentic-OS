@@ -408,7 +408,7 @@ export default function BuildView() {
     return (
       <div className="flex h-full min-h-0 flex-col bg-bg">
         <div className="flex items-center gap-3 border-b border-line px-4 py-2 text-[13px]">
-          <button type="button" className="font-medium text-muted hover:text-ink" onClick={() => setDataOpen(false)}>Back to Website</button>
+          <button type="button" className="inline-flex h-7 items-center font-medium text-muted hover:text-ink" onClick={() => setDataOpen(false)}>Back to Website</button>
           <span className="text-subtle">/</span>
           <strong>Data app</strong>
         </div>

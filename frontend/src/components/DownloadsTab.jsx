@@ -213,7 +213,7 @@ export default function DownloadsTab({
                     <div className="h-1.5 overflow-hidden rounded-full bg-surface2">
                       <div
                         className={cx(
-                          "h-full rounded-full transition-all duration-300",
+                          "h-full rounded-full transition-[width] duration-300",
                           j.status === "done" ? "bg-ok" : "bg-brass"
                         )}
                         style={{ width: `${p}%` }}

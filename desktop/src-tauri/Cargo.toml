@@ -16,15 +16,17 @@ getrandom = "0.3"
 rfd = { version = "0.15", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 socket2 = "0.6"
 # custom-protocol is what the Tauri CLI enables for production builds: no
 # devUrl, no dev CSP. It is always on so every build behaves the same.
 tauri = { version = "2.11", features = ["custom-protocol"] }
-tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 url = "2"
 
 [build-dependencies]
 serde_json = "1"
+sha2 = "0.10"
 tauri-build = "2"
 
 [target.'cfg(windows)'.dependencies]

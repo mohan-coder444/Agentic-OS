@@ -4,8 +4,11 @@
 // A release build refuses a dist that the build guard rejects, so a direct
 // `cargo build --release` cannot ship an app that renders but can never sign
 // in. A debug build embeds whatever is there, including nothing, so the
-// server tests can run before the frontend is built.
+// server tests can run before the frontend is built. Every build also
+// exports the reviewed attendance templates through Node (export_reviewed
+// below), so Node is required for debug builds too.
 
+use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -22,6 +25,26 @@ fn main() {
     println!(
         "cargo:rerun-if-changed={}",
         desktop.join("build-guard.js").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        desktop.join("attendance").join("template.mjs").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        desktop
+            .join("attendance")
+            .join("export-reviewed.mjs")
+            .display()
+    );
+
+    // Export the three reviewed attendance sources from RC3's template.mjs
+    // into OUT_DIR and refuse any byte drift. Runs for every profile (unlike
+    // the release-only frontend guard below): the sources are embedded by
+    // include_str!, so a silently changed template must never compile.
+    export_reviewed(
+        &desktop,
+        &PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("attendance"),
     );
 
     if std::env::var("PROFILE").as_deref() == Ok("release") {
@@ -142,6 +165,50 @@ fn distance_to_segment(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
     ((p.0 - a.0 - t * dx).powi(2) + (p.1 - a.1 - t * dy).powi(2)).sqrt()
+}
+
+// The reviewed sources, by their RC3 SHA-256. These are the same constants
+// pinned in desktop/attendance/template.mjs and project.test.mjs.
+const REVIEWED: &[(&str, &str)] = &[
+    (
+        "base.mjs",
+        "d2adfe2530993e02827655b528226ca2c21e0302eba920cb3fe4fc55797c375a",
+    ),
+    (
+        "absent.mjs",
+        "03d1efa8f79934a54bd9877283754febb232ff0e8d0084bd376102fc518a608c",
+    ),
+    (
+        "present.mjs",
+        "dae86c1c53ff0baf93787246cbff47d5888c4790352b39e12d0d6494d305be03",
+    ),
+];
+
+fn export_reviewed(desktop: &Path, out_dir: &Path) {
+    let exporter = desktop.join("attendance").join("export-reviewed.mjs");
+    let output = Command::new("node")
+        .arg(&exporter)
+        .arg(out_dir)
+        .output()
+        .unwrap_or_else(|error| panic!("exporting reviewed templates needs node: {error}"));
+    if !output.status.success() {
+        panic!(
+            "exporting reviewed attendance templates failed\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    for (name, expected) in REVIEWED {
+        let path = out_dir.join(name);
+        let bytes = std::fs::read(&path)
+            .unwrap_or_else(|error| panic!("reading exported {}: {error}", path.display()));
+        let actual: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if actual != *expected {
+            panic!("reviewed attendance template {name} changed: sha256 {actual} != {expected}");
+        }
+    }
 }
 
 fn guard(desktop: &Path, dist: &Path) {

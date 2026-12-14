@@ -1,4 +1,4 @@
-// The main window and the four Task 2 commands.
+// The main window and the bridge commands (Tasks 2 and 3).
 //
 // The window loads the app from the loopback server. Every command requires
 // the lease of the exact top-level app document (see policy.rs); the Tauri
@@ -20,6 +20,7 @@ use nexus_desktop::policy::{
 };
 use nexus_desktop::server::Server;
 use nexus_desktop::services::{Compose, Health, Outcome, Settings, start_services, stop_services};
+use nexus_desktop::signin::SignIn;
 
 const DENIED: &str = "The desktop bridge is not available in this window.";
 const SHUTDOWN_BOUND: Duration = Duration::from_secs(3);
@@ -31,6 +32,7 @@ pub struct Shell {
     settings: Settings,
     health: Health,
     compose: Compose,
+    sign_in: SignIn,
 }
 
 fn check(webview: &tauri::Webview, shell: &Shell, secret: &str) -> Result<WindowLease, String> {
@@ -125,8 +127,38 @@ async fn nexus_pick_project_folder(
     Ok(outcome)
 }
 
+#[tauri::command]
+async fn nexus_sign_in(
+    webview: tauri::Webview,
+    shell: tauri::State<'_, Shell>,
+    lease: String,
+) -> Result<Value, String> {
+    // RC3 answered a caller that was not the app document (or a missing
+    // handoff) with this object rather than a rejection: the renderer's
+    // generic "sign-in unavailable" path, and never a token.
+    let held = match check(&webview, &shell, &lease) {
+        Ok(held) => held,
+        Err(_) => return Ok(json!({ "ok": false, "code": "unavailable" })),
+    };
+    let outcome = shell.sign_in.start(held).await;
+    serde_json::to_value(outcome).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn nexus_sign_in_cancel(
+    webview: tauri::Webview,
+    shell: tauri::State<'_, Shell>,
+    lease: String,
+) -> Result<Value, String> {
+    let held = match check(&webview, &shell, &lease) {
+        Ok(held) => held,
+        Err(_) => return Ok(json!({ "ok": false, "code": "unavailable" })),
+    };
+    Ok(json!({ "ok": shell.sign_in.cancel(&held) }))
+}
+
 /// Runs the app until its window closes, then stops the server.
-pub fn run(context: tauri::Context, server: Server) {
+pub fn run(context: tauri::Context, server: Server, sign_in: SignIn) {
     let mut server = Some(server);
     let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
@@ -135,8 +167,10 @@ pub fn run(context: tauri::Context, server: Server) {
             nexus_start_services,
             nexus_stop_services,
             nexus_pick_project_folder,
+            nexus_sign_in,
+            nexus_sign_in_cancel,
         ])
-        .setup(|app| {
+        .setup(move |app| {
             let profile = Profile::resolve(app)?;
             let leases = Leases::default();
             app.manage(Shell {
@@ -144,8 +178,9 @@ pub fn run(context: tauri::Context, server: Server) {
                 settings: Settings::new(&profile.settings),
                 health: Health::gateway(),
                 compose: Compose::docker(),
+                sign_in: sign_in.clone(),
             });
-            create_main(app, leases, profile.webview)?;
+            create_main(app, leases, profile.webview, sign_in)?;
             Ok(())
         })
         .build(context);
@@ -208,9 +243,15 @@ impl Profile {
     }
 }
 
-fn create_main(app: &tauri::App, leases: Leases, data: Option<PathBuf>) -> tauri::Result<()> {
+fn create_main(
+    app: &tauri::App,
+    leases: Leases,
+    data: Option<PathBuf>,
+    sign_in: SignIn,
+) -> tauri::Result<()> {
     let url = APP_DOCUMENT.parse().expect("APP_DOCUMENT is a URL");
     let page = leases.clone();
+    let page_sign_in = sign_in.clone();
     let mut builder = WebviewWindowBuilder::new(app, MAIN, WebviewUrl::External(url))
         .title("Nexus AI")
         .inner_size(1440.0, 900.0)
@@ -225,7 +266,13 @@ fn create_main(app: &tauri::App, leases: Leases, data: Option<PathBuf>) -> tauri
         // then voids the lease before the new document's first script runs.
         .on_navigation(|url| is_allowed_navigation(url.as_str(), APP_ORIGIN))
         .on_page_load(move |window, payload| match payload.event() {
-            PageLoadEvent::Started => page.begin_document(),
+            // A reload or navigation replaces the document that started a
+            // sign-in: its pending attempt is cancelled rather than allowed
+            // to resolve into a page that no longer exists (RC3 main.js).
+            PageLoadEvent::Started => {
+                page.begin_document();
+                page_sign_in.cancel_current();
+            }
             PageLoadEvent::Finished => {
                 // The bridge shim claims at document creation, before any
                 // page script runs: once loading is finished, a document
@@ -267,15 +314,17 @@ fn create_main(app: &tauri::App, leases: Leases, data: Option<PathBuf>) -> tauri
     let window = builder.build()?;
 
     let closed = leases.clone();
+    let closed_sign_in = sign_in.clone();
     window.on_window_event(move |event| {
         if matches!(
             event,
             WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
         ) {
             closed.revoke();
+            closed_sign_in.cancel_current();
         }
     });
-    watch_renderer(&window, leases)?;
+    watch_renderer(&window, leases, sign_in)?;
     Ok(())
 }
 
@@ -293,8 +342,130 @@ fn save_as(window: &tauri::Window, suggested: &std::path::Path) -> Option<PathBu
     dialog.save_file()
 }
 
+// The gateway owner for a lease, read from this window's own WebView2 cookie
+// store. Task 6 is the first caller; in Task 3 nothing can reach this from
+// the renderer, by design — session identity must stay a native decision.
 #[cfg(windows)]
-fn watch_renderer(window: &tauri::WebviewWindow, leases: Leases) -> tauri::Result<()> {
+#[allow(dead_code)]
+async fn resolve_window_owner(
+    window: &tauri::WebviewWindow,
+    lease: &WindowLease,
+) -> Option<String> {
+    let cookie = session_cookie(window).await;
+    nexus_desktop::session::resolve_owner(lease, cookie).await
+}
+
+// Asks WebView2's cookie manager for the cookies of the gateway session
+// endpoint and returns only the `sessionId` value. Registration runs on the
+// UI thread (`with_webview` posts it there and returns as soon as the call
+// is made); the manager's completion callback then arrives on that same
+// thread and answers over the channel, while this caller waits off it —
+// blocking the UI thread here would deadlock the callback.
+#[cfg(windows)]
+#[allow(dead_code)]
+async fn session_cookie(window: &tauri::WebviewWindow) -> Option<String> {
+    use std::sync::{Arc, Mutex};
+
+    use webview2_com::GetCookiesCompletedHandler;
+
+    // A oneshot sender cannot be cloned, so the one sender sits in a slot:
+    // the completion callback takes it to answer, and the registration path
+    // takes it to answer None when the call itself fails.
+    fn take_sender(
+        slot: &Mutex<Option<tokio::sync::oneshot::Sender<Option<String>>>>,
+    ) -> Option<tokio::sync::oneshot::Sender<Option<String>>> {
+        slot.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel::<Option<String>>();
+    let slot = Arc::new(Mutex::new(Some(tx)));
+    let handler_slot = slot.clone();
+    let _ = window.with_webview(move |platform| {
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_2;
+        use windows_core::{Interface as _, PCWSTR};
+
+        let registered = (|| -> Result<(), String> {
+            let controller = platform.controller();
+            // SAFETY: `controller`, and the `core` obtained from it, are live
+            // COM references for the duration of these calls, on the UI
+            // thread that owns the WebView2 controller.
+            let core = unsafe { controller.CoreWebView2() }.map_err(|error| error.to_string())?;
+            let core2: ICoreWebView2_2 = core.cast().map_err(|error| error.to_string())?;
+            let manager = unsafe { core2.CookieManager() }.map_err(|error| error.to_string())?;
+            let handler = GetCookiesCompletedHandler::create(Box::new(move |error, list| {
+                let value = session_cookie_from_list(error, list);
+                if let Some(sender) = take_sender(&handler_slot) {
+                    let _ = sender.send(value);
+                }
+                Ok(())
+            }));
+            let uri: Vec<u16> = nexus_desktop::session::SESSION_ENDPOINT
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            // SAFETY: `uri` is a NUL-terminated UTF-16 buffer that lives
+            // until the call returns; `handler` is a live COM object and
+            // WebView2 retains it until the completion callback runs.
+            unsafe { manager.GetCookies(PCWSTR::from_raw(uri.as_ptr()), &handler) }
+                .map_err(|error| error.to_string())
+        })();
+        if registered.is_err()
+            && let Some(sender) = take_sender(&slot)
+        {
+            let _ = sender.send(None);
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), rx)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+}
+
+// The `sessionId` value in a cookie list, if present: only that cookie's
+// name and value are ever read out of the manager, and neither is logged.
+#[cfg(windows)]
+#[allow(dead_code)]
+fn session_cookie_from_list(
+    error: windows_core::Result<()>,
+    list: Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2CookieList>,
+) -> Option<String> {
+    use windows_core::PWSTR;
+
+    if error.is_err() {
+        return None;
+    }
+    let list = list?;
+    let mut count = 0u32;
+    // SAFETY: `count` outlives the call; `list` is a live COM reference.
+    unsafe { list.Count(&mut count).ok()? };
+    for index in 0..count {
+        // SAFETY: `index` is below the reported count and the result is a
+        // live COM reference owned by this loop iteration.
+        let cookie = unsafe { list.GetValueAtIndex(index).ok()? };
+        let mut name = PWSTR::null();
+        // SAFETY: `name` outlives the call and receives a CoTaskMem string
+        // that `take_pwstr` copies out and frees.
+        unsafe { cookie.Name(&mut name).ok()? };
+        if webview2_com::take_pwstr(name) != nexus_desktop::session::SESSION_COOKIE {
+            continue;
+        }
+        let mut value = PWSTR::null();
+        // SAFETY: as above, for the value this one cookie.
+        unsafe { cookie.Value(&mut value).ok()? };
+        let value = webview2_com::take_pwstr(value);
+        return (!value.is_empty()).then_some(value);
+    }
+    None
+}
+
+#[cfg(windows)]
+fn watch_renderer(
+    window: &tauri::WebviewWindow,
+    leases: Leases,
+    sign_in: SignIn,
+) -> tauri::Result<()> {
     use std::sync::{Arc, Mutex};
 
     use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_FAILED_KIND;
@@ -305,6 +476,7 @@ fn watch_renderer(window: &tauri::WebviewWindow, leases: Leases) -> tauri::Resul
     // this slot and turned into an error below instead of being dropped.
     let registration_failure = Arc::new(Mutex::new(None::<String>));
     let recorded_failure = registration_failure.clone();
+    let handler_sign_in = sign_in.clone();
     window.with_webview(move |platform| {
         let controller = platform.controller();
         let handler = ProcessFailedEventHandler::create(Box::new(move |_, args| {
@@ -315,6 +487,9 @@ fn watch_renderer(window: &tauri::WebviewWindow, leases: Leases) -> tauri::Resul
                 let queried = unsafe { args.ProcessFailedKind(&mut kind) };
                 if queried.is_ok() && revokes_on_process_failure(kind.0) {
                     leases.revoke();
+                    // The document that owned a sign-in attempt is gone with
+                    // its renderer (RC3's render-process-gone cancel).
+                    handler_sign_in.cancel_current();
                 }
             }
             Ok(())
@@ -346,31 +521,17 @@ fn watch_renderer(window: &tauri::WebviewWindow, leases: Leases) -> tauri::Resul
 }
 
 #[cfg(not(windows))]
-fn watch_renderer(_window: &tauri::WebviewWindow, _leases: Leases) -> tauri::Result<()> {
+fn watch_renderer(
+    _window: &tauri::WebviewWindow,
+    _leases: Leases,
+    _sign_in: SignIn,
+) -> tauri::Result<()> {
     Ok(())
 }
 
-// Only an http(s) URL ever reaches this (WindowOpen::External).
-#[cfg(windows)]
+// Only an http(s) URL ever reaches this (WindowOpen::External). The shell
+// call itself lives with the sign-in launcher, which falls back to the
+// default browser the same way.
 fn open_external(url: &str) {
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-    let verb = wide("open");
-    let file = wide(url);
-    // SAFETY: both strings are NUL-terminated UTF-16 buffers that live until
-    // the call returns; the other pointers are documented as optional.
-    unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            file.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            SW_SHOWNORMAL,
-        );
-    }
+    let _ = nexus_desktop::signin::open_external(url);
 }
-
-#[cfg(not(windows))]
-fn open_external(_url: &str) {}

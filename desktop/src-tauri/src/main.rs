@@ -6,11 +6,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use nexus_desktop::server::{Assets, Callback, DEFAULT_PORT, serve};
+use nexus_desktop::signin::SignIn;
 
 mod window;
 
 fn main() {
-    let server = match tauri::async_runtime::block_on(serve(Assets::embedded(), Callback::none())) {
+    // The sign-in handoff exists before the server does, so the callback the
+    // server is configured with is the same attempt the window's commands
+    // start and cancel. The server still binds before any window exists.
+    let sign_in = SignIn::new(DEFAULT_PORT);
+    let callback_sign_in = sign_in.clone();
+    let callback = Callback::new(move |payload| callback_sign_in.complete(payload));
+    let server = match tauri::async_runtime::block_on(serve(Assets::embedded(), callback)) {
         Ok(server) => server,
         Err(error) => {
             let cause = if error.kind() == std::io::ErrorKind::AddrInUse {
@@ -21,5 +28,5 @@ fn main() {
             window::fail(&format!("{cause}\n\n{error}"));
         }
     };
-    window::run(tauri::generate_context!(), server);
+    window::run(tauri::generate_context!(), server, sign_in);
 }

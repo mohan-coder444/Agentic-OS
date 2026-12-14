@@ -21,7 +21,9 @@
             "allow-nexus-status",
             "allow-nexus-start-services",
             "allow-nexus-stop-services",
-            "allow-nexus-pick-project-folder"
+            "allow-nexus-pick-project-folder",
+            "allow-nexus-sign-in",
+            "allow-nexus-sign-in-cancel"
           ]
         }
       ]

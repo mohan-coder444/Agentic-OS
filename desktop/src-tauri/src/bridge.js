@@ -6,7 +6,7 @@
 // this closure and sends it with every call; the native side refuses any
 // call without it. A frame, a popup or a later page script cannot read it.
 //
-// Each action is one fixed command. Tasks 3 and 6 add theirs to ACTIONS.
+// Each action is one fixed command. Task 6 adds its three to ACTIONS.
 (() => {
   "use strict";
   const APP_DOCUMENT = "http://localhost:4321/";
@@ -20,6 +20,8 @@
     startServices: "nexus_start_services",
     stopServices: "nexus_stop_services",
     pickProjectFolder: "nexus_pick_project_folder",
+    signIn: "nexus_sign_in",
+    cancelSignIn: "nexus_sign_in_cancel",
   };
 
   const lease = invoke("nexus_claim", {}).then(

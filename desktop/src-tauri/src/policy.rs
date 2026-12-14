@@ -114,6 +114,14 @@ impl WindowLease {
         let state = lock(&self.state);
         state.generation == self.generation && state.secret.is_some()
     }
+
+    /// True only when both leases belong to the same document generation of
+    /// the same lease set. The sign-in handoff keys its attempt to the
+    /// document that started it with this, so two documents of one window
+    /// can never share or cancel each other's attempt.
+    pub fn same_document(&self, other: &WindowLease) -> bool {
+        Arc::ptr_eq(&self.state, &other.state) && self.generation == other.generation
+    }
 }
 
 impl Leases {
@@ -187,7 +195,7 @@ fn new_secret() -> Option<String> {
     Some(base64url(&bytes))
 }
 
-fn base64url(bytes: &[u8]) -> String {
+pub(crate) fn base64url(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -202,7 +210,7 @@ fn base64url(bytes: &[u8]) -> String {
     out
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 

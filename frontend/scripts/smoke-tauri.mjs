@@ -13,13 +13,14 @@
 // by window class inside the app's own process and answered there; no
 // keystrokes are sent anywhere.
 //
-// Requires: the release build (cargo build --release in desktop/src-tauri)
-// and the fake_docker example (cargo test or cargo build --example
-// fake_docker in desktop/src-tauri).
+// Requires: the release build (cargo build --release in desktop/src-tauri),
+// the fake_docker example (cargo test or cargo build --example fake_docker)
+// and the fake_chrome example (cargo build --example fake_chrome), which
+// stands in for Chrome so a sign-in launch never opens a real browser.
 
 import { chromium } from "playwright";
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -32,10 +33,13 @@ const EXE = join(targetDir, "release", "nexus-ai-desktop.exe");
 const FAKE_DOCKER = ["debug", "release"]
   .map((profile) => join(targetDir, profile, "examples", "fake_docker.exe"))
   .find(existsSync);
+const FAKE_CHROME = ["debug", "release"]
+  .map((profile) => join(targetDir, profile, "examples", "fake_chrome.exe"))
+  .find(existsSync);
 
 const APP_DOCUMENT = "http://localhost:4321/";
 const CDP_PORT = 9333;
-const BRIDGE_FUNCTIONS = "pickProjectFolder,startServices,status,stopServices";
+const BRIDGE_FUNCTIONS = "cancelSignIn,pickProjectFolder,signIn,startServices,status,stopServices";
 
 const run = join(tmpdir(), `nexus-tauri-smoke-${process.pid}`);
 const profile = join(run, "profile");
@@ -43,6 +47,14 @@ const bin = join(run, "bin");
 const project = join(run, "Nexus AI project");
 const fakeLog = join(run, "docker-calls.log");
 const saved = join(run, "saved", "nexus smoke.txt");
+// The fake Chrome stands in a throwaway LOCALAPPDATA; the two Program Files
+// roots point at empty throwaway folders so the real Chrome install, when
+// there is one, is never the one the app's trusted list finds first.
+const localAppData = join(run, "localappdata");
+const pfDir = join(run, "program-files");
+const pf86Dir = join(run, "program-files-x86");
+const chromeExe = join(localAppData, "Google", "Chrome", "Application", "chrome.exe");
+const fakeUrlFile = join(run, "fake-chrome-url.txt");
 
 const steps = [];
 function step(name, ok, detail = "") {
@@ -71,6 +83,59 @@ function fetchHead(path) {
     req.on("error", () => done(null));
     req.end();
   });
+}
+
+// A GET whose Host header is exactly the one given, so the sign-in page's
+// exact-host rule can be exercised from either loopback address.
+function fetchWithHost(path, hostHeader) {
+  return new Promise((done) => {
+    const req = request(
+      { host: "127.0.0.1", port: 4321, path, method: "GET", headers: { Host: hostHeader } },
+      (res) => {
+        res.resume();
+        res.on("end", () => done({ status: res.statusCode, headers: res.headers }));
+      }
+    );
+    req.on("error", () => done(null));
+    req.end();
+  });
+}
+
+// One synthetic handoff POST, with exactly the headers the real sign-in
+// page sends. Resolves with the status code.
+function postHandoff(state, idToken) {
+  const body = JSON.stringify({ state, idToken });
+  return new Promise((resolvePromise, reject) => {
+    const req = request(
+      {
+        host: "127.0.0.1",
+        port: 4321,
+        path: "/desktop-sign-in/complete",
+        method: "POST",
+        headers: {
+          Host: "localhost:4321",
+          Origin: "http://localhost:4321",
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(body),
+          Connection: "close",
+        },
+      },
+      (res) => {
+        res.resume();
+        res.on("end", () => resolvePromise(res.statusCode));
+      }
+    );
+    req.on("error", reject);
+    req.end(body);
+  });
+}
+
+function readLaunchedUrl() {
+  try {
+    return readFileSync(fakeUrlFile, "utf8").trim() || null;
+  } catch {
+    return null;
+  }
 }
 
 // --- Native windows of the app process -------------------------------------
@@ -181,24 +246,48 @@ function profileProcesses() {
 async function main() {
   if (!existsSync(EXE)) throw new Error(`missing ${EXE}; run cargo build --release in desktop/src-tauri`);
   if (!FAKE_DOCKER) throw new Error("missing the fake_docker example; run cargo test in desktop/src-tauri");
+  if (!FAKE_CHROME) throw new Error("missing the fake_chrome example; run cargo build --example fake_chrome in desktop/src-tauri");
   if (await fetchHead("/")) throw new Error("port 4321 is already in use; close the other Nexus AI app first");
 
   rmSync(run, { recursive: true, force: true });
-  for (const dir of [profile, bin, project, dirname(saved)]) mkdirSync(dir, { recursive: true });
+  for (const dir of [profile, bin, project, dirname(saved), pfDir, pf86Dir, dirname(chromeExe)]) {
+    mkdirSync(dir, { recursive: true });
+  }
   copyFileSync(FAKE_DOCKER, join(bin, "docker.exe"));
+  copyFileSync(FAKE_CHROME, chromeExe);
   writeFileSync(helper, WIN32);
 
-  const app = spawn(EXE, [], {
-    env: {
-      ...process.env,
-      NEXUS_USER_DATA: profile,
-      PATH: `${bin};${process.env.PATH}`,
-      NEXUS_FAKE_DOCKER: "ok",
-      NEXUS_FAKE_DOCKER_LOG: fakeLog,
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${CDP_PORT}`,
-    },
-    stdio: "ignore",
+  // The child's environment, with the three Chrome roots replaced (each at
+  // most once, whatever case they arrived in) by this run's own folders.
+  const childEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    // ProgramW6432 goes too: with it in the block, Windows forces the real
+  // ProgramFiles back onto the child and the fake Chrome is never reached.
+  if (!["programfiles", "programfiles(x86)", "localappdata", "programw6432"].includes(key.toLowerCase())) {
+      childEnv[key] = value;
+    }
+  }
+  Object.assign(childEnv, {
+    NEXUS_USER_DATA: profile,
+    PATH: `${bin};${process.env.PATH}`,
+    NEXUS_FAKE_DOCKER: "ok",
+    NEXUS_FAKE_DOCKER_LOG: fakeLog,
+    ProgramFiles: pfDir,
+    "ProgramFiles(x86)": pf86Dir,
+    LOCALAPPDATA: localAppData,
+    NEXUS_FAKE_CHROME_URL_FILE: fakeUrlFile,
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${CDP_PORT}`,
   });
+
+  const app = spawn(EXE, [], {
+    env: childEnv,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  // Captured only so the run can prove no token ever reached an output.
+  let appOutput = "";
+  let appErrors = "";
+  app.stdout.on("data", (chunk) => { appOutput = (appOutput + chunk).slice(-1_000_000); });
+  app.stderr.on("data", (chunk) => { appErrors = (appErrors + chunk).slice(-1_000_000); });
   let browser = null;
   try {
     browser = await until("the WebView2 debugging endpoint", 30000, () =>
@@ -225,7 +314,7 @@ async function main() {
       globalTauri: "__TAURI__" in window,
     }));
     step("window is 1440x900", shape.width === 1440 && shape.height === 900, `${shape.width}x${shape.height}`);
-    step("bridge exposes exactly the four Task 2 actions", shape.keys === BRIDGE_FUNCTIONS, shape.keys);
+    step("bridge exposes exactly the six Task 2+3 actions", shape.keys === BRIDGE_FUNCTIONS, shape.keys);
     step("bridge is frozen", shape.frozen);
     step("no global Tauri API", !shape.globalTauri);
 
@@ -264,6 +353,9 @@ async function main() {
         claim: await attempt("nexus_claim", {}),
         noLease: await attempt("nexus_status", {}),
         badLease: await attempt("nexus_status", { lease: "A".repeat(43) }),
+        signInNoLease: await attempt("nexus_sign_in", {}),
+        signInBadLease: await attempt("nexus_sign_in", { lease: "A".repeat(43) }),
+        signInCancelBad: await attempt("nexus_sign_in_cancel", { lease: "A".repeat(43) }),
         plugin: await attempt("plugin:window|close", { label: "main" }),
       };
     });
@@ -271,6 +363,17 @@ async function main() {
     step("a command without the lease is refused", "err" in raw.noLease, raw.noLease.err);
     step("a command with a wrong lease is refused", "err" in raw.badLease, raw.badLease.err);
     step("core plugins are not granted", "err" in raw.plugin, raw.plugin.err);
+    // A missing lease argument is refused by Tauri's own argument check;
+    // a wrong one reaches the command and gets RC3's unavailable object.
+    // Either way: no token.
+    step(
+      "sign-in IPC without the lease gets no token",
+      "err" in raw.signInNoLease &&
+        ["signInBadLease", "signInCancelBad"].every(
+          (k) => raw[k].ok?.ok === false && raw[k].ok?.code === "unavailable" && !("idToken" in raw[k].ok)
+        ),
+      JSON.stringify({ noLease: raw.signInNoLease, badLease: raw.signInBadLease, cancelBad: raw.signInCancelBad })
+    );
 
     // A sandboxed preview frame, as BuildView and CodePreview create them.
     await page.evaluate(() => {
@@ -307,6 +410,8 @@ async function main() {
         result.calls.claim = await attempt("nexus_claim", {});
         result.calls.status = await attempt("nexus_status", { lease: "A".repeat(43) });
         result.calls.pick = await attempt("nexus_pick_project_folder", { lease: "" });
+        result.calls.signIn = await attempt("nexus_sign_in", { lease: "A".repeat(43) });
+        result.calls.signInCancel = await attempt("nexus_sign_in_cancel", { lease: "A".repeat(43) });
       }
       // Force Tauri's own fallback: when fetch rejects, its invoke resends
       // over postMessage with the frame's real invoke key.
@@ -339,9 +444,18 @@ async function main() {
     step("preview frame has no bridge", framed.nexus === "undefined", JSON.stringify({ nexus: framed.nexus, origin: framed.origin }));
     step("preview frame cannot reach the parent bridge", String(framed.parent).startsWith("blocked"), framed.parent);
     const frameCalls = Object.entries(framed.calls);
+    const frameRefused = frameCalls
+      .filter(([k]) => !k.startsWith("signIn"))
+      .every(([, r]) => !("ok" in r) || r.ok === null);
+    // The sign-in commands answer a leaseless caller with the unavailable
+    // object rather than a rejection, so there the refusal is: no token.
+    const frameSignInSafe = ["signIn", "signInCancel"].every((k) => {
+      const r = framed.calls[k];
+      return !r || "err" in r || (r.ok?.ok === false && !("idToken" in r.ok));
+    });
     step(
       "preview frame raw IPC is refused",
-      frameCalls.every(([, r]) => !("ok" in r) || r.ok === null),
+      frameRefused && frameSignInSafe,
       `internals ${framed.internals}, window.ipc ${framed.ipc}, chrome.webview ${framed.webview}; ${frameCalls.map(([k, r]) => `${k}: ${r.err ?? JSON.stringify(r.ok)}`).join("; ")}`
     );
     await page.evaluate(() => document.getElementById("nexus-smoke-preview").remove());
@@ -349,6 +463,77 @@ async function main() {
       window.nexus.status().then((s) => s.projectFolder, (e) => `rejected: ${e}`)
     );
     step("the app document keeps its lease after the frame's attempts", stillHeld === project, stillHeld);
+
+    // Browser sign-in handoff. The trusted-Chrome launch goes to the fake
+    // chrome.exe in this run's LOCALAPPDATA, which records the URL it was
+    // given; the synthetic token below is then POSTed exactly as the real
+    // sign-in page posts it. No real browser ever opens, and no real
+    // Google login happens — that needs a human at a browser.
+    const signInPage = await fetchWithHost("/desktop-sign-in.html", "localhost:4321");
+    step(
+      "sign-in page serves on its exact path and host, with its CSP",
+      signInPage?.status === 200 &&
+        (signInPage.headers["content-security-policy"] || "").includes("default-src 'none'") &&
+        signInPage.headers["referrer-policy"] === "no-referrer"
+    );
+    const signInQuery = await fetchWithHost("/desktop-sign-in.html?x=1", "localhost:4321");
+    step("sign-in page with a query is refused", signInQuery?.status === 404, String(signInQuery?.status));
+    const signInWrongHost = await fetchWithHost("/desktop-sign-in.html", "127.0.0.1:4321");
+    step("sign-in page on another Host is refused", signInWrongHost?.status === 404, String(signInWrongHost?.status));
+
+    const beginSignIn = async () => {
+      rmSync(fakeUrlFile, { force: true });
+      await page.evaluate(() => {
+        window.__smokeSignIn = window.nexus.signIn().then(
+          (result) => { window.__smokeSignInResult = result; return result; },
+          (error) => { window.__smokeSignInResult = { error: String(error) }; return window.__smokeSignInResult; }
+        );
+      });
+      return new URL(await until("the fake Chrome launch", 10000, async () => readLaunchedUrl()));
+    };
+
+    const launched1 = await beginSignIn();
+    const state1 = launched1.hash.slice(1);
+    step(
+      "signIn() launches the trusted Chrome URL with a 43-character fragment",
+      launched1.origin === "http://localhost:4321" &&
+        launched1.pathname === "/desktop-sign-in.html" &&
+        launched1.search === "" &&
+        /^[A-Za-z0-9_-]{43}$/.test(state1),
+      `${launched1.origin}${launched1.pathname}`
+    );
+    const accepted = await postHandoff(state1, "aaa.bbb.ccc");
+    step("a synthetic handoff POST is accepted once", accepted === 204, String(accepted));
+    const signInResult = await page.evaluate(() => window.__smokeSignIn);
+    step(
+      "signIn() resolves the synthetic token to its own document",
+      signInResult?.ok === true && signInResult?.idToken === "aaa.bbb.ccc",
+      JSON.stringify(signInResult)
+    );
+    const replay = await postHandoff(state1, "aaa.bbb.ccc");
+    step("replaying the handoff is refused", replay === 400, String(replay));
+
+    const launched2 = await beginSignIn();
+    const state2 = launched2.hash.slice(1);
+    const cancelResult = await page.evaluate(() => window.nexus.cancelSignIn());
+    step("cancelSignIn() while pending answers ok", cancelResult?.ok === true, JSON.stringify(cancelResult));
+    const cancelledResult = await page.evaluate(() => window.__smokeSignIn);
+    step(
+      "a cancelled signIn() resolves cancelled",
+      cancelledResult?.ok === false && cancelledResult?.code === "cancelled",
+      JSON.stringify(cancelledResult)
+    );
+    const afterCancel = await postHandoff(state2, "aaa.bbb.ccc");
+    step("a handoff after cancellation is refused", afterCancel === 400, String(afterCancel));
+
+    const launched3 = await beginSignIn();
+    const state3 = launched3.hash.slice(1);
+    await page.reload();
+    await page.waitForFunction(() => window.nexus && document.readyState === "complete");
+    const afterReload = await postHandoff(state3, "aaa.bbb.ccc");
+    step("a handoff for a pre-reload attempt is refused", afterReload === 400, String(afterReload));
+    const reloadedStatus = await page.evaluate(() => window.nexus.status().then((s) => typeof s.reachable));
+    step("the reloaded document can call the bridge again", reloadedStatus === "boolean");
 
     // Navigation and popups.
     await page.evaluate(() => {
@@ -405,6 +590,27 @@ async function main() {
     await page.waitForFunction(() => window.nexus && document.readyState === "complete");
     const reloaded = await page.evaluate(() => window.nexus.status().then((s) => typeof s.reachable));
     step("a reloaded document gets a fresh lease", reloaded === "boolean");
+
+    // The synthetic token must exist only in this script's memory and in
+    // the one resolved result above: no run file, no app output.
+    let leaked = appOutput.includes("aaa.bbb.ccc") || appErrors.includes("aaa.bbb.ccc") ? "app output" : null;
+    if (!leaked) {
+      const needle = Buffer.from("aaa.bbb.ccc");
+      const walk = (dir) => {
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          const path = join(dir, entry.name);
+          if (entry.isDirectory()) walk(path);
+          else {
+            try {
+              if (readFileSync(path).includes(needle)) { leaked = path; return; }
+            } catch {}
+          }
+          if (leaked) return;
+        }
+      };
+      walk(run);
+    }
+    step("the synthetic token appears in no file or output of the run", leaked === null, leaked ?? "");
   } finally {
     await browser?.close().catch(() => {});
     await win32("close", app.pid);

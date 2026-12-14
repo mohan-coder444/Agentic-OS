@@ -419,7 +419,7 @@ async fn sign_in_aliases_are_not_served() {
 }
 
 #[tokio::test]
-async fn sign_in_callback_rejects_every_handoff_until_task_3() {
+async fn sign_in_callback_delivers_to_the_configured_handoff() {
     let s = start(fixture(), handoff()).await;
     let port = s.port();
     let body = r#"{"state":"x","token":"a.b.c"}"#;
@@ -429,7 +429,7 @@ async fn sign_in_callback_rejects_every_handoff_until_task_3() {
         body.len()
     );
     let response = raw(v4(port), &post).await;
-    assert_eq!(response.status, 400);
+    assert_eq!(response.status, 204, "the configured handoff accepted it");
     assert_eq!(response["cache-control"], *"no-store");
     assert!(response.body.is_empty());
 

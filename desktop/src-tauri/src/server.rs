@@ -10,6 +10,7 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -19,6 +20,8 @@ use axum::response::Response;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+
+use crate::signin::MAX_HANDOFF_BYTES;
 
 pub const DEFAULT_PORT: u16 = 4321;
 pub const SIGN_IN_PAGE: &str = "/desktop-sign-in.html";
@@ -92,8 +95,8 @@ type Handoff = dyn Fn(&serde_json::Value) -> bool + Send + Sync;
 /// Receives a validated sign-in handoff and reports whether it was accepted.
 ///
 /// The sign-in page is served only while a callback is configured, because
-/// without one the capability it carries could never be returned. Until the
-/// handoff is wired (Task 3) the callback route refuses every request.
+/// without one the capability it carries could never be returned; the
+/// callback route likewise refuses every request until one is.
 #[derive(Clone, Default)]
 pub struct Callback {
     handoff: Option<Arc<Handoff>>,
@@ -112,6 +115,12 @@ impl Callback {
 
     fn is_configured(&self) -> bool {
         self.handoff.is_some()
+    }
+
+    fn call(&self, payload: &serde_json::Value) -> bool {
+        self.handoff
+            .as_ref()
+            .is_some_and(|handoff| handoff(payload))
     }
 }
 
@@ -209,7 +218,7 @@ pub async fn serve_on(assets: Assets, callback: Callback, port: u16) -> Result<S
         let state = state.clone();
         let app = Router::new().fallback(move |request: Request| {
             let state = state.clone();
-            async move { handle(&state, request) }
+            async move { handle(&state, request).await }
         });
         let mut stopped = stop.subscribe();
         tasks.push(tokio::spawn(async move {
@@ -313,14 +322,12 @@ struct State {
     host: String,
 }
 
-fn handle(state: &State, request: Request) -> Response {
+async fn handle(state: &State, request: Request) -> Response {
     let uri = request.uri();
     let decoded = decode_path(uri.path());
 
     if decoded.as_deref() == Some(SIGN_IN_CALLBACK) {
-        // Task 3 validates and delivers the handoff. Until then every one is
-        // refused, configured callback or not.
-        return handoff_response(StatusCode::BAD_REQUEST);
+        return receive_sign_in(state, request).await;
     }
     let method = request.method();
     if method != Method::GET && method != Method::HEAD {
@@ -419,6 +426,64 @@ fn handle(state: &State, request: Request) -> Response {
         HeaderValue::from_static("same-origin-allow-popups"),
     );
     response
+}
+
+// RC3's receiveSignIn (static-server.js): the handoff is accepted only as a
+// POST to the exact raw callback path, with exactly one Host naming this
+// server, exactly one Origin of this server, exactly one application/json
+// Content-Type, no content or transfer encoding, and a declared length of
+// 1..=8192 bytes that arrives whole within 5 s. Anything else is a refused
+// handoff with the no-store handoff response and no CORS headers; a JSON
+// payload the configured callback accepts is a 204, exactly once.
+const HANDOFF_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn receive_sign_in(state: &State, request: Request) -> Response {
+    let bad = || handoff_response(StatusCode::BAD_REQUEST);
+    let (parts, body) = request.into_parts();
+    let exact_target = parts.method == Method::POST
+        && parts.uri.scheme().is_none()
+        && parts.uri.authority().is_none()
+        && parts.uri.path_and_query().map(|pq| pq.as_str()) == Some(SIGN_IN_CALLBACK);
+    if !exact_target || !state.callback.is_configured() {
+        return bad();
+    }
+    let headers = &parts.headers;
+    let expected_origin = format!("http://{}", state.host);
+    if !single_header_is(headers, header::HOST, &state.host)
+        || !single_header_is(headers, header::ORIGIN, &expected_origin)
+        || !single_header_is(headers, header::CONTENT_TYPE, "application/json")
+        || headers.contains_key(header::CONTENT_ENCODING)
+        || headers.contains_key(header::TRANSFER_ENCODING)
+    {
+        return bad();
+    }
+    let Some(length) = content_length(headers) else {
+        return bad();
+    };
+    let body = match tokio::time::timeout(HANDOFF_TIMEOUT, axum::body::to_bytes(body, length)).await
+    {
+        Err(_) => return handoff_response(StatusCode::REQUEST_TIMEOUT),
+        Ok(Err(_)) => return bad(),
+        Ok(Ok(body)) => body,
+    };
+    if body.len() != length {
+        return bad();
+    }
+    match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(payload) if state.callback.call(&payload) => handoff_response(StatusCode::NO_CONTENT),
+        _ => bad(),
+    }
+}
+
+// The one declared length, digits only, in the accepted range.
+fn content_length(headers: &HeaderMap) -> Option<usize> {
+    let mut values = headers.get_all(header::CONTENT_LENGTH).iter();
+    let value = values.next()?.to_str().ok()?;
+    if values.next().is_some() || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let length = value.parse::<usize>().ok()?;
+    (1..=MAX_HANDOFF_BYTES).contains(&length).then_some(length)
 }
 
 fn single_header_is(headers: &HeaderMap, name: header::HeaderName, expected: &str) -> bool {

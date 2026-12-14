@@ -52,13 +52,15 @@ fn main() {
 
 // The commands the app defines. Each gets an allow permission, and the one
 // capability in tauri.conf.json grants exactly these to the main window on
-// http://localhost:4321. Tasks 3 and 6 add theirs here and there.
+// http://localhost:4321. Task 6 adds its three here and there.
 const COMMANDS: &[&str] = &[
     "nexus_claim",
     "nexus_status",
     "nexus_start_services",
     "nexus_stop_services",
     "nexus_pick_project_folder",
+    "nexus_sign_in",
+    "nexus_sign_in_cancel",
 ];
 
 fn tauri(out: &Path) {

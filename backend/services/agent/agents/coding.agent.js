@@ -6,8 +6,9 @@ import { localInference, workspaceMessages } from "./workspace.js";
 
 export const codingAgent = async (state) => {
   const prompt = state.prompt || "";
-  const localOnly = localInference(state);
   const requested = findModel(state.model);
+  // A named hosted model is an explicit choice; "auto" still follows the local preference.
+  const localOnly = localInference(state, process.env, { hostedChoice: !["auto", "local"].includes(requested.provider) });
   const modelChoice = localOnly && requested.provider !== "local" ? findModel("local:qwen2.5-coder:3b") : requested;
   // Intent classification (as per Part 2 Hour 1)
   let intent = "code-generation";

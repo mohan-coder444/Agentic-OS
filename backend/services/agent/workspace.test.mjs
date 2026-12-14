@@ -60,6 +60,34 @@ test("LOCAL_ONLY_MODE refuses network agents even when chosen explicitly", async
   }
 });
 
+test("under local preference an explicit hosted choice wins; Auto, context and LOCAL_ONLY stay local", async (t) => {
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (!options.body) return Response.json({});
+    requests.push(String(url));
+    return Response.json({ choices: [{ message: { content: "<html>" + "a".repeat(220) + "</html>" } }] });
+  });
+  const env = { ...process.env };
+  t.after(() => { process.env = env; });
+  // No hosted credentials, so nothing leaves the machine: the hosted path ends in MODEL_UNAVAILABLE.
+  const hosted = /^(AWS_|GROQ_|MISTRAL_|OPENROUTER_|OPENCODE_ZEN_|BEDROCK_)/;
+  process.env = Object.fromEntries(Object.entries(env).filter(([key]) => !hosted.test(key)));
+  Object.assign(process.env, { NEXUS_PREFER_LOCAL: "true", LOCAL_ONLY_MODE: "" });
+  const local = () => requests.filter((url) => new URL(url).hostname === "host.docker.internal" || /^(127\.|localhost)/.test(new URL(url).hostname));
+  await assert.rejects(chatAgent({ agent: "chat", prompt: "hi" }), { code: "MODEL_UNAVAILABLE" });
+  await assert.rejects(codingAgent({ agent: "coding", model: "groq-oss", prompt: "site" }), { code: "MODEL_UNAVAILABLE" });
+  assert.deepEqual(requests, []);
+  await chatAgent({ prompt: "hi" });
+  await chatAgent({ agent: "chat", prompt: "hi", workspaceContext });
+  await codingAgent({ agent: "coding", model: "auto", prompt: "site" });
+  await codingAgent({ agent: "coding", model: "groq-oss", prompt: "site", workspaceContext });
+  process.env.LOCAL_ONLY_MODE = "true";
+  await chatAgent({ agent: "chat", prompt: "hi" });
+  await codingAgent({ agent: "coding", model: "groq-oss", prompt: "site" });
+  assert.equal(local().length, 6);
+  assert.equal(requests.length, 6);
+});
+
 test("search sends only the prompt off-machine and keeps context for the final answer", async () => {
   const calls = [];
   const graph = createGraph({

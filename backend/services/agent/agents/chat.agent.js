@@ -5,7 +5,8 @@ import { localAgent } from "./local.agent.js";
 import { localInference } from "./workspace.js";
 
 export const chatAgent = async (state) => {
-  if (localInference(state)) {
+  // Picking Chat explicitly asks for the hosted chat model; Local is its own agent.
+  if (localInference(state, process.env, { hostedChoice: state.agent === "chat" })) {
     const model = state.model?.startsWith("local:") && state.model.length > 6 ? state.model : "local:qwen2.5-coder:3b";
     return localAgent({ ...state, model });
   }

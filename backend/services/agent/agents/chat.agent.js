@@ -3,6 +3,7 @@ import { track } from "../config/ledger.js";
 import { AgentError } from "../utils/agentError.js";
 import { localAgent } from "./local.agent.js";
 import { localInference } from "./workspace.js";
+import { findHostedModel, hostedChat } from "../config/hosted.js";
 
 export const chatAgent = async (state) => {
   // Picking Chat explicitly asks for the hosted chat model; Local is its own agent.
@@ -17,6 +18,13 @@ export const chatAgent = async (state) => {
   // Avoid duplicating prompt if already in history (we added user msg before invoke)
   if (!history.length || history[history.length - 1]?.content !== prompt) {
     messages.push({ role: "user", content: prompt });
+  }
+  if (state.model && findHostedModel(state.model)) {
+    const { content, model } = await hostedChat(state.model, [
+      { role: "system", content: "You are Nexus AI, a helpful AI assistant. Use conversation history to answer." },
+      ...messages,
+    ], { maxTokens: 2000, ledgerAgent: "chat" });
+    return { aiResponse: content, modelUsed: model };
   }
   const groq = getGroq();
   if (!groq) {

@@ -6,6 +6,8 @@
 // Frontend renders this list in the Build view dropdown. Adding a new option
 // here makes it selectable without any frontend change.
 
+import { HOSTED_MODELS } from "./hosted.js";
+
 export const CODING_MODELS = [
   {
     id: "auto",
@@ -79,6 +81,11 @@ export const CODING_MODELS = [
     tier: "local",
   },
 ];
+
+// Gemini and Mistral are listed for Build too; /models shows them only when keyed.
+for (const model of HOSTED_MODELS) {
+  CODING_MODELS.push({ id: model.id, label: model.label, provider: model.provider, modelId: model.id, description: model.description, tier: model.tier });
+}
 
 export function findModel(id) {
   // "local:<ollama-name>" picks a specific Cookbook-served model.

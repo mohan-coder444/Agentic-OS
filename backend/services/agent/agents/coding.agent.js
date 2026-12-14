@@ -3,6 +3,7 @@ import { findModel } from "../config/models.js";
 import { track } from "../config/ledger.js";
 import { AgentError } from "../utils/agentError.js";
 import { localInference, workspaceMessages } from "./workspace.js";
+import { findHostedModel, hostedChat } from "../config/hosted.js";
 
 export const codingAgent = async (state) => {
   const prompt = state.prompt || "";
@@ -12,7 +13,8 @@ export const codingAgent = async (state) => {
   const modelChoice = localOnly && requested.provider !== "local" ? findModel("local:qwen2.5-coder:3b") : requested;
   // Intent classification (as per Part 2 Hour 1)
   let intent = "code-generation";
-  if (modelChoice.provider !== "local") {
+  // Gemini and Mistral choices go only to that provider, so skip the OpenRouter/Groq intent check.
+  if (modelChoice.provider !== "local" && !findHostedModel(modelChoice.id)) {
     try {
       const intentLlm = getOpenRouterCoding() || (await import("../config/llm.js").then((m) => m.getGroq()))?.();
       // Use a cheap model for intent
@@ -124,7 +126,29 @@ User request: ${prompt}`;
     throw new AgentError("LOCAL_MODEL_NOT_RUNNING", "The local model did not return a usable build. Check the selected model in Cookbook and try again.");
   }
 
-  // Explicit hosted models retain the existing automatic fallback on failure.
+  // Gemini and Mistral: the user picked this provider, so a failure is reported, not replaced.
+  if (findHostedModel(modelChoice.id)) {
+    const { content, model } = await hostedChat(modelChoice.id, [
+      {
+        role: "system",
+        content:
+          systemPrompt +
+          "\n\nOUTPUT OVERRIDE for this call: instead of the JSON format above, output ONE complete runnable HTML file with embedded <style> and <script>, wrapped in a ```html code block. Nothing before or after the fence.",
+      },
+      { role: "user", content: prompt },
+    ], { temperature: 0.3, maxTokens: 8000, ledgerAgent: "coding" });
+    const match = content.match(/```html\s*([\s\S]*?)```/i) || content.match(/```\s*([\s\S]*?)```/);
+    const html = (match ? match[1] : content).trim();
+    if (html.length <= 200) {
+      throw new AgentError("MODEL_UNAVAILABLE", `${modelChoice.label} did not return a usable page. Try again or pick another model.`);
+    }
+    return {
+      aiResponse: "code generated successfully",
+      artifacts: [{ id: Date.now(), type: "project", files: [{ name: "index.html", content: html }], modelUsed: model }],
+    };
+  }
+
+  // Older explicit hosted models retain the existing automatic fallback on failure.
   if (modelChoice.provider !== "auto") {
     console.log(`[coding] explicit model=${modelChoice.id} provider=${modelChoice.provider}`);
     try {

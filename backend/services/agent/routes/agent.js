@@ -2,6 +2,7 @@ import express from "express";
 import { runAgent, listAgents } from "../controllers/agentController.js";
 import { addDocuments, similaritySearch, listDocs } from "../vector/vectorStore.js";
 import { CODING_MODELS } from "../config/models.js";
+import { availableHostedModels, findHostedModel } from "../config/hosted.js";
 import { summary as ledgerSummary } from "../config/ledger.js";
 import { extractPdfText, extractPptxText } from "../utils/extractText.js";
 import upload from "../config/multer.js";
@@ -31,7 +32,9 @@ router.get("/agents", listAgents);
 // The gateway requires a signed-in session for this route; the frontend is
 // always signed in when it fetches this, and caches the result on mount.
 router.get("/models", async (req, res) => {
-  const models = [...CODING_MODELS];
+  // Gemini and Mistral appear only when their key is set on the server.
+  const keyed = new Set(availableHostedModels().map((model) => model.id));
+  const models = CODING_MODELS.filter((model) => !findHostedModel(model.id) || keyed.has(model.id));
   const cookbook = (process.env.COOKBOOK_SERVICE_URL || "http://cookbook:8004").replace(/\/$/, "");
   try {
     const r = await fetch(`${cookbook}/serve/models`, { signal: AbortSignal.timeout(8000) });
@@ -50,8 +53,10 @@ router.get("/models", async (req, res) => {
   } catch (e) {
     console.warn("[agent] cookbook serve list unavailable:", e.message);
   }
-  res.json({ models });
+  res.json({ models, chatModels: availableHostedModels() });
 });
+// Chat's menu needs only the keyed hosted models, without the Cookbook lookup.
+router.get("/models/chat", (req, res) => res.json({ chatModels: availableHostedModels() }));
 router.post("/run", validate({ body: runBodySchema }), runAgent);
 router.use("/mcp", mcp);
 router.use("/projects", projects);

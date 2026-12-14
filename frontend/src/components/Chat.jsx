@@ -111,6 +111,9 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
   const [selectedAgent, setSelectedAgent] = useState("auto");
   const [localModels, setLocalModels] = useState([]);
   const [selectedLocalModel, setSelectedLocalModel] = useState("auto");
+  // Gemini/Mistral models the server has keys for; "default" keeps the Groq chat model.
+  const [chatModels, setChatModels] = useState([]);
+  const [selectedChatModel, setSelectedChatModel] = useState("default");
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
 
   const fileInputRef = useRef(null);
@@ -168,6 +171,24 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
       .then((r) => setLocalModels(r.data.models || []))
       .catch(() => {});
   }, [selectedAgent]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Hosted chat models (Gemini, Mistral) the server has keys for.
+  useEffect(() => {
+    api
+      .get("/agent/models/chat")
+      .then((r) => setChatModels(Array.isArray(r.data.chatModels) ? r.data.chatModels : []))
+      .catch(() => {});
+  }, []);
+
+  // A choice the server no longer offers falls back to the default chat model.
+  useEffect(() => {
+    if (selectedChatModel !== "default" && !chatModels.some((m) => m.id === selectedChatModel)) {
+      setSelectedChatModel("default");
+    }
+  }, [chatModels, selectedChatModel]);
+
+  // Each pill has its own menu, so switching pills closes the open one.
+  useEffect(() => setModelMenuOpen(false), [selectedAgent]);
 
   // Load conversations on mount.
   useEffect(() => {
@@ -311,6 +332,7 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
       ...(upload ? { fileName: upload.fileName, fileType: upload.fileType } : {}),
     };
     if (agent === "local" && selectedLocalModel !== "auto") body.model = selectedLocalModel;
+    if (agent === "chat" && selectedChatModel !== "default") body.model = selectedChatModel;
     try {
       const agentRes = await api.post("/agent/run", body);
       const realContent = requireReply(agentRes.data);
@@ -500,10 +522,20 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
   };
 
   const isChats = view === "chats";
+  const chatMenu = selectedAgent === "chat" && chatModels.length > 0;
+  const localMenu = selectedAgent === "local" && localModels.length > 0;
   const modelLabel =
     selectedAgent === "local" && selectedLocalModel !== "auto"
       ? shortModel(selectedLocalModel)
-      : "auto · best fit";
+      : selectedAgent === "chat" && selectedChatModel !== "default"
+        ? chatModels.find((m) => m.id === selectedChatModel)?.label || selectedChatModel
+        : selectedAgent === "chat"
+          ? "default chat model"
+          : "auto · best fit";
+  const menuOptions = chatMenu
+    ? [{ value: "default", label: "Default chat model" }, ...chatModels.map((m) => ({ value: m.id, label: m.label }))]
+    : [{ value: "auto", label: "Auto · Cookbook default" }, ...localModels.map((m) => ({ value: `local:${m.name}`, label: m.label || m.name }))];
+  const menuValue = chatMenu ? selectedChatModel : selectedLocalModel;
   const canSend = !!input.trim() && !sending;
 
   return (
@@ -923,36 +955,43 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
                     <div className="relative" ref={modelMenuRef}>
                       <button
                         type="button"
-                        disabled={selectedAgent !== "local" || localModels.length === 0}
+                        disabled={!chatMenu && !localMenu}
                         onClick={() => setModelMenuOpen((value) => !value)}
+                        aria-haspopup="true"
+                        aria-expanded={modelMenuOpen}
+                        aria-label={`Model: ${modelLabel}`}
                         title={
                           selectedAgent === "local"
                             ? "Choose the local model"
-                            : "Routing is automatic for this agent"
+                            : chatMenu
+                              ? "Choose the chat model"
+                              : "Routing is automatic for this agent"
                         }
                         className="inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-[7px] border border-line bg-surface2 px-2 text-[10.5px] text-muted transition-colors hover:border-line-strong hover:text-ink disabled:cursor-default disabled:hover:border-line disabled:hover:text-muted"
                       >
                         <HiOutlineSparkles className="h-3 w-3 text-brass" aria-hidden="true" />
                         <span className="mono max-w-[150px] truncate">{modelLabel}</span>
-                        {selectedAgent === "local" && localModels.length > 0 && (
+                        {(chatMenu || localMenu) && (
                           <HiOutlineChevronDown className="h-2.5 w-2.5" aria-hidden="true" />
                         )}
                       </button>
 
-                      {modelMenuOpen && (
+                      {modelMenuOpen && (chatMenu || localMenu) && (
                         <div className="absolute bottom-[calc(100%+6px)] right-0 z-30 w-60 overflow-hidden rounded-xl border border-line bg-elev p-1 shadow-float">
                           <p className="px-2.5 py-1.5 text-[9.5px] uppercase tracking-[0.12em] text-subtle">
-                            Local models
+                            {chatMenu ? "Chat models" : "Local models"}
                           </p>
-                          {[{ name: "auto", label: "Auto · Cookbook default" }, ...localModels].map((m) => {
-                            const value = m.name === "auto" ? "auto" : `local:${m.name}`;
-                            const active = selectedLocalModel === value;
+                          {menuOptions.map((m) => {
+                            const value = m.value;
+                            const active = menuValue === value;
                             return (
                               <button
                                 key={value}
                                 type="button"
+                                aria-pressed={active}
                                 onClick={() => {
-                                  setSelectedLocalModel(value);
+                                  if (chatMenu) setSelectedChatModel(value);
+                                  else setSelectedLocalModel(value);
                                   setModelMenuOpen(false);
                                 }}
                                 className={cx(
@@ -961,7 +1000,7 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
                                 )}
                               >
                                 <span className="mono min-w-0 flex-1 truncate">
-                                  {m.label || m.name}
+                                  {m.label}
                                 </span>
                                 {active && <Dot tone="ok" />}
                               </button>

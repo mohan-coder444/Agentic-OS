@@ -58,6 +58,20 @@ pub fn is_allowed_navigation(url: &str, app_origin: &str) -> bool {
     Url::parse(url).is_ok_and(|parsed| origin(&parsed) == app_origin)
 }
 
+/// True only when WebView2 reports that the main renderer died or stopped
+/// responding, so the bridge must be revoked. The raw values are the `.0`
+/// of `COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED` (1) and
+/// `COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE` (2) in
+/// the `webview2_com::Microsoft::Web::WebView2::Win32` constants of
+/// webview2-com-sys 0.38.2, the version in Cargo.lock. Every other kind
+/// (browser, GPU, utility, frame render, sandbox helper, PPAPI, unknown)
+/// leaves the live document's bridge alone.
+pub fn revokes_on_process_failure(kind: i32) -> bool {
+    const RENDER_PROCESS_EXITED: i32 = 1;
+    const RENDER_PROCESS_UNRESPONSIVE: i32 = 2;
+    matches!(kind, RENDER_PROCESS_EXITED | RENDER_PROCESS_UNRESPONSIVE)
+}
+
 // The serialized origin, as `new URL(u).origin` gives it ("null" when opaque).
 fn origin(parsed: &Url) -> String {
     parsed.origin().ascii_serialization()
@@ -110,6 +124,13 @@ impl Leases {
         state.generation += 1;
         state.secret = None;
         state.claimable = true;
+    }
+
+    /// Page load has finished: no further first claim is allowed in this
+    /// document. `generation` and `secret` are untouched, so a lease
+    /// claimed before this stays valid until the document is replaced.
+    pub fn end_claim_window(&self) {
+        lock(&self.state).claimable = false;
     }
 
     /// The window closed or its renderer is gone: nothing is valid or

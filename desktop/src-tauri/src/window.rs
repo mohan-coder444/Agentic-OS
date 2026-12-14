@@ -16,7 +16,7 @@ use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 use nexus_desktop::policy::{
     APP_DOCUMENT, APP_ORIGIN, Leases, MAIN, WindowLease, WindowOpen, is_allowed_navigation,
-    resolve_window_open,
+    resolve_window_open, revokes_on_process_failure,
 };
 use nexus_desktop::server::Server;
 use nexus_desktop::services::{Compose, Health, Outcome, Settings, start_services, stop_services};
@@ -227,6 +227,11 @@ fn create_main(app: &tauri::App, leases: Leases, data: Option<PathBuf>) -> tauri
         .on_page_load(move |window, payload| match payload.event() {
             PageLoadEvent::Started => page.begin_document(),
             PageLoadEvent::Finished => {
+                // The bridge shim claims at document creation, before any
+                // page script runs: once loading is finished, a document
+                // that never claimed (e.g. loaded the wrong URL, then
+                // history.replaceState to "/") must not claim later.
+                page.end_claim_window();
                 let _ = window.show();
             }
         })
@@ -290,23 +295,54 @@ fn save_as(window: &tauri::Window, suggested: &std::path::Path) -> Option<PathBu
 
 #[cfg(windows)]
 fn watch_renderer(window: &tauri::WebviewWindow, leases: Leases) -> tauri::Result<()> {
+    use std::sync::{Arc, Mutex};
+
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_FAILED_KIND;
+    use webview2_com::ProcessFailedEventHandler;
+
+    // `with_webview` runs its closure on the UI thread and gives back no
+    // result of its own, so a registration failure is handed out through
+    // this slot and turned into an error below instead of being dropped.
+    let registration_failure = Arc::new(Mutex::new(None::<String>));
+    let recorded_failure = registration_failure.clone();
     window.with_webview(move |platform| {
-        use webview2_com::ProcessFailedEventHandler;
         let controller = platform.controller();
-        let handler = ProcessFailedEventHandler::create(Box::new(move |_, _| {
-            leases.revoke();
+        let handler = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+            if let Some(args) = args {
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND(0);
+                // SAFETY: `kind` outlives this call and `args` is a live COM
+                // reference for its duration.
+                let queried = unsafe { args.ProcessFailedKind(&mut kind) };
+                if queried.is_ok() && revokes_on_process_failure(kind.0) {
+                    leases.revoke();
+                }
+            }
             Ok(())
         }));
         let mut token = 0i64;
-        // SAFETY: `controller` is a live COM reference for the duration of
-        // the calls, and `token` outlives the registration call that writes
-        // it.
-        unsafe {
-            if let Ok(core) = controller.CoreWebView2() {
-                let _ = core.add_ProcessFailed(&handler, &mut token);
-            }
+        // SAFETY: `controller`, and the `core` obtained from it, are live COM
+        // references for the duration of the calls; WebView2 addrefs the
+        // handler on registration; and `token` outlives the registration
+        // call that writes it.
+        let registered = match unsafe { controller.CoreWebView2() } {
+            Ok(core) => unsafe { core.add_ProcessFailed(&handler, &mut token) },
+            Err(error) => Err(error),
+        };
+        if let Err(error) = registered
+            && let Ok(mut failure) = recorded_failure.lock()
+        {
+            *failure = Some(error.to_string());
         }
-    })
+    })?;
+    let failure = registration_failure
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(message) = failure {
+        eprintln!("failed to register WebView2 ProcessFailed handler: {message}");
+        return Err(std::io::Error::other(message).into());
+    }
+    Ok(())
 }
 
 #[cfg(not(windows))]

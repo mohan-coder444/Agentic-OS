@@ -7,7 +7,7 @@
 
 use nexus_desktop::policy::{
     APP_DOCUMENT, APP_ORIGIN, Leases, MAIN, WindowOpen, allows, is_allowed_navigation,
-    resolve_window_open,
+    resolve_window_open, revokes_on_process_failure,
 };
 use nexus_desktop::server::SIGN_IN_PAGE;
 
@@ -245,6 +245,72 @@ fn revocation_ends_the_document() {
     leases.revoke();
     assert!(!held.current());
     assert!(leases.check(MAIN, APP_DOCUMENT, &secret).is_none());
+    assert!(leases.claim(MAIN, APP_DOCUMENT).is_none());
+
+    leases.begin_document();
+    assert!(leases.claim(MAIN, APP_DOCUMENT).is_some());
+}
+
+#[test]
+fn revokes_only_on_main_renderer_loss() {
+    // Raw values are the `.0` of the `COREWEBVIEW2_PROCESS_FAILED_KIND_*`
+    // constants in webview2-com-sys 0.38.2 (the version in Cargo.lock).
+    const BROWSER_PROCESS_EXITED: i32 = 0;
+    const RENDER_PROCESS_EXITED: i32 = 1;
+    const RENDER_PROCESS_UNRESPONSIVE: i32 = 2;
+    const FRAME_RENDER_PROCESS_EXITED: i32 = 3;
+    const UTILITY_PROCESS_EXITED: i32 = 4;
+    const SANDBOX_HELPER_PROCESS_EXITED: i32 = 5;
+    const GPU_PROCESS_EXITED: i32 = 6;
+    const PPAPI_PLUGIN_PROCESS_EXITED: i32 = 7;
+    const PPAPI_BROKER_PROCESS_EXITED: i32 = 8;
+    const UNKNOWN_PROCESS_EXITED: i32 = 9;
+
+    assert!(revokes_on_process_failure(RENDER_PROCESS_EXITED));
+    assert!(revokes_on_process_failure(RENDER_PROCESS_UNRESPONSIVE));
+
+    for kind in [
+        BROWSER_PROCESS_EXITED,
+        GPU_PROCESS_EXITED,
+        UTILITY_PROCESS_EXITED,
+        FRAME_RENDER_PROCESS_EXITED,
+        SANDBOX_HELPER_PROCESS_EXITED,
+        PPAPI_PLUGIN_PROCESS_EXITED,
+        PPAPI_BROKER_PROCESS_EXITED,
+        UNKNOWN_PROCESS_EXITED,
+        999,
+    ] {
+        assert!(!revokes_on_process_failure(kind), "kind {kind}");
+    }
+}
+
+#[test]
+fn end_claim_window_closes_a_document_that_never_claimed() {
+    let leases = Leases::default();
+    leases.begin_document();
+    leases.end_claim_window();
+    assert!(leases.claim(MAIN, APP_DOCUMENT).is_none());
+}
+
+#[test]
+fn end_claim_window_preserves_an_existing_lease() {
+    let leases = Leases::default();
+    leases.begin_document();
+    let secret = leases
+        .claim(MAIN, APP_DOCUMENT)
+        .expect("claim before Finished");
+    leases.end_claim_window();
+    let lease = leases
+        .check(MAIN, APP_DOCUMENT, &secret)
+        .expect("existing secret still valid after end_claim_window");
+    assert!(lease.current());
+}
+
+#[test]
+fn a_new_document_after_end_claim_window_can_claim() {
+    let leases = Leases::default();
+    leases.begin_document();
+    leases.end_claim_window();
     assert!(leases.claim(MAIN, APP_DOCUMENT).is_none());
 
     leases.begin_document();

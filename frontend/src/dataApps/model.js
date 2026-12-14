@@ -301,6 +301,76 @@ export function definitionFromDraft({ title, rows, filterField }) {
   return definition;
 }
 
+/**
+ * Runs one record mutation. Its outcome is applied whenever the component is
+ * still mounted, independent of any list reload that started meanwhile, so a
+ * busy flag can never be left set.
+ */
+export async function runMutation({ request, alive, onSuccess, onError, onSettled }) {
+  try {
+    const value = await request();
+    if (alive()) onSuccess?.(value);
+  } catch (error) {
+    if (alive()) onError?.(error);
+  } finally {
+    if (alive()) onSettled?.();
+  }
+}
+
+/** Adds or replaces a record by id. */
+export function upsertRecord(list, record) {
+  if (!record || typeof record.id !== "string") return list;
+  const index = list.findIndex((item) => item.id === record.id);
+  if (index === -1) return [...list, record];
+  const next = list.slice();
+  next[index] = record;
+  return next;
+}
+
+/** The project id the selector should show once an open request settles. */
+export function selectionAfterOpen({ requestedId, ok, current }) {
+  return ok ? requestedId : current?.id || "";
+}
+
+export function sameDefinition(a, b) {
+  if (!a || !b) return false;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/**
+ * Makes a draft compatible with the saved definition: every saved field is
+ * kept with its id and type, saved choices are kept (draft choices appended),
+ * and draft labels and new fields win. Saved fields keep the saved order;
+ * fields new to the draft follow.
+ */
+export function reconcileWithSaved(draft, saved) {
+  if (!saved) return draft;
+  const draftFields = new Map((draft?.fields || []).map((field) => [field.id, field]));
+  const savedIds = new Set(saved.fields.map((field) => field.id));
+  const fields = saved.fields.map((field) => {
+    const mine = draftFields.get(field.id);
+    const label = mine?.label ? mine.label : field.label;
+    const out = { id: field.id, label, type: field.type };
+    if (field.type === "choice") {
+      const options = [...(field.options || [])];
+      if (mine?.type === "choice") {
+        for (const option of mine.options || []) {
+          if (!options.includes(option) && options.length < LIMITS.choices) options.push(option);
+        }
+      }
+      out.options = options;
+    }
+    return out;
+  });
+  for (const field of draft?.fields || []) {
+    if (!savedIds.has(field.id) && fields.length < LIMITS.fields) fields.push(field);
+  }
+  const result = { title: draft?.title || saved.title, fields };
+  const filter = draft && "filterField" in draft ? draft.filterField : saved.filterField;
+  if (filter && fields.some((field) => field.id === filter)) result.filterField = filter;
+  return result;
+}
+
 /** A blank definition for a manual start. */
 export function blankDefinition() {
   return {

@@ -2,7 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { HiOutlineArrowPath, HiOutlinePlus, HiOutlineTrash } from "react-icons/hi2";
 import api from "../axios";
 import { Button, IconButton, Input, Select, Skeleton, cx } from "../ui/primitives";
-import { describeProjectError, filterRecords, formatValue, toRecordValues } from "./model";
+import {
+  describeProjectError,
+  filterRecords,
+  formatValue,
+  runMutation,
+  toRecordValues,
+  upsertRecord,
+} from "./model";
 
 const BASE = "/agent/projects";
 
@@ -25,7 +32,17 @@ export default function LiveApp({ project }) {
   const [filterId, setFilterId] = useState(definition.filterField || fields[0]?.id || "");
   const [query, setQuery] = useState("");
   const [reload, setReload] = useState(0);
+  // `seqRef` guards list loads only; mutations check `mountedRef` so a reload
+  // during an add or delete can never leave its busy flag set.
   const seqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     setFilterId((current) =>
@@ -69,21 +86,21 @@ export default function LiveApp({ project }) {
         setSaveError("Fill in at least one field.");
         return;
       }
-      const seq = seqRef.current;
       setAdding(true);
-      try {
-        const res = await api.post(`${BASE}/${encodeURIComponent(project.id)}/records`, {
-          revision: project.revision,
-          values,
-        });
-        if (seq !== seqRef.current) return;
-        if (res.data?.record) setRecords((list) => [...list, res.data.record]);
-        setInput({});
-      } catch (error) {
-        if (seq === seqRef.current) setSaveError(describeProjectError(error).message);
-      } finally {
-        if (seq === seqRef.current) setAdding(false);
-      }
+      await runMutation({
+        request: () =>
+          api.post(`${BASE}/${encodeURIComponent(project.id)}/records`, {
+            revision: project.revision,
+            values,
+          }),
+        alive: () => mountedRef.current,
+        onSuccess: (res) => {
+          setRecords((list) => upsertRecord(list, res.data?.record));
+          setInput({});
+        },
+        onError: (error) => setSaveError(describeProjectError(error).message),
+        onSettled: () => setAdding(false),
+      });
     },
     [adding, fields, input, project.id, project.revision]
   );
@@ -91,19 +108,16 @@ export default function LiveApp({ project }) {
   const removeRecord = useCallback(
     async (recordId) => {
       if (removing) return;
-      const seq = seqRef.current;
       setRemoving(recordId);
       setSaveError("");
-      try {
-        await api.delete(
-          `${BASE}/${encodeURIComponent(project.id)}/records/${encodeURIComponent(recordId)}`
-        );
-        if (seq === seqRef.current) setRecords((list) => list.filter((record) => record.id !== recordId));
-      } catch (error) {
-        if (seq === seqRef.current) setSaveError(describeProjectError(error).message);
-      } finally {
-        if (seq === seqRef.current) setRemoving("");
-      }
+      await runMutation({
+        request: () =>
+          api.delete(`${BASE}/${encodeURIComponent(project.id)}/records/${encodeURIComponent(recordId)}`),
+        alive: () => mountedRef.current,
+        onSuccess: () => setRecords((list) => list.filter((record) => record.id !== recordId)),
+        onError: (error) => setSaveError(describeProjectError(error).message),
+        onSettled: () => setRemoving(""),
+      });
     },
     [project.id, removing]
   );

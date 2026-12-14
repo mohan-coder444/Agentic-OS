@@ -22,8 +22,11 @@ import {
   describeProjectError,
   newRowKey,
   normalizeChecks,
+  reconcileWithSaved,
   rowsFromDefinition,
   safeFileName,
+  sameDefinition,
+  selectionAfterOpen,
 } from "./model";
 
 const BASE = "/agent/projects";
@@ -39,11 +42,15 @@ const PANES = [
   { value: "live", label: "Live app" },
 ];
 
+// Any draft placed in the editor is first made compatible with the saved
+// definition, so saved fields stay locked and Save is never blocked by
+// something the editor cannot undo.
 function draftFrom(definition, saved) {
+  const merged = reconcileWithSaved(definition, saved);
   return {
-    title: definition.title,
-    rows: rowsFromDefinition(definition, saved),
-    filterField: definition.filterField || "",
+    title: merged.title,
+    rows: rowsFromDefinition(merged, saved),
+    filterField: merged.filterField || "",
   };
 }
 
@@ -123,11 +130,16 @@ export default function DataApps({ workspaceContext, contextBar }) {
   const [pane, setPane] = useState("work");
   const [fileIdx, setFileIdx] = useState(0);
   const [viewRevision, setViewRevision] = useState(null);
+  const [generated, setGenerated] = useState(null); // {definition, modelUsed} held back because the user kept editing
   const seqRef = useRef(0);
   const generateRef = useRef(null);
+  const projectRef = useRef(null);
+  const definitionRef = useRef(null);
 
   const saved = project?.definition || null;
   const definition = useMemo(() => definitionFromDraft(draft), [draft]);
+  projectRef.current = project;
+  definitionRef.current = definition;
   const problems = useMemo(() => {
     const out = checkAdditiveEdit(saved, definition);
     if (!definition.title) out.push("Give the app a title.");
@@ -184,6 +196,7 @@ export default function DataApps({ workspaceContext, contextBar }) {
     setDraft(draftFrom(blankDefinition(), null));
     setNotice(null);
     setModelUsed("");
+    setGenerated(null);
     setViewRevision(null);
     setTab("definition");
     setPane("work");
@@ -203,20 +216,23 @@ export default function DataApps({ workspaceContext, contextBar }) {
         const next = res.data?.project;
         if (!next?.definition) throw new Error("bad project");
         setProject(next);
+        setGenerated(null);
         if (!keepDraft) {
           setDraft(draftFrom(next.definition, next.definition));
           setModelUsed("");
         } else {
-          // Keep the user's edits but re-mark which fields are now saved.
-          setDraft((prev) => {
-            const savedIds = new Set(next.definition.fields.map((field) => field.id));
-            return { ...prev, rows: prev.rows.map((row) => ({ ...row, saved: savedIds.has(row.id) })) };
+          // Keep the user's edits, merged onto the latest saved fields and choices.
+          setDraft((prev) => draftFrom(definitionFromDraft(prev), next.definition));
+          setNotice({
+            tone: "neutral",
+            message: `Loaded revision ${next.revision} and kept your edits. Review them, then save.`,
           });
         }
         setFileIdx(0);
         setViewRevision(null);
       } catch (error) {
         if (seq !== seqRef.current) return;
+        setSelectedId(selectionAfterOpen({ requestedId: id, ok: false, current: projectRef.current }));
         const info = describeProjectError(error);
         setNotice({ tone: "danger", message: info.message === "The request was not accepted." ? "This project could not be opened." : info.message });
       } finally {
@@ -233,11 +249,13 @@ export default function DataApps({ workspaceContext, contextBar }) {
     const controller = new AbortController();
     generateRef.current = controller;
     const seq = seqRef.current;
+    const sent = definition;
     setGenerating(true);
     setNotice(null);
+    setGenerated(null);
     try {
       const body = { prompt: request };
-      if (project) body.definition = definition;
+      if (project) body.definition = sent;
       if (workspaceContext) body.workspaceContext = workspaceContext;
       const res = await api.post("/agent/generate-project", body, { signal: controller.signal });
       if (seq !== seqRef.current || generateRef.current !== controller) return;
@@ -246,8 +264,18 @@ export default function DataApps({ workspaceContext, contextBar }) {
         setNotice({ tone: "danger", message: res.data?.message || "The model did not return a definition. Your draft is unchanged." });
         return;
       }
+      const model = typeof res.data.modelUsed === "string" ? res.data.modelUsed : "";
+      if (!sameDefinition(definitionRef.current, sent)) {
+        // The user edited while the model ran; hold the result instead of overwriting.
+        setGenerated({ definition: next, modelUsed: model });
+        setNotice({
+          tone: "neutral",
+          message: "The model finished, but you changed the draft meanwhile. Your edits are kept.",
+        });
+        return;
+      }
       setDraft(draftFrom(next, saved));
-      setModelUsed(typeof res.data.modelUsed === "string" ? res.data.modelUsed : "");
+      setModelUsed(model);
       setNotice({ tone: "neutral", message: "Draft updated from the model. Review it, then save to run checks." });
       setTab("definition");
     } catch (error) {
@@ -646,6 +674,33 @@ export default function DataApps({ workspaceContext, contextBar }) {
               >
                 <span>{notice.message}</span>
                 <Checks checks={notice.checks} label="Save checks" />
+                {generated && (
+                  <span className="flex flex-wrap gap-2">
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      onClick={() => {
+                        setDraft(draftFrom(generated.definition, saved));
+                        setModelUsed(generated.modelUsed);
+                        setGenerated(null);
+                        setNotice({ tone: "neutral", message: "Model draft applied. Review it, then save." });
+                        setTab("definition");
+                      }}
+                    >
+                      Replace my edits with the model draft
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => {
+                        setGenerated(null);
+                        setNotice(null);
+                      }}
+                    >
+                      Keep my edits
+                    </Button>
+                  </span>
+                )}
                 {notice.stale && project && (
                   <Button
                     size="xs"

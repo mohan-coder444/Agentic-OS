@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use nexus_desktop::attendance::edit::{
     BoxFut, Build, IsCurrent, PromotionGuard, RealStore, SessionResolver, StoreOps, VerifyOps,
-    sanitize_result,
+    answer_attendance, sanitize_result,
 };
 use nexus_desktop::attendance::store::{Record, Snapshot, Store, StoreError};
 use nexus_desktop::attendance::template::{Status, render, sha256_hex};
@@ -1564,4 +1564,109 @@ async fn a_chunked_body_with_an_overflowing_chunk_size_is_no_answer_not_a_panic(
     .expect("resolver must not hang");
     assert_eq!(owner, None);
     server.abort();
+}
+
+// --- Fix round 1: fault boundary + in-flight release on drop/panic -------------
+
+#[tokio::test]
+async fn answer_attendance_turns_a_panic_into_verification_unavailable() {
+    let result = answer_attendance(async { panic!("build fault") }).await;
+    assert_eq!(result, fail("verification-unavailable"));
+}
+
+#[tokio::test]
+async fn answer_attendance_sanitizes_the_value_it_returns() {
+    let dirty = json!({
+        "ok": false,
+        "code": "verification-failed",
+        "reason": "SECRET-REASON",
+        "detail": "SECRET-DETAIL",
+        "checks": [{ "name": "absent-filter", "ok": false, "detail": "SECRET-DETAIL" }],
+    });
+    let result = answer_attendance(async move { dirty }).await;
+    assert_eq!(
+        result,
+        json!({
+            "ok": false,
+            "code": "verification-failed",
+            "checks": [{ "name": "absent-filter", "ok": false }],
+        })
+    );
+    assert!(!result.to_string().contains("SECRET"));
+}
+
+#[tokio::test]
+async fn a_panicking_proposer_through_answer_attendance_is_unavailable_and_frees_the_owner() {
+    let set = Arc::new(Mutex::new(HashSet::new()));
+    let h = harness_with(FakeStore::new(), Arc::clone(&set));
+    h.propose.set_handler(|_, _| panic!("proposer fault"));
+    let build = Arc::clone(&h.build);
+    let request = edit_request(&h.store.snapshot_id(), "Add an Absent view");
+    let result = answer_attendance(async move { build.edit(Some(&request)).await }).await;
+    assert_eq!(result, fail("verification-unavailable"));
+    assert!(set.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn aborting_an_edit_mid_verify_frees_the_owner_for_a_retry() {
+    let h = harness();
+    let entered = Arc::new(Mutex::new(Vec::<bool>::new()));
+    h.verify.set_handler({
+        let entered = Arc::clone(&entered);
+        move |_| {
+            let entered = Arc::clone(&entered);
+            Box::pin(async move {
+                entered.lock().unwrap().push(true);
+                std::future::pending::<Verdict>().await
+            })
+        }
+    });
+    let build = Arc::clone(&h.build);
+    let request = edit_request(&h.store.snapshot_id(), "Add an Absent view");
+    let running = tokio::spawn({
+        let request = request.clone();
+        async move { build.edit(Some(&request)).await }
+    });
+    until(|| entered.lock().unwrap().len() == 1).await;
+
+    running.abort();
+    assert!(running.await.is_err());
+
+    // The retry must proceed, not answer busy.
+    h.verify
+        .set_handler(|_| Box::pin(std::future::ready(passed())));
+    let retry = h
+        .build
+        .edit(Some(&edit_request(
+            &h.store.snapshot_id(),
+            "Add an Absent view",
+        )))
+        .await;
+    assert_eq!(retry["ok"], true);
+    assert_eq!(h.store.promote_count(), 1);
+}
+
+#[tokio::test]
+async fn a_panicking_verifier_frees_the_owner_for_a_retry() {
+    let h = harness();
+    h.verify.set_handler(|_| panic!("verifier fault"));
+    let build = Arc::clone(&h.build);
+    let request = edit_request(&h.store.snapshot_id(), "Add an Absent view");
+    let running = tokio::spawn({
+        let request = request.clone();
+        async move { build.edit(Some(&request)).await }
+    });
+    assert!(running.await.is_err());
+
+    h.verify
+        .set_handler(|_| Box::pin(std::future::ready(passed())));
+    let retry = h
+        .build
+        .edit(Some(&edit_request(
+            &h.store.snapshot_id(),
+            "Add an Absent view",
+        )))
+        .await;
+    assert_eq!(retry["ok"], true);
+    assert_eq!(h.store.promote_count(), 1);
 }

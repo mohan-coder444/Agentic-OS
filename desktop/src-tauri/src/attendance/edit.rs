@@ -11,6 +11,7 @@
 // the result is sanitized to ok/code/snapshot/checks{name,ok} only.
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -109,6 +110,24 @@ struct CancelOnDrop(CancellationToken);
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.cancel();
+    }
+}
+
+/// Releases one owner's in-flight edit slot whenever the owning future
+/// ends — normal return, early return, drop/abort, or panic unwinding
+/// through it (RC3's `try/finally`). Without this a dropped edit would
+/// wedge its owner at `busy` until restart.
+struct InFlight {
+    set: Arc<Mutex<HashSet<String>>>,
+    owner: String,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.owner);
     }
 }
 
@@ -213,6 +232,21 @@ pub fn sanitize_result(result: &Value) -> Value {
         clean["checks"] = Value::Array(kept);
     }
     clean
+}
+
+/// RC3's `answerAttendance` (main.js): run one build future and sanitize
+/// whatever it answers; an unexpected fault — a panic inside the build, a
+/// cancelled task — is still an outcome, not a rejected call. The future
+/// runs in its own spawned task so a panic surfaces as a `JoinError` here
+/// instead of propagating to the renderer.
+pub async fn answer_attendance<F>(run: F) -> Value
+where
+    F: Future<Output = Value> + Send + 'static,
+{
+    match tokio::spawn(run).await {
+        Ok(value) => sanitize_result(&value),
+        Err(_) => json!({ "ok": false, "code": "verification-unavailable" }),
+    }
 }
 
 fn store_failure(error: &StoreError) -> Value {
@@ -496,12 +530,14 @@ impl Build {
             }
             editing.insert(owner.clone());
         }
-        let result = self.run_edit(&owner, &snapshot_id, brief).await;
-        self.in_flight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&owner);
-        result
+        // Held across the run: removal happens on every exit path —
+        // normal return, early return, drop/abort, panic — never wedging
+        // the owner at `busy`.
+        let _in_flight = InFlight {
+            set: Arc::clone(&self.in_flight),
+            owner: owner.clone(),
+        };
+        self.run_edit(&owner, &snapshot_id, brief).await
     }
 
     async fn run_edit(&self, owner: &str, snapshot_id: &str, brief: &str) -> Value {

@@ -7,7 +7,6 @@
 // without Tauri's scripts or protocol handlers.
 
 use std::collections::HashSet;
-use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,7 +17,7 @@ use tauri::window::Color;
 use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 use nexus_desktop::attendance::edit::{
-    Build, IsCurrent, RealStore, RealVerifier, SessionResolver, sanitize_result,
+    Build, IsCurrent, RealStore, RealVerifier, SessionResolver, answer_attendance,
 };
 use nexus_desktop::attendance::store::{Store, attendance_root};
 use nexus_desktop::attendance::worker::{BoxFut, PinnedWorker};
@@ -204,8 +203,12 @@ impl SessionResolver for WindowSession {
     }
 }
 
-fn attendance_build(shell: &Shell, window: &tauri::WebviewWindow, held: &WindowLease) -> Build {
-    Build::new(
+fn attendance_build(
+    shell: &Shell,
+    window: &tauri::WebviewWindow,
+    held: &WindowLease,
+) -> Arc<Build> {
+    Arc::new(Build::new(
         Arc::new(RealStore(shell.attendance_store.clone())),
         Arc::new(WindowSession {
             window: window.clone(),
@@ -215,13 +218,7 @@ fn attendance_build(shell: &Shell, window: &tauri::WebviewWindow, held: &WindowL
         Arc::new(RealVerifier),
         Arc::new(LeaseCurrent(held.clone())),
         Arc::clone(&shell.attendance_in_flight),
-    )
-}
-
-/// RC3's `answerAttendance`: sanitize whatever the build answered; an
-/// unexpected fault is still an outcome, not a rejected IPC call.
-async fn answer_attendance(run: impl Future<Output = Value>) -> Value {
-    sanitize_result(&run.await)
+    ))
 }
 
 // A caller that is not the app document gets RC3's not-authenticated
@@ -243,7 +240,7 @@ async fn nexus_attendance_open(
         Err(_) => return Ok(not_authenticated()),
     };
     let build = attendance_build(&shell, &window, &held);
-    Ok(answer_attendance(build.open(request.as_ref())).await)
+    Ok(answer_attendance(async move { build.open(request.as_ref()).await }).await)
 }
 
 #[tauri::command]
@@ -258,7 +255,7 @@ async fn nexus_attendance_save(
         Err(_) => return Ok(not_authenticated()),
     };
     let build = attendance_build(&shell, &window, &held);
-    Ok(answer_attendance(build.save(request.as_ref())).await)
+    Ok(answer_attendance(async move { build.save(request.as_ref()).await }).await)
 }
 
 #[tauri::command]
@@ -273,7 +270,7 @@ async fn nexus_attendance_edit(
         Err(_) => return Ok(not_authenticated()),
     };
     let build = attendance_build(&shell, &window, &held);
-    Ok(answer_attendance(build.edit(request.as_ref())).await)
+    Ok(answer_attendance(async move { build.edit(request.as_ref()).await }).await)
 }
 
 #[tauri::command]

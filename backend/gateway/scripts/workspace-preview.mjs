@@ -7,6 +7,7 @@ import cookieParser from "cookie-parser";
 import jwt from "jsonwebtoken";
 import { createRequireSession } from "../middleware/requireSession.js";
 import { errorHandler } from "../../shared/http/errorHandler.mjs";
+import { createPreviewBuildsRouter } from "./preview-builds.mjs";
 
 const id = () => randomBytes(12).toString("hex");
 export async function previewGateway() {
@@ -17,6 +18,11 @@ export async function previewGateway() {
   const models = [{ name: "qwen2.5-coder:3b" }];
   const chat = express();
   const chatPath = "/" + id();
+  // Saved builds are durable (per-port NEXUS_DATA_DIR) and shared by both
+  // mounts below. The builds router carries the production 5 MB JSON bound,
+  // so it must be mounted before each path's smaller generic JSON parser.
+  const builds = createPreviewBuildsRouter();
+  chat.use(`${chatPath}/builds`, builds);
   chat.use(express.json());
   chat.get(`${chatPath}/serve/models`, (_, res) => res.json({ models }));
   chat.get(`${chatPath}/serve/active`, (_, res) => res.json(models[0]));
@@ -51,7 +57,10 @@ export async function previewGateway() {
     req.cookies.sessionId = req.cookies.rc3Fixture;
     next();
   }, createRequireSession({ secret, getStore: () => sessions }));
-  gateway.use(express.json({ limit: "256kb" }), (req, _res, next) => {
+  // Identity first (the browser can never set x-user-id / x-from-agent),
+  // then the builds router with its 5 MB parser, then the generic 256kb
+  // parser for every other browser route.
+  gateway.use((req, _res, next) => {
     req.headers["x-user-id"] = req.user.userId;
     delete req.headers["x-from-agent"];
     delete req.headers["x-role"];
@@ -59,10 +68,11 @@ export async function previewGateway() {
     req.threads = conversations.get(req.user.userId);
     next();
   });
+  gateway.use("/chat/builds", builds);
+  gateway.use(express.json({ limit: "256kb" }));
   gateway.get("/auth/me", (req, res) => res.json({ user: { _id: req.user.userId, name: "Preview user" } }));
   gateway.post("/auth/logout", (_req, res) => res.clearCookie("rc3Fixture", { path: "/__rc3" }).json({ ok: true }));
   gateway.get("/cookbook/serve/models", (_, res) => res.json({ models }));
-  gateway.get("/chat/builds", (_, res) => res.json({ builds: [] }));
   gateway.get("/chat/conversations", (req, res) => res.json({
     conversations: [...req.threads.keys()].map((_id) => ({ _id, title: "New chat" })),
   }));
@@ -81,5 +91,13 @@ export async function previewGateway() {
     next();
   }, agent);
   gateway.use(errorHandler);
+  // The internal chat listener above is owned by this fixture; expose a
+  // close so tests (and a future Vite teardown) can release it. Existing
+  // callers use `app` as plain middleware and ignore this.
+  app.closePreview = () =>
+    new Promise((resolve) => {
+      internal.closeAllConnections?.();
+      internal.close(() => resolve());
+    });
   return app;
 }

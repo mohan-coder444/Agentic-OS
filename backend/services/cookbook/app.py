@@ -36,8 +36,10 @@ from pydantic import BaseModel, Field, field_validator
 from hwfit.fit import rank_models
 from hwfit.hardware import detect_system
 from hwfit.models import get_models
+from service_key import ServiceKeyMiddleware
 
 app = FastAPI(title="AgenticOS Cookbook")
+app.add_middleware(ServiceKeyMiddleware)
 
 # NOTE: no CORSMiddleware here on purpose. The gateway owns CORS and echoes
 # the frontend origin back. An upstream `Access-Control-Allow-Origin: *`

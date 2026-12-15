@@ -75,9 +75,9 @@ app.get("/api", (req,res)=>res.json({msg:"gateway"}));
 // able to set them: a forged `x-user-id` would read or write another user's
 // data without a session cookie (defect S1). Service-to-service calls use the
 // Docker network directly and never pass through here.
-const INTERNAL_HEADERS = ["expect", "x-user-id", "x-from-agent", "x-role"];
+const INTERNAL_HEADERS = ["expect", "x-user-id", "x-from-agent", "x-role", "x-nexus-service-key"];
 const sanitize = (proxyReqOpts, srcReq) =>
-  sanitizeProxyHeaders(proxyReqOpts, srcReq, INTERNAL_HEADERS);
+  sanitizeProxyHeaders(proxyReqOpts, srcReq, INTERNAL_HEADERS, process.env.NEXUS_SERVICE_KEY);
 const px = (target, prefix) => proxy(target, {
   proxyReqPathResolver: (req) => req.originalUrl.replace(prefix, "") || "/",
   proxyReqOptDecorator: sanitize,

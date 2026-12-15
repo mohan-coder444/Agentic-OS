@@ -21,7 +21,7 @@ function composeDown(env) {
   return new Promise((resolvePromise, rejectPromise) => {
     const child = spawn(
       "docker",
-      ["compose", "-p", PROJECT, "-f", "docker-compose.yml", "-f", "docker-compose.record.yml", "down", "-v", "--remove-orphans"],
+      ["compose", "-p", PROJECT, "--profile", "legacy-gateway", "-f", "docker-compose.yml", "-f", "docker-compose.record.yml", "down", "-v", "--remove-orphans"],
       { cwd: REPO, env, stdio: ["ignore", 2, 2] },
     );
     const timer = setTimeout(() => {

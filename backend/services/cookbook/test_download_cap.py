@@ -3,13 +3,20 @@
 Runs inside the cookbook container, where FastAPI and httpx are installed:
     docker compose exec cookbook python test_download_cap.py
 """
+import os
+
+# Synthetic service key: the app now refuses requests without one, so this
+# fixture sends it (the assertions below are unchanged).
+KEY = "k" * 43
+os.environ["NEXUS_SERVICE_KEY"] = KEY
+
 import app as cookbook
 import threading
 from fastapi.testclient import TestClient
 
 # Never start a real download thread from this test.
 cookbook._run_download = lambda *args, **kwargs: None
-client = TestClient(cookbook.app)
+client = TestClient(cookbook.app, headers={"x-nexus-service-key": KEY})
 MESSAGE = "Two downloads are already running. Wait for one to finish, then try again."
 
 

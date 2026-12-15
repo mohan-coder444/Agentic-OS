@@ -10,6 +10,10 @@ import {
 import { AgentError } from "../utils/agentError.js";
 import { createRateLimitError } from "../config/agentLimits.js";
 
+// Synthetic service key: the controller must send it on every call to chat.
+const SERVICE_KEY = "k".repeat(43);
+process.env.NEXUS_SERVICE_KEY = SERVICE_KEY;
+
 // --- fakes ---------------------------------------------------------------
 // No MongoDB, no Redis, no network: the controller's collaborators are
 // replaced with recording fakes so the save order can be asserted.
@@ -71,12 +75,12 @@ function installFakes(invoke, { lookup, write, cached = [] } = {}) {
     axios: {
       post: async (...args) => {
         axiosCalls.push(args);
-        calls.push(["post", args[2]?.headers["x-user-id"], args[1]?.content]);
+        calls.push(["post", args[2]?.headers["x-user-id"], args[1]?.content, args[2]?.headers["x-nexus-service-key"]]);
         if (write) return write(...args);
         return { data: {} };
       },
       get: async (url, config) => {
-        calls.push(["get", url, config.headers["x-user-id"]]);
+        calls.push(["get", url, config.headers["x-user-id"], config.headers["x-nexus-service-key"]]);
         return lookup ? lookup() : { data: { messages: [] } };
       },
     },
@@ -279,9 +283,9 @@ test("retry uses Chat history and never replaces cache entries from overlapping 
     assert.equal(res.statusCode, 200);
     assert.deepEqual(history, messages);
     assert.deepEqual(calls, [
-      ["get", `${process.env.CHAT_SERVICE_URL}/conversations/c1/messages`, "u1"],
+      ["get", `${process.env.CHAT_SERVICE_URL}/conversations/c1/messages`, "u1", SERVICE_KEY],
       "infer",
-      ["post", "u1", "hello"],
+      ["post", "u1", "hello", SERVICE_KEY],
     ]);
     assert.deepEqual(savedMemory, []);
     assert.deepEqual(invalidatedMemory, [["c1", "u1"]]);
@@ -334,10 +338,10 @@ test("successful initial write proves ownership before the warm cache is read", 
 
   assert.equal(res.statusCode, 200);
   assert.deepEqual(calls, [
-    ["post", "u1", "hi"],
+    ["post", "u1", "hi", SERVICE_KEY],
     ["cache", "c1", "u1"],
     "infer",
-    ["post", "u1", "hello"],
+    ["post", "u1", "hello", SERVICE_KEY],
   ]);
 });
 
@@ -357,9 +361,9 @@ test("retry caps the history from its single owner-scoped GET", async (t) => {
 
   assert.equal(res.statusCode, 200);
   assert.deepEqual(calls, [
-    ["get", `${process.env.CHAT_SERVICE_URL}/conversations/c1/messages`, "u1"],
+    ["get", `${process.env.CHAT_SERVICE_URL}/conversations/c1/messages`, "u1", SERVICE_KEY],
     "infer",
-    ["post", "u1", "hello"],
+    ["post", "u1", "hello", SERVICE_KEY],
   ]);
   assert.deepEqual(history, [...messages.slice(3, -1), userMessage]);
 });
@@ -408,7 +412,7 @@ test("Build without a conversation still saves artifacts without conversation lo
 
   assert.equal(res.statusCode, 200);
   assert.equal(res.body.buildId, "build-1");
-  assert.deepEqual(calls, ["infer", ["post", "u1", undefined]]);
+  assert.deepEqual(calls, ["infer", ["post", "u1", undefined, SERVICE_KEY]]);
   assert.equal(axiosCalls[0][0], `${process.env.CHAT_SERVICE_URL}/builds`);
   assert.deepEqual(axiosCalls[0][1].files, files);
 });

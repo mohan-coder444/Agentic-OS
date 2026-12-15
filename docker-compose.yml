@@ -11,6 +11,10 @@ services:
     restart: unless-stopped
 
   gateway:
+    # Legacy Node gateway, kept as the way back. The desktop app's built-in
+    # gateway serves 8005 by default; this container only starts under the
+    # legacy-gateway profile (docker compose --profile legacy-gateway up).
+    profiles: ["legacy-gateway"]
     build:
       context: ./backend
       dockerfile: ./gateway/Dockerfile
@@ -20,6 +24,7 @@ services:
       - "8005:8000"
     env_file: ./backend/gateway/.env
     environment:
+      - NEXUS_SERVICE_KEY=${NEXUS_SERVICE_KEY:?Set NEXUS_SERVICE_KEY in the root .env (node scripts/ensure-service-key.mjs .env)}
       - REDIS_URL=redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in the root .env}@redis:6379
       - AUTH_SERVICE_URL=http://auth:8001
       - CHAT_SERVICE_URL=http://chat:8002
@@ -38,17 +43,21 @@ services:
       - cookbook
     restart: unless-stopped
 
-  # auth, chat, agent and cookbook publish NO host ports on purpose. They trust
-  # the internal `x-user-id` header from each other, so they must only be
-  # reachable over the Docker network; the gateway (which strips that header
-  # from browser requests) is the single public entry point. Defect S1.
-  # For debugging, add `ports: ["127.0.0.1:8001:8001"]` temporarily.
+  # auth, chat, agent and cookbook publish host ports on LOOPBACK ONLY, and
+  # every request must carry the shared NEXUS_SERVICE_KEY (except each
+  # service's own GET /api). They trust the internal `x-user-id` header from
+  # each other, so a port reachable from the LAN would let anyone name any
+  # user; loopback + the key required is what keeps a direct hit harmless.
+  # The gateway (which strips client-supplied internal headers) stays the
+  # single public entry point. Defect S1.
   auth:
     build:
       context: ./backend
       dockerfile: ./services/auth/Dockerfile
     expose:
       - "8001"
+    ports:
+      - "127.0.0.1:8001:8001"
     env_file: ./backend/services/auth/.env
     volumes:
       # Firebase service account key is mounted at runtime, never COPYed into the
@@ -57,6 +66,7 @@ services:
       # ship to anyone who pulls the image. Read-only: the app only reads it.
       - ./backend/services/auth/serviceAccountKey.json:/app/serviceAccountKey.json:ro
     environment:
+      - NEXUS_SERVICE_KEY=${NEXUS_SERVICE_KEY:?Set NEXUS_SERVICE_KEY in the root .env (node scripts/ensure-service-key.mjs .env)}
       - REDIS_URL=redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in the root .env}@redis:6379
       # Set true ONLY when the frontend is on a different site than the API
       # (e.g. vercel.app -> trycloudflare.com). Emits sameSite=none; Secure,
@@ -73,8 +83,11 @@ services:
       dockerfile: ./services/chat/Dockerfile
     expose:
       - "8002"
+    ports:
+      - "127.0.0.1:8002:8002"
     env_file: ./backend/services/chat/.env
     environment:
+      - NEXUS_SERVICE_KEY=${NEXUS_SERVICE_KEY:?Set NEXUS_SERVICE_KEY in the root .env (node scripts/ensure-service-key.mjs .env)}
       - REDIS_URL=redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in the root .env}@redis:6379
     depends_on:
       - redis
@@ -86,8 +99,11 @@ services:
       dockerfile: ./services/agent/Dockerfile
     expose:
       - "8003"
+    ports:
+      - "127.0.0.1:8003:8003"
     env_file: ./backend/services/agent/.env
     environment:
+      - NEXUS_SERVICE_KEY=${NEXUS_SERVICE_KEY:?Set NEXUS_SERVICE_KEY in the root .env (node scripts/ensure-service-key.mjs .env)}
       - REDIS_URL=redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in the root .env}@redis:6379
       - CHAT_SERVICE_URL=http://chat:8002
       - COOKBOOK_SERVICE_URL=http://cookbook:8004
@@ -114,6 +130,8 @@ services:
       dockerfile: ./services/cookbook/Dockerfile
     expose:
       - "8004"
+    ports:
+      - "127.0.0.1:8004:8004"
     env_file: ./backend/services/cookbook/.env
     volumes:
       # Persist HuggingFace downloads across restarts
@@ -125,6 +143,7 @@ services:
       # Adjust the host path if your .ollama lives elsewhere.
       - C:/Users/mohan/.ollama/models:/ollama-models:rw
     environment:
+      - NEXUS_SERVICE_KEY=${NEXUS_SERVICE_KEY:?Set NEXUS_SERVICE_KEY in the root .env (node scripts/ensure-service-key.mjs .env)}
       - OLLAMA_STORE_DIR=/ollama-models
     # GPU passthrough: lets the hardware probe see the host NVIDIA GPU
     # (needs an NVIDIA driver on the host + WSL2 backend on Docker Desktop).

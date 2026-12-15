@@ -10,6 +10,8 @@ for (const key of [
 }
 process.env.LOCAL_LLM_URL = "http://ollama.test/v1";
 process.env.COOKBOOK_SERVICE_URL = "http://cookbook.test";
+const SERVICE_KEY = "k".repeat(43);
+process.env.NEXUS_SERVICE_KEY = SERVICE_KEY;
 
 const { codingAgent } = await import("./coding.agent.js");
 const { findModel } = await import("../config/models.js");
@@ -19,7 +21,7 @@ const html = `<html><body><main>${"Sample attendance record. ".repeat(12)}</main
 function stubLocalModel(t, completionStatus = 200) {
   const requests = [];
   t.mock.method(globalThis, "fetch", async (url, options) => {
-    requests.push({ url, body: options?.body && JSON.parse(options.body) });
+    requests.push({ url, headers: options?.headers, body: options?.body && JSON.parse(options.body) });
     if (url === "http://cookbook.test/serve/active") {
       return Response.json({ name: "cookbook-default" });
     }
@@ -65,6 +67,16 @@ test("Build's generic local selection resolves to the active Cookbook model", as
   assert.equal(requests.at(-1)?.body?.model, "cookbook-default");
   assert.equal(result.artifacts[0].modelUsed, "local:cookbook-default");
   assert.equal(requests.filter(({ url }) => url.endsWith("/serve/active")).length, 1);
+});
+
+test("calls to Cookbook send the service key", async (t) => {
+  const requests = stubLocalModel(t);
+  await codingAgent({ prompt: "Make an attendance page", model: "local" });
+  const cookbookRequests = requests.filter(({ url }) => url.startsWith("http://cookbook.test"));
+  assert.ok(cookbookRequests.length >= 1, "expected at least one Cookbook request");
+  for (const { url, headers } of cookbookRequests) {
+    assert.equal(headers?.["x-nexus-service-key"], SERVICE_KEY, url);
+  }
 });
 
 test("Build reports an unavailable explicit local model instead of falling back", async (t) => {

@@ -118,7 +118,7 @@ export const runAgent = async (req, res) => {
     let cacheHistory = false;
     if (conversationId) {
       const url = `${process.env.CHAT_SERVICE_URL}/conversations/${conversationId}/messages`;
-      const headers = { "x-user-id": user.userId };
+      const headers = { "x-user-id": user.userId, "x-nexus-service-key": process.env.NEXUS_SERVICE_KEY };
       const saveUserMessage = shouldSaveUserMessage({ retry, conversationId });
       try {
         // Chat checks ownership on both routes. A retry uses authoritative
@@ -180,7 +180,7 @@ export const runAgent = async (req, res) => {
             modelUsed: result.artifacts[0].modelUsed || model || "auto",
             title: prompt.slice(0, 60),
           },
-          { headers: { "x-user-id": user.userId } }
+          { headers: { "x-user-id": user.userId, "x-nexus-service-key": process.env.NEXUS_SERVICE_KEY } }
         );
         savedBuildId = saveRes.data.build?._id;
         console.log(`[agent] saved build session ${savedBuildId}`);
@@ -195,7 +195,7 @@ export const runAgent = async (req, res) => {
           `${process.env.CHAT_SERVICE_URL}/conversations/${conversationId}/messages`,
           { content: result.aiResponse, artifacts: result.artifacts || [] },
           {
-            headers: { "x-user-id": user.userId, "x-from-agent": "true", "x-role": "assistant" },
+            headers: { "x-user-id": user.userId, "x-from-agent": "true", "x-role": "assistant", "x-nexus-service-key": process.env.NEXUS_SERVICE_KEY },
             timeout: CHAT_TIMEOUT_MS,
             signal: AbortSignal.timeout(CHAT_TIMEOUT_MS),
           }

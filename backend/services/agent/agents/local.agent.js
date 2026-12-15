@@ -21,7 +21,7 @@ async function modelOptions(name) {
   if (now - _optCache.at > 60000) _optCache = { at: now, byModel: {} };
   if (!name || _optCache.byModel[name]) return _optCache.byModel[name] || {};
   try {
-    const r = await fetch(`${COOKBOOK_URL}/serve/${encodeURIComponent(name)}/config`, { signal: AbortSignal.timeout(5000) });
+    const r = await fetch(`${COOKBOOK_URL}/serve/${encodeURIComponent(name)}/config`, { headers: { "x-nexus-service-key": process.env.NEXUS_SERVICE_KEY }, signal: AbortSignal.timeout(5000) });
     const cfg = await r.json();
     _optCache.byModel[name] = cfg.options || {};
   } catch {
@@ -35,7 +35,7 @@ async function resolveModel(explicit) {
     return explicit.slice(6);
   }
   try {
-    const r = await fetch(`${COOKBOOK_URL}/serve/active`, { signal: AbortSignal.timeout(5000) });
+    const r = await fetch(`${COOKBOOK_URL}/serve/active`, { headers: { "x-nexus-service-key": process.env.NEXUS_SERVICE_KEY }, signal: AbortSignal.timeout(5000) });
     const data = await r.json();
     if (data?.name) return data.name;
   } catch {}

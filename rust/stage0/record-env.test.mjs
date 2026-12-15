@@ -39,37 +39,77 @@ const NINE = [
   "GROQ_API_KEY", "TAVILY_API_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "HF_TOKEN",
 ];
 
-test("every paid key is blank", () => {
+const SERVICE_KEY = "k".repeat(43);
+
+function tempRoot(t, rootEnv) {
   const root = mkdtempSync(join(tmpdir(), "record-env-"));
-  try {
-    mkdirSync(join(root, "backend", "services", "auth"), { recursive: true });
-    writeFileSync(join(root, ".env"), "REDIS_PASSWORD=dummy-redis-pw\n");
-    writeFileSync(join(root, "backend", "services", "auth", ".env"),
-      "MONGO_URI=mongodb+srv://u:p@c.x.net/prod?retryWrites=true\nJWT_SECRET=dummy-jwt\n");
-    const env = recordEnv(root);
-    assert.deepEqual([...PAID_KEYS].sort(), [...NINE].sort());
-    for (const key of NINE) assert.equal(env[key], "", key);
-    assert.equal(env.REDIS_PASSWORD, "dummy-redis-pw");
-    assert.equal(env.MONGO_URI_RECORD, "mongodb+srv://u:p@c.x.net/nexus_rust_record?retryWrites=true");
-    assert.equal(env.JWT_SECRET, undefined);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "backend", "services", "auth"), { recursive: true });
+  writeFileSync(join(root, ".env"), rootEnv);
+  writeFileSync(join(root, "backend", "services", "auth", ".env"),
+    "MONGO_URI=mongodb+srv://u:p@c.x.net/prod?retryWrites=true\nJWT_SECRET=dummy-jwt\n");
+  return root;
+}
+
+test("every paid key is blank", (t) => {
+  const root = tempRoot(t, `REDIS_PASSWORD=dummy-redis-pw\nNEXUS_SERVICE_KEY=${SERVICE_KEY}\n`);
+  const env = recordEnv(root);
+  assert.deepEqual([...PAID_KEYS].sort(), [...NINE].sort());
+  for (const key of NINE) assert.equal(env[key], "", key);
+  assert.equal(env.REDIS_PASSWORD, "dummy-redis-pw");
+  assert.equal(env.MONGO_URI_RECORD, "mongodb+srv://u:p@c.x.net/nexus_rust_record?retryWrites=true");
+  assert.equal(env.JWT_SECRET, undefined);
 });
 
-test("composeEnv pins CORS origins and cookie mode over the caller's env", () => {
-  const root = mkdtempSync(join(tmpdir(), "record-env-"));
+test("the service key is passed through from the root .env and never logged", (t) => {
+  const root = tempRoot(t, `REDIS_PASSWORD=dummy-redis-pw\nNEXUS_SERVICE_KEY=${SERVICE_KEY}\n`);
+  const logged = [];
+  const origLog = console.log;
+  const origError = console.error;
+  const origWarn = console.warn;
+  console.log = (...args) => logged.push(args.join(" "));
+  console.error = (...args) => logged.push(args.join(" "));
+  console.warn = (...args) => logged.push(args.join(" "));
   try {
-    mkdirSync(join(root, "backend", "services", "auth"), { recursive: true });
-    writeFileSync(join(root, ".env"), "REDIS_PASSWORD=dummy-redis-pw\n");
-    writeFileSync(join(root, "backend", "services", "auth", ".env"),
-      "MONGO_URI=mongodb+srv://u:p@c.x.net/prod?retryWrites=true\n");
-    const fake = { FRONTEND_URLS: "https://evil.example", CROSS_SITE_COOKIES: "true", KEEP_ME: "1" };
-    const env = composeEnv(root, fake);
-    assert.equal(env.FRONTEND_URLS, "http://localhost:5173,http://localhost:4321");
-    assert.equal(env.CROSS_SITE_COOKIES, "false");
-    assert.equal(env.KEEP_ME, "1");
+    const env = recordEnv(root);
+    assert.equal(env.NEXUS_SERVICE_KEY, SERVICE_KEY);
+    const composed = composeEnv(root, {});
+    assert.equal(composed.NEXUS_SERVICE_KEY, SERVICE_KEY);
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    console.log = origLog;
+    console.error = origError;
+    console.warn = origWarn;
   }
+  assert.ok(!logged.some((line) => line.includes(SERVICE_KEY)), "the service key must never be logged");
+});
+
+test("a missing service key throws naming the file and variable, without any secret value", (t) => {
+  const root = tempRoot(t, "REDIS_PASSWORD=dummy-redis-pw\n");
+  let caught;
+  try {
+    recordEnv(root);
+  } catch (e) {
+    caught = e;
+  }
+  assert.ok(caught, "recordEnv must refuse when NEXUS_SERVICE_KEY is missing");
+  assert.match(caught.message, /NEXUS_SERVICE_KEY/);
+  assert.match(caught.message, /\.env/);
+  assert.match(caught.message, /ensure-service-key\.mjs/);
+  assert.ok(!caught.message.includes("dummy-redis-pw"), "error must not leak other secret values");
+  assert.ok(!caught.message.includes(SERVICE_KEY), "error must not contain a service key value");
+});
+
+test("an empty service key throws the same way", (t) => {
+  const root = tempRoot(t, "REDIS_PASSWORD=dummy-redis-pw\nNEXUS_SERVICE_KEY=\n");
+  assert.throws(() => recordEnv(root), /NEXUS_SERVICE_KEY/);
+  assert.throws(() => recordEnv(root), /ensure-service-key\.mjs/);
+});
+
+test("composeEnv pins CORS origins and cookie mode over the caller's env", (t) => {
+  const root = tempRoot(t, `REDIS_PASSWORD=dummy-redis-pw\nNEXUS_SERVICE_KEY=${SERVICE_KEY}\n`);
+  const fake = { FRONTEND_URLS: "https://evil.example", CROSS_SITE_COOKIES: "true", KEEP_ME: "1" };
+  const env = composeEnv(root, fake);
+  assert.equal(env.FRONTEND_URLS, "http://localhost:5173,http://localhost:4321");
+  assert.equal(env.CROSS_SITE_COOKIES, "false");
+  assert.equal(env.KEEP_ME, "1");
 });

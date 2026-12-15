@@ -5,6 +5,7 @@ import cookieParser from "cookie-parser";
 import connectDB from "./config/connectDB.js";
 import chatRoutes from "./routes/chat.js";
 import { errorHandler } from "../../shared/http/errorHandler.mjs";
+import { requireServiceKey } from "../../shared/http/requireServiceKey.mjs";
 import { fileURLToPath } from "url";
 
 dotenv.config({ path: fileURLToPath(new URL(".env", import.meta.url)) });
@@ -12,6 +13,7 @@ dotenv.config({ path: fileURLToPath(new URL(".env", import.meta.url)) });
 const port = process.env.PORT || 8002;
 
 const app = express();
+app.use(requireServiceKey());
 // A request body over 5 MB is refused by the service with a JSON 413, not
 // buffered. The gateway forwards the body unparsed (Step 8), so this is the
 // only limit that answers on a large body.

@@ -4,6 +4,9 @@
 #   NEXUS_ENV_ROOT    checkout that holds the real .env files
 #   MONGO_URI_RECORD  Atlas URI whose database is exactly nexus_rust_record
 #   REDIS_PASSWORD    Redis password
+#   NEXUS_SERVICE_KEY shared service key from the root .env of that checkout
+# The record gateway runs the legacy Node gateway, so start it explicitly:
+#   docker compose --profile legacy-gateway ...
 # Own project name, own volumes and own host ports, so it runs beside the real
 # stack (project 1cortexai on 8005/6379/8100) without touching it.
 # Gateway 127.0.0.1:18006, Redis 16379, ChromaDB 18100.
@@ -21,6 +24,8 @@ services:
       - "127.0.0.1:18006:8000"
 
   auth:
+    ports: !override
+      - "127.0.0.1:18101:8001"
     env_file: !override
       - ${NEXUS_ENV_ROOT:?Set NEXUS_ENV_ROOT}/backend/services/auth/.env
     volumes: !override
@@ -29,12 +34,16 @@ services:
       - MONGO_URI=${MONGO_URI_RECORD:?Set MONGO_URI_RECORD}
 
   chat:
+    ports: !override
+      - "127.0.0.1:18102:8002"
     env_file: !override
       - ${NEXUS_ENV_ROOT:?Set NEXUS_ENV_ROOT}/backend/services/chat/.env
     environment:
       - MONGO_URI=${MONGO_URI_RECORD:?Set MONGO_URI_RECORD}
 
   agent:
+    ports: !override
+      - "127.0.0.1:18103:8003"
     env_file: !override
       - ${NEXUS_ENV_ROOT:?Set NEXUS_ENV_ROOT}/backend/services/agent/.env
     environment:
@@ -56,6 +65,8 @@ services:
       - "127.0.0.1:18100:8000"
 
   cookbook:
+    ports: !override
+      - "127.0.0.1:18104:8004"
     # Drop the base file's NVIDIA GPU reservation: compose up fails on machines
     # without the NVIDIA runtime. The hardware probe falls back to CPU only.
     deploy: !reset null

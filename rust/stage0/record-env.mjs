@@ -56,9 +56,22 @@ export function recordEnv(root) {
   const mongoUri = readEnvValue(resolve(root, "backend", "services", "auth", ".env"), "MONGO_URI");
   const uri = testMongoUri(mongoUri);
   assertTestDb(uri);
+  const rootEnvPath = resolve(root, ".env");
+  let serviceKey = "";
+  try {
+    serviceKey = readEnvValue(rootEnvPath, "NEXUS_SERVICE_KEY");
+  } catch {
+    serviceKey = "";
+  }
+  if (!serviceKey) {
+    throw new Error(
+      `NEXUS_SERVICE_KEY not found in ${rootEnvPath}; run: node scripts/ensure-service-key.mjs "${rootEnvPath}"`,
+    );
+  }
   const env = {
     MONGO_URI_RECORD: uri,
-    REDIS_PASSWORD: readEnvValue(resolve(root, ".env"), "REDIS_PASSWORD"),
+    REDIS_PASSWORD: readEnvValue(rootEnvPath, "REDIS_PASSWORD"),
+    NEXUS_SERVICE_KEY: serviceKey,
   };
   for (const key of PAID_KEYS) env[key] = "";
   return env;

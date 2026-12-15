@@ -47,7 +47,9 @@ function compose(args) {
   return new Promise((resolvePromise, rejectPromise) => {
     const child = spawn(
       "docker",
-      ["compose", "-p", PROJECT, "-f", "docker-compose.yml", "-f", "docker-compose.record.yml", ...args],
+      // The record stack replays the legacy Node gateway, which the base file
+      // keeps behind the legacy-gateway profile; name the profile on every call.
+      ["compose", "-p", PROJECT, "--profile", "legacy-gateway", "-f", "docker-compose.yml", "-f", "docker-compose.record.yml", ...args],
       // Compose output goes to stderr so stdout carries only "ready".
       { cwd: REPO, env: composeEnv, stdio: ["ignore", 2, 2] },
     );
@@ -63,7 +65,7 @@ function composeOutput(args) {
   return new Promise((resolvePromise, rejectPromise) => {
     const child = spawn(
       "docker",
-      ["compose", "-p", PROJECT, "-f", "docker-compose.yml", "-f", "docker-compose.record.yml", ...args],
+      ["compose", "-p", PROJECT, "--profile", "legacy-gateway", "-f", "docker-compose.yml", "-f", "docker-compose.record.yml", ...args],
       { cwd: REPO, env: composeEnv, stdio: ["ignore", "pipe", "ignore"] },
     );
     let out = "";

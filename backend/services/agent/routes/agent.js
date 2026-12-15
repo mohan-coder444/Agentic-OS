@@ -30,7 +30,7 @@ router.get("/models", async (req, res) => {
   const models = [...CODING_MODELS];
   const cookbook = (process.env.COOKBOOK_SERVICE_URL || "http://cookbook:8004").replace(/\/$/, "");
   try {
-    const r = await fetch(`${cookbook}/serve/models`, { signal: AbortSignal.timeout(8000) });
+    const r = await fetch(`${cookbook}/serve/models`, { headers: { "x-nexus-service-key": process.env.NEXUS_SERVICE_KEY }, signal: AbortSignal.timeout(8000) });
     const data = await r.json();
     for (const m of data.models || []) {
       if (!m.name) continue;

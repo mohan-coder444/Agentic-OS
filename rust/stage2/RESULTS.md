@@ -21,7 +21,14 @@ object and the model objects' key sets unchanged), verified by
 `rust/stage2/check-case-103.mjs` against the replay `--json` output:
 `103: shape ok`. The tool's `--json` failures carry no status/body fields,
 so the checker takes the actual body from the body problem's diff detail
-and requires no non-body problem fields (status/headers matched).
+and requires no non-body problem fields (status/headers matched). The
+checker also requires a complete run (`total` 98, `passed`/`total`
+numbers, `failures.length === total - passed`) with 103 as the only
+failure — or a clean 98/98 — and compares top-level, `system` and
+per-model key sets recursively against the recording. Rechecked against
+the saved reports from these runs: the two final runs still print
+`103: shape ok`; the pre-fix attempt-1 report is now rejected (103 not
+the only failure), as it should be.
 
 ## Replays
 

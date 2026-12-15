@@ -5,7 +5,10 @@
 // inside `models` is allowed (status and headers matching the recording
 // exactly, so 103 must not report any other problem field), a `system`
 // object with the recorded keys, and a `models` array of exactly 5 objects
-// each with the recorded key set.
+// each with the recorded key set. The run must be a complete 98-case
+// replay whose only failure is 103 (or a clean 98/98); the top-level,
+// `system` and per-model (`scores`, `gguf_sources` entries) key sets must
+// match the recording recursively — only values may differ.
 //
 // Reads a `rust-anything app replay --json` report and the recorded
 // `.body`. This tool's --json failures carry `case`, `args` and `problems`
@@ -57,54 +60,98 @@ function bodyFromDetail(detail) {
   return null;
 }
 
+// Recursive key-set comparison: objects must have exactly the recorded
+// keys, arrays are compared element-wise over the indices both sides
+// have, and scalar values are free to differ (model ranking is values).
+function compareShape(actual, want, path, pushDiff) {
+  if (Array.isArray(want)) {
+    if (!Array.isArray(actual)) {
+      pushDiff(`${path} is not an array`);
+      return;
+    }
+    const n = Math.min(actual.length, want.length);
+    for (let i = 0; i < n; i++) compareShape(actual[i], want[i], `${path}[${i}]`, pushDiff);
+    return;
+  }
+  if (want && typeof want === "object") {
+    if (!actual || typeof actual !== "object" || Array.isArray(actual)) {
+      pushDiff(`${path} is not an object`);
+      return;
+    }
+    if (!sameKeys(actual, want)) {
+      pushDiff(`${path} keys differ: actual [${sortedKeys(actual).join(", ")}] vs recorded [${sortedKeys(want).join(", ")}]`);
+    }
+    for (const key of sortedKeys(want)) {
+      if (key in actual) compareShape(actual[key], want[key], `${path}.${key}`, pushDiff);
+    }
+  }
+}
+
 const differences = [];
+const diff = (message) => differences.push(message);
 const recorded = parseRecordedBody();
 const report = JSON.parse(readFileSync(reportPath, "utf8"));
+
+// The run must be complete and 103 its only failure (or a clean 98/98):
+// the exception is bounded by an auditable run, not a partial report.
+if (typeof report.passed !== "number" || typeof report.total !== "number") {
+  console.log("103: report is missing passed/total");
+  process.exit(1);
+}
+if (report.total !== 98) {
+  console.log(`103: not a full replay (total=${report.total})`);
+  process.exit(1);
+}
 const failures = Array.isArray(report.failures) ? report.failures : [];
+if (!Array.isArray(report.failures) || failures.length !== report.total - report.passed) {
+  diff(
+    `failures length (${Array.isArray(report.failures) ? failures.length : "not an array"}) ` +
+      `does not equal total - passed (${report.total - report.passed})`,
+  );
+}
 const failure = failures.find((f) => f && f.case === CASE);
+if (failure) {
+  if (failures.length !== 1) {
+    const others = failures.filter((f) => f !== failure).map((f) => String(f?.case ?? "?"));
+    diff(`103 is not the only failure; other failing case(s): ${others.join(", ")}`);
+  }
+} else if (report.passed !== report.total) {
+  diff(`103 is not in failures but the run is not a clean 98/98 (passed=${report.passed}, total=${report.total})`);
+}
 
 let actual = null;
-if (!failure) {
-  // No failure entry: 103 matched the recording exactly (shape included),
-  // provided the run actually included every case.
-  if (typeof report.passed === "number" && typeof report.total === "number" && report.passed < report.total) {
-    differences.push(`${CASE} not in failures but passed (${report.passed}) < total (${report.total}); cannot verify`);
-  }
-} else {
+if (failure) {
   const problems = Array.isArray(failure.problems) ? failure.problems : [];
   const nonBody = problems.map((p) => p.field).filter((field) => field !== "body");
   if (nonBody.length) {
-    differences.push(
-      `non-body problem(s) present [${nonBody.join(", ")}]; status/headers must match the recording exactly`,
-    );
+    diff(`non-body problem(s) present [${nonBody.join(", ")}]; status/headers must match the recording exactly`);
   }
   for (const problem of problems) {
     actual = bodyFromDetail(problem.detail) ?? actual;
   }
-  if (!actual) differences.push("no actual response body found in the 103 problem detail");
+  if (!actual) diff("no actual response body found in the 103 problem detail");
 }
+// No failure entry on a clean 98/98: 103 matched the recording exactly.
 
 if (actual) {
-  if (!actual.system || typeof actual.system !== "object" || Array.isArray(actual.system)) {
-    differences.push("body.system is not an object");
-  } else if (!sameKeys(actual.system, recorded.system)) {
-    differences.push(
-      `system keys differ: actual [${sortedKeys(actual.system).join(", ")}] vs recorded [${sortedKeys(recorded.system).join(", ")}]`,
+  if (!sameKeys(actual, recorded)) {
+    diff(
+      `top-level keys differ: actual [${sortedKeys(actual).join(", ")}] vs recorded [${sortedKeys(recorded).join(", ")}]`,
     );
   }
+  compareShape(actual.system, recorded.system, "body.system", diff);
   if (!Array.isArray(actual.models)) {
-    differences.push("body.models is not an array");
+    diff("body.models is not an array");
   } else {
-    if (actual.models.length !== 5) differences.push(`models has ${actual.models.length} entries, expected 5`);
+    if (actual.models.length !== 5) diff(`models has ${actual.models.length} entries, expected 5`);
+    // Every actual model is compared against recorded.models[0]'s key
+    // set (all recorded models share it), recursing into nested objects
+    // such as `scores`. `gguf_sources` entries are compared where the
+    // recording has an entry shape to compare against (its first entry).
+    const ggufEntry = recorded.models.flatMap((m) => (Array.isArray(m.gguf_sources) ? m.gguf_sources : []))[0];
+    const template = ggufEntry ? { ...recorded.models[0], gguf_sources: [ggufEntry] } : recorded.models[0];
     actual.models.forEach((model, i) => {
-      const want = recorded.models[Math.min(i, recorded.models.length - 1)];
-      if (!model || typeof model !== "object" || Array.isArray(model)) {
-        differences.push(`models[${i}] is not an object`);
-      } else if (want && !sameKeys(model, want)) {
-        differences.push(
-          `models[${i}] keys differ: actual [${sortedKeys(model).join(", ")}] vs recorded [${sortedKeys(want).join(", ")}]`,
-        );
-      }
+      compareShape(model, template, `body.models[${i}]`, diff);
     });
   }
 }

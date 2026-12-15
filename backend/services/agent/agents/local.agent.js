@@ -69,7 +69,9 @@ export async function localChat(messages, { temperature = 0.7, maxTokens = 2000,
   });
   const content = data.choices?.[0]?.message?.content;
   if (!content) throw new Error("local LLM returned empty content");
-  return { content, model };
+  // finishReason lets callers reject an answer cut off at the output limit
+  // ("length") instead of treating a truncated reply as complete.
+  return { content, model, finishReason: data.choices?.[0]?.finish_reason ?? null };
 }
 
 export async function resolveLocalModel(explicit) {

@@ -4,6 +4,7 @@ import { track } from "../config/ledger.js";
 import { AgentError } from "../utils/agentError.js";
 import { localInference, workspaceMessages } from "./workspace.js";
 import { findHostedModel, hostedChat } from "../config/hosted.js";
+import { editWebsite } from "./websiteEdit.js";
 
 // A long CSS preamble alone can exceed the old size check. Only send a
 // complete document to srcDoc, even when the model forgets its closing fence.
@@ -22,6 +23,10 @@ function hostedPage(content, openRouterBuild) {
 }
 
 export const codingAgent = async (state) => {
+  // A follow-up edit of a saved site is handled before intent classification
+  // and normal generation, so it can never become a full rewrite, a silent
+  // provider fallback, or an extra inference call on a model that cannot edit.
+  if (state?.baseFiles !== undefined) return editWebsite(state);
   const prompt = state.prompt || "";
   const requested = findModel(state.model);
   // A named hosted model is an explicit choice; "auto" still follows the local preference.

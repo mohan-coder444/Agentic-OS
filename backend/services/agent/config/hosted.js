@@ -53,10 +53,11 @@ export function findHostedModel(id) {
 }
 
 /**
- * Sends one chat completion. Returns `{ content, model }` or throws an
- * AgentError whose message never contains the key or the provider's body.
+ * Sends one chat completion. Returns `{ content, model, finishReason }` or
+ * throws an AgentError whose message never contains the key or the
+ * provider's body.
  */
-export async function hostedChat(id, messages, { temperature = 0.7, maxTokens = 2000, ledgerAgent = "chat", env = process.env, timeoutMs = 120_000 } = {}) {
+export async function hostedChat(id, messages, { temperature = 0.7, maxTokens = 2000, ledgerAgent = "chat", env = process.env, timeoutMs = 120_000, failOnLength = false } = {}) {
   const model = findHostedModel(id);
   if (!model) throw new AgentError("INVALID_INPUT", "That model is not available.");
   const provider = PROVIDERS[model.provider];
@@ -94,12 +95,17 @@ export async function hostedChat(id, messages, { temperature = 0.7, maxTokens = 
     throw new AgentError("MODEL_UNAVAILABLE", `${model.label} is unavailable right now. Try again or pick another model.`);
   }
   const choice = data?.choices?.[0];
-  if (openRouterBuild && choice?.finish_reason === "length") {
-    throw new AgentError("MODEL_UNAVAILABLE", `${model.label} reached its output limit before finishing the page. Try a smaller page or fewer sections.`);
+  // OpenRouter page builds already fail on truncation; `failOnLength` extends
+  // the same surface to other callers (hosted website edits on any provider)
+  // without changing Chat or page-generation behaviour.
+  if ((openRouterBuild || failOnLength) && choice?.finish_reason === "length") {
+    throw new AgentError("MODEL_UNAVAILABLE", failOnLength
+      ? `${model.label} reached its output limit before finishing the edits. Try again or pick another model.`
+      : `${model.label} reached its output limit before finishing the page. Try a smaller page or fewer sections.`);
   }
   const content = choice?.message?.content;
   if (typeof content !== "string" || !content.trim()) {
     throw new AgentError("MODEL_UNAVAILABLE", `${model.label} returned an empty answer.`);
   }
-  return { content, model: model.id };
+  return { content, model: model.id, finishReason: choice?.finish_reason ?? null };
 }

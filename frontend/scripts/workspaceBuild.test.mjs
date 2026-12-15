@@ -28,7 +28,10 @@ import {
   planRefreshRestore,
   readBuildFocus,
   readSelectedBuildId,
+  restoreFailureText,
+  restoreNeedsReload,
   retryNeedsHeadCheck,
+  shouldFetchHeadDetail,
   unsupportedEditNotice,
   validateBuildSubmission,
   versionSummariesOf,
@@ -428,6 +431,50 @@ test("build conflicts are recognised from the wire error shape", () => {
   assert.equal(isBuildConflict({ status: 409, code: "BUILD_CONFLICT" }), true);
   assert.equal(isBuildConflict({ status: 409, code: null }), true);
   assert.equal(isBuildConflict({ status: 503, code: "SERVICE_UNAVAILABLE" }), false);
+});
+
+// ---------- restore failures: ambiguous ones must offer a reload ----------
+
+test("an ambiguous restore failure may have landed, so it requires a reload", () => {
+  for (const info of [
+    { status: 0, code: null, text: "Network Error" },
+    { status: 502, code: null, text: "bad gateway" },
+    { status: 503, code: "SERVICE_UNAVAILABLE", text: "unavailable" },
+    { status: 504, code: null, text: "timed out" },
+  ]) {
+    assert.equal(restoreNeedsReload(info), true, JSON.stringify(info));
+    const text = restoreFailureText(info);
+    assert.match(text, /may have been saved/, JSON.stringify(info));
+    assert.match(text, /Reload the latest version before trying again/, JSON.stringify(info));
+  }
+});
+
+test("conflicts and missing sites still require a reload after a failed restore", () => {
+  const conflict = { status: 409, code: "BUILD_CONFLICT", text: "changed" };
+  assert.equal(restoreNeedsReload(conflict), true);
+  assert.match(restoreFailureText(conflict), /has changed since you loaded it/);
+  assert.match(restoreFailureText(conflict), /Reload the latest version/);
+  assert.equal(restoreNeedsReload({ status: 404, code: "NOT_FOUND", text: "gone" }), true);
+});
+
+test("a plain restore refusal neither requires a reload nor rewrites the message", () => {
+  const refused = { status: 400, code: "INVALID_INPUT", text: "expectedVersion must be a positive integer" };
+  assert.equal(restoreNeedsReload(refused), false);
+  assert.equal(restoreFailureText(refused), refused.text);
+  const tooLarge = { status: 413, code: "PAYLOAD_TOO_LARGE", text: "too large to save another version" };
+  assert.equal(restoreNeedsReload(tooLarge), false);
+  assert.equal(restoreFailureText(tooLarge), tooLarge.text);
+});
+
+test("the activation load skips only a cache that already matches the row head", () => {
+  // This is the guard the explicit Reload must not rely on: when the cached
+  // version equals the row version the effect stays idle, so Reload has to
+  // refetch the head itself (and does, unconditionally).
+  assert.equal(shouldFetchHeadDetail(detail({ version: 2 }), { version: 2 }), false);
+  assert.equal(shouldFetchHeadDetail(detail({ version: 2 }), null), false);
+  assert.equal(shouldFetchHeadDetail(detail({ version: 1 }), { version: 2 }), true);
+  assert.equal(shouldFetchHeadDetail({ _id: ID_A, version: 2 }, { version: 2 }), true);
+  assert.equal(shouldFetchHeadDetail(null, { version: 1 }), true);
 });
 
 // ---------- component wiring (smoke-level pins) ----------

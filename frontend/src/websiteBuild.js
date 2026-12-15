@@ -288,6 +288,35 @@ export function isBuildConflict({ code, status } = {}) {
   return code === "BUILD_CONFLICT" || status === 409;
 }
 
+// Whether a failed restore leaves the cached head unreliable enough that
+// the user must reload the latest version. An ambiguous failure (timeout
+// or gateway fault) may have landed server-side, so the head shown here
+// can already be stale; a conflict or a missing site needs the same reload.
+export function restoreNeedsReload(info = {}) {
+  return isBuildConflict(info) || info.status === 404 || isAmbiguousEditFailure(info);
+}
+
+export function restoreFailureText(info = {}) {
+  if (isBuildConflict(info)) {
+    return "This website has changed since you loaded it, so the restore was not applied over the newer version. Reload the latest version, then restore again if you still want to.";
+  }
+  if (isAmbiguousEditFailure(info)) {
+    return "The restore may have been saved — the connection failed before the result came back, so the latest version shown here may be stale. Reload the latest version before trying again.";
+  }
+  return info.text || "The restore failed.";
+}
+
+// Whether the activation load should fetch the head detail: only when the
+// cache has no files or no longer matches the list row's version. The
+// explicit Reload action deliberately does not use this — it always
+// refetches, including when the cached version still equals the row's
+// (the exact case after an ambiguous restore that landed server-side).
+export function shouldFetchHeadDetail(cachedDetail, row) {
+  if (!cachedDetail?.files) return true;
+  if (row?.version == null) return false;
+  return cachedDetail.version !== row.version;
+}
+
 // ---------- unsaved first-save retry ----------
 
 export function draftSaveBody({ prompt, files, modelUsed, title }) {

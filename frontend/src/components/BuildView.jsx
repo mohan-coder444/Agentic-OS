@@ -51,7 +51,10 @@ import {
   isEphemeralBuildId,
   isLatestView,
   isStaleBuildAttempt,
+  restoreFailureText,
+  restoreNeedsReload,
   retryNeedsHeadCheck,
+  shouldFetchHeadDetail,
   supportedEditLabels,
   unsupportedEditNotice,
   validateBuildSubmission,
@@ -237,9 +240,8 @@ export default function BuildView() {
   // check as generation, so a slow fetch cannot overwrite a newer selection.
   useEffect(() => {
     if (!activeBuildId || isEphemeralBuildId(activeBuildId)) return;
-    const cached = buildsById[activeBuildId];
     const row = builds.find((b) => b._id === activeBuildId);
-    if (cached?.files && (row?.version == null || cached.version === row.version)) return;
+    if (!shouldFetchHeadDetail(buildsById[activeBuildId], row)) return;
     const attempt = captureAttempt("edit", activeBuildId);
     api
       .get(`/chat/builds/${activeBuildId}`)
@@ -733,15 +735,12 @@ export default function BuildView() {
     } catch (err) {
       if (!isCurrentAttempt(attempt)) return;
       const info = describeAgentError(err);
-      const conflict = isBuildConflict(info);
       setBuildError({
-        text: conflict
-          ? "This website has changed since you loaded it, so the restore was not applied over the newer version. Reload the latest version, then restore again if you still want to."
-          : info.text,
+        text: restoreFailureText(info),
         retryable: false,
         code: info.code,
         status: info.status,
-        needsReload: conflict || info.status === 404,
+        needsReload: restoreNeedsReload(info),
         attempt: null,
       });
       toast.error("Restore failed", info.text);
@@ -756,6 +755,9 @@ export default function BuildView() {
     const attempt = captureAttempt("edit", targetId);
     setSending(true);
     try {
+      // Always refetch the head here: the activation load above skips a
+      // cache whose version still equals the list row's, which is exactly
+      // the stale case after an ambiguous failure that landed server-side.
       const res = await api.get(`/chat/builds/${targetId}`);
       if (!isCurrentAttempt(attempt) || !res.data.build) return;
       dispatch(applySavedBuild(res.data.build));

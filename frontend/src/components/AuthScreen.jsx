@@ -48,7 +48,7 @@ export default function AuthScreen({ onLogin, onCancel, loggingIn, waitingForBro
           <h1 className="font-display text-[clamp(2.5rem,6.4vw,4.25rem)] leading-[0.97] tracking-[-0.022em] text-ink">
             Nine specialists.
             <br />
-            <span className="italic text-brass">One conversation.</span>
+            <span>One conversation.</span>
           </h1>
           <p className="mt-5 max-w-md text-[14.5px] leading-relaxed text-muted">
             Nexus AI reads the intent behind your message and hands it to the right agent.
@@ -74,7 +74,7 @@ export default function AuthScreen({ onLogin, onCancel, loggingIn, waitingForBro
           <div className="rounded-2xl border border-line bg-elev p-6 shadow-float sm:p-7">
             <p className="micro">Sign in</p>
             <h2 className="mt-2 font-display text-[31px] leading-none tracking-[-0.01em] text-ink">
-              Welcome back
+              Sign in to Nexus
             </h2>
             <p className="mt-2.5 text-[13px] leading-relaxed text-muted">
               {desktop
@@ -86,7 +86,7 @@ export default function AuthScreen({ onLogin, onCancel, loggingIn, waitingForBro
               type="button"
               onClick={onLogin}
               disabled={loggingIn}
-              className="mt-6 flex h-11 w-full items-center justify-center gap-2.5 rounded-[10px] bg-brass text-[13.5px] font-semibold text-brass-ink shadow-[0_1px_0_rgba(255,255,255,.18)_inset,0_10px_24px_-14px_var(--accent)] transition-colors duration-150 hover:bg-brass-hover active:translate-y-px disabled:cursor-not-allowed disabled:opacity-60"
+              className="mt-6 flex h-11 w-full items-center justify-center gap-2.5 rounded-[10px] bg-brass text-[13.5px] font-semibold text-brass-ink shadow-[0_1px_0_rgba(255,255,255,.18)_inset] transition-colors duration-150 hover:bg-brass-hover active:translate-y-px disabled:cursor-not-allowed disabled:opacity-60"
             >
               {loggingIn ? (
                 <>

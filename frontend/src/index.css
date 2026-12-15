@@ -19,7 +19,7 @@
 
   --text: #edeae4;
   --text-muted: #9c9a93;
-  --text-subtle: #7a7c82;
+  --text-subtle: #878990;
 
   --accent: #d9a441;
   --accent-hover: #e7b75c;
@@ -61,13 +61,13 @@
 
   --text: #191713;
   --text-muted: #5c574e;
-  --text-subtle: #6f695e;
+  --text-subtle: #625c52;
 
-  --accent: #9a6b12;
-  --accent-hover: #7e560c;
+  --accent: #85590c;
+  --accent-hover: #6e4a0a;
   --accent-ink: #fff9ec;
-  --accent-soft: rgba(154, 107, 18, 0.08);
-  --accent-line: rgba(154, 107, 18, 0.26);
+  --accent-soft: rgba(133, 89, 12, 0.08);
+  --accent-line: rgba(133, 89, 12, 0.26);
 
   --success: #2f7d52;
   --success-soft: rgba(47, 125, 82, 0.07);
@@ -81,7 +81,7 @@
 
   --shadow: 0 1px 2px rgba(60, 45, 20, 0.05), 0 18px 40px -24px rgba(60, 45, 20, 0.28);
   --shadow-lg: 0 1px 2px rgba(60, 45, 20, 0.06), 0 34px 64px -30px rgba(60, 45, 20, 0.3);
-  --glow: radial-gradient(58% 52% at 50% 0%, rgba(154, 107, 18, 0.07), transparent 72%);
+  --glow: radial-gradient(58% 52% at 50% 0%, rgba(133, 89, 12, 0.07), transparent 72%);
 
   --grain: 0.036;
   --code-bg: #1b1a17;
@@ -186,10 +186,9 @@
   }
 
   .micro {
-    font-size: 11px;
+    font-size: 11.5px;
     line-height: 1.4;
-    letter-spacing: 0.12em;
-    text-transform: uppercase;
+    letter-spacing: 0.02em;
     color: var(--text-subtle);
     font-weight: 500;
   }

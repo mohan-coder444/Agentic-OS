@@ -2,13 +2,38 @@ import { getMistral, getOpenRouterCoding, getModelForIntent, getGroq, getBedrock
 import { findModel } from "../config/models.js";
 import { track } from "../config/ledger.js";
 import { AgentError } from "../utils/agentError.js";
+import { localInference, workspaceMessages } from "./workspace.js";
+import { findHostedModel, hostedChat } from "../config/hosted.js";
+import { editWebsite, isCompletePage } from "./websiteEdit.js";
+
+// A long CSS preamble alone can exceed the old size check. Only send a
+// complete document to srcDoc, even when the model forgets its closing fence.
+function hostedPage(content, openRouterBuild) {
+  if (!openRouterBuild) {
+    const match = content.match(/```html\s*([\s\S]*?)```/i) || content.match(/```\s*([\s\S]*?)```/);
+    const html = (match ? match[1] : content).trim();
+    return html.length > 200 ? html : null;
+  }
+  const html = content.trim().replace(/^```(?:html)?\s*/i, "").replace(/```$/, "").trimEnd();
+  // Same complete-page check website editing validates its results with.
+  return isCompletePage(html) ? html : null;
+}
 
 export const codingAgent = async (state) => {
+  // A follow-up edit of a saved site is handled before intent classification
+  // and normal generation, so it can never become a full rewrite, a silent
+  // provider fallback, or an extra inference call on a model that cannot edit.
+  if (state?.baseFiles !== undefined) return editWebsite(state);
   const prompt = state.prompt || "";
-  const modelChoice = findModel(state.model);
+  const requested = findModel(state.model);
+  // A named hosted model is an explicit choice; "auto" still follows the local preference.
+  const localOnly = localInference(state, process.env, { hostedChoice: !["auto", "local"].includes(requested.provider) });
+  const modelChoice = localOnly && requested.provider !== "local" ? findModel("local:qwen2.5-coder:3b") : requested;
   // Intent classification (as per Part 2 Hour 1)
   let intent = "code-generation";
-  if (modelChoice.provider !== "local") {
+  // Named hosted choices go only to that provider, so skip the intent check.
+  const hosted = findHostedModel(modelChoice.id);
+  if (modelChoice.provider !== "local" && !hosted) {
     try {
       const intentLlm = getOpenRouterCoding() || (await import("../config/llm.js").then((m) => m.getGroq()))?.();
       // Use a cheap model for intent
@@ -21,7 +46,7 @@ export const codingAgent = async (state) => {
       }
     } catch {}
   }
-  console.log(`[coding] intent=${intent} for "${prompt.slice(0,30)}"`);
+  console.log(`[coding] intent=${intent}`);
 
   // If not code-generation, return markdown explanation (no artifacts)
   if (intent !== "code-generation") {
@@ -63,10 +88,16 @@ export const codingAgent = async (state) => {
     console.log(`[coding] reference material attached: ${state.extractedText.length} chars`);
   }
 
+  const openRouterBuild = hosted?.provider === "openrouter";
+  const outputFormat = openRouterBuild
+    ? `Return only a complete, compact HTML document from <!doctype html> through </html>. No Markdown or prose.
+Embed CSS and JavaScript in the file. Keep the page under 5000 tokens. Show content even if scripts or external assets fail.`
+    : `OUTPUT FORMAT (strict): Return ONLY valid JSON. No prose, no markdown fences.
+{"files":[{"name":"index.html","content":"..."},{"name":"style.css","content":"..."},{"name":"script.js","content":"..."}]}`;
+
   const systemPrompt = `You are Nexus AI, a senior frontend engineer + designer that ships production-quality single-page websites.
 
-OUTPUT FORMAT (strict): Return ONLY valid JSON. No prose, no markdown fences.
-{"files":[{"name":"index.html","content":"..."},{"name":"style.css","content":"..."},{"name":"script.js","content":"..."}]}
+${outputFormat}
 
 DESIGN RULES (non-negotiable):
 - Design language must match the request. If ambiguous, pick a distinctive aesthetic: dark editorial, glassmorphism, brutalist, retro-terminal, or modern minimal — NEVER generic Bootstrap.
@@ -103,8 +134,9 @@ User request: ${prompt}`;
             systemPrompt +
             "\n\nOUTPUT OVERRIDE for this call: instead of the JSON format above, output ONE complete runnable HTML file with embedded <style> and <script>, wrapped in a ```html code block. Nothing before or after the fence.",
         },
+        ...workspaceMessages(state.workspaceContext),
         { role: "user", content: prompt },
-      ], { temperature: 0.3, maxTokens: 8000, model: modelChoice.id, ledgerAgent: "coding" });
+      ], { temperature: 0.3, maxTokens: 8000, model: modelChoice.id, ledgerAgent: "coding", localOnly });
       const match = content.match(/```html\s*([\s\S]*?)```/i) || content.match(/```\s*([\s\S]*?)```/);
       const html = (match ? match[1] : content).trim();
       if (html.length > 200) {
@@ -119,7 +151,32 @@ User request: ${prompt}`;
     throw new AgentError("LOCAL_MODEL_NOT_RUNNING", "The local model did not return a usable build. Check the selected model in Cookbook and try again.");
   }
 
-  // Explicit hosted models retain the existing automatic fallback on failure.
+  // A named hosted provider is never replaced on failure.
+  if (hosted) {
+    const { content, model } = await hostedChat(modelChoice.id, [
+      {
+        role: "system",
+        content:
+          openRouterBuild ? systemPrompt : systemPrompt +
+          "\n\nOUTPUT OVERRIDE for this call: instead of the JSON format above, output ONE complete runnable HTML file with embedded <style> and <script>, wrapped in a ```html code block. Nothing before or after the fence.",
+      },
+      { role: "user", content: prompt },
+    ], {
+      temperature: 0.3, ledgerAgent: "coding",
+      maxTokens: openRouterBuild ? 16384 : 8000,
+      timeoutMs: openRouterBuild ? 240_000 : undefined,
+    });
+    const html = hostedPage(content, openRouterBuild);
+    if (!html) {
+      throw new AgentError("MODEL_UNAVAILABLE", `${modelChoice.label} did not return a usable page. Try again or pick another model.`);
+    }
+    return {
+      aiResponse: "code generated successfully",
+      artifacts: [{ id: Date.now(), type: "project", files: [{ name: "index.html", content: html }], modelUsed: model }],
+    };
+  }
+
+  // Older explicit hosted models retain the existing automatic fallback on failure.
   if (modelChoice.provider !== "auto") {
     console.log(`[coding] explicit model=${modelChoice.id} provider=${modelChoice.provider}`);
     try {

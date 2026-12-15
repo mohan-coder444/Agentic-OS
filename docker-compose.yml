@@ -87,7 +87,10 @@ services:
     expose:
       - "8003"
     env_file: ./backend/services/agent/.env
+    volumes:
+      - nexus_apps:/data/nexus
     environment:
+      - NEXUS_DATA_DIR=/data/nexus
       - REDIS_URL=redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in the root .env}@redis:6379
       - CHAT_SERVICE_URL=http://chat:8002
       - COOKBOOK_SERVICE_URL=http://cookbook:8004
@@ -140,6 +143,7 @@ services:
     restart: unless-stopped
 
 volumes:
+  nexus_apps:
   redis_data:
   cookbook_models:
   cookbook_data:

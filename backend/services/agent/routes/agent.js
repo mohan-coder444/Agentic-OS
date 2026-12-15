@@ -2,6 +2,7 @@ import express from "express";
 import { runAgent, listAgents } from "../controllers/agentController.js";
 import { addDocuments, similaritySearch, listDocs } from "../vector/vectorStore.js";
 import { CODING_MODELS } from "../config/models.js";
+import { availableHostedModels, findHostedModel } from "../config/hosted.js";
 import { summary as ledgerSummary } from "../config/ledger.js";
 import { extractPdfText, extractPptxText } from "../utils/extractText.js";
 import upload from "../config/multer.js";
@@ -9,7 +10,11 @@ import path from "path";
 import { uploadDir } from "../config/multer.js";
 import { validate } from "../../../shared/http/validate.mjs";
 import { fail } from "../../../shared/http/errors.mjs";
-import { runBodySchema, vectorIngestSchema, vectorSearchSchema } from "../schemas.js";
+import { generateBodySchema, runBodySchema, vectorIngestSchema, vectorSearchSchema } from "../schemas.js";
+import { generateProject } from "../generation.js";
+import { checkAgentLimit } from "../config/agentLimits.js";
+import mcp, { requireUser } from "../mcp/router.js";
+import projects from "../projects/router.js";
 
 // Identity comes only from the gateway, which verifies the session and sets
 // x-user-id (spec §3). This service is reachable only on the Docker network.
@@ -27,7 +32,9 @@ router.get("/agents", listAgents);
 // The gateway requires a signed-in session for this route; the frontend is
 // always signed in when it fetches this, and caches the result on mount.
 router.get("/models", async (req, res) => {
-  const models = [...CODING_MODELS];
+  // Gemini and Mistral appear only when their key is set on the server.
+  const keyed = new Set(availableHostedModels().map((model) => model.id));
+  const models = CODING_MODELS.filter((model) => !findHostedModel(model.id) || keyed.has(model.id));
   const cookbook = (process.env.COOKBOOK_SERVICE_URL || "http://cookbook:8004").replace(/\/$/, "");
   try {
     const r = await fetch(`${cookbook}/serve/models`, { signal: AbortSignal.timeout(8000) });
@@ -46,9 +53,29 @@ router.get("/models", async (req, res) => {
   } catch (e) {
     console.warn("[agent] cookbook serve list unavailable:", e.message);
   }
-  res.json({ models });
+  res.json({ models, chatModels: availableHostedModels() });
 });
+// Chat's menu needs only the keyed hosted models, without the Cookbook lookup.
+router.get("/models/chat", (req, res) => res.json({ chatModels: availableHostedModels() }));
 router.post("/run", validate({ body: runBodySchema }), runAgent);
+router.use("/mcp", mcp);
+router.use("/projects", projects);
+// Same identity rule as the MCP and project routers: present, non-blank, at most 200 characters.
+router.post("/generate-project", requireUser, validate({ body: generateBodySchema }), async (req, res) => {
+  const user = { userId: req.headers["x-user-id"] };
+  const controller = new AbortController();
+  res.once("close", () => controller.abort());
+  try {
+    await checkAgentLimit("coding", user.userId);
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(120_000)]);
+    res.json(await generateProject(req.valid.body, { signal }));
+  } catch (error) {
+    if (controller.signal.aborted) return;
+    if (error.code === "RATE_LIMITED") return res.status(429).json({ message: error.message });
+    if (error.status === 422) return res.status(422).json({ message: "Two local proposals failed validation. Refine the request or edit the fields manually." });
+    res.status(503).json({ message: "Local generation unavailable. Check Ollama and qwen2.5-coder:3b, or edit the fields manually." });
+  }
+});
 
 // Token ledger — per-request LLM usage totals. No prompts or contents,
 // only counts and timings. Session-gated like /models; same sensitivity class.

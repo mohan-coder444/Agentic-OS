@@ -10,7 +10,7 @@ const BASE =
 
 const BUTTON_VARIANTS = {
   primary:
-    "bg-brass text-brass-ink shadow-[0_1px_0_rgba(255,255,255,.18)_inset,0_8px_18px_-12px_var(--accent)] hover:bg-brass-hover active:translate-y-px",
+    "bg-brass text-brass-ink shadow-[0_1px_0_rgba(255,255,255,.18)_inset] hover:bg-brass-hover active:translate-y-px",
   secondary:
     "border border-line bg-surface2 text-ink hover:border-line-strong hover:bg-surface3 active:translate-y-px",
   ghost: "border border-transparent text-muted hover:bg-surface2 hover:text-ink",
@@ -213,7 +213,8 @@ export function Skeleton({ className }) {
   return <div className={cx("shimmer rounded-md", className)} aria-hidden="true" />;
 }
 
-export function EmptyState({ icon: Icon, title, body, children, className }) {
+export function EmptyState({ icon: Icon, title, body, children, className, headingLevel = 3 }) {
+  const Heading = `h${headingLevel}`;
   return (
     <div className={cx("flex flex-col items-center justify-center gap-3 px-6 py-12 text-center", className)}>
       {Icon && (
@@ -221,7 +222,7 @@ export function EmptyState({ icon: Icon, title, body, children, className }) {
           <Icon className="h-5 w-5" aria-hidden="true" />
         </span>
       )}
-      <h3 className="font-display text-[24px] leading-tight tracking-[-0.01em] text-ink">{title}</h3>
+      <Heading className="font-display text-[24px] leading-tight tracking-[-0.01em] text-ink">{title}</Heading>
       {body && <p className="max-w-sm text-[13px] leading-relaxed text-muted">{body}</p>}
       {children}
     </div>

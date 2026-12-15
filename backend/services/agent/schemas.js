@@ -8,6 +8,7 @@
 // is accepted but those keys never reach a handler.
 
 import { z } from "zod";
+import { validateDefinition } from "./projects/definition.js";
 
 const MAX_PROMPT = 20000;
 const MAX_EXTRACTED = 500000;
@@ -49,9 +50,29 @@ const objectId = z
   .string()
   .regex(/^[0-9a-f]{24}$/i, "must be a 24-character hex id");
 
+const text = (max) => z.string().min(1).max(max).refine((v) => v.trim().length > 0);
+const workspaceContext = z.strictObject({
+  skills: z.array(z.strictObject({ name: text(100), body: text(6000) })).max(3),
+  toolResult: z.strictObject({ label: text(100), text: text(8000) }).optional(),
+}).optional();
+
+export const generateBodySchema = z.strictObject({
+  prompt: text(4000),
+  workspaceContext,
+  definition: z.unknown().transform((value, ctx) => {
+    try {
+      return validateDefinition(value);
+    } catch {
+      ctx.addIssue({ code: "custom", message: "Invalid starting definition." });
+      return z.NEVER;
+    }
+  }).optional(),
+});
+
 export const runBodySchema = z
   .object({
     prompt: z.string().min(1).max(MAX_PROMPT),
+    workspaceContext,
     agent: z
       .string()
       .transform((v) => v.trim().toLowerCase())
@@ -59,12 +80,53 @@ export const runBodySchema = z
       .optional(),
     model: z.string().max(MAX_MODEL).optional(),
     conversationId: objectId.optional(),
+    // An edit of a saved website: paired fields only, resolved and saved by
+    // the controller. No files travel in this body — the server fetches the
+    // current saved files itself, so client-supplied source is never used.
+    buildId: objectId.optional(),
+    expectedVersion: z.number().int().positive().optional(),
     fileName: fileName.optional(),
     fileType: z.enum(FILE_TYPES).optional(),
     extractedText: z.string().max(MAX_EXTRACTED).optional(),
     retry: z.boolean().optional().default(false),
   })
   .superRefine((body, ctx) => {
+    // Refused here, before the prompt is stored, rather than dropping the context.
+    if (body.workspaceContext && ["pdf", "ppt", "image", "image_gen"].includes(body.agent)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["workspaceContext"],
+        message: "PDF, slide and image agents can't use selected skills or a tool result. Clear them, or choose Chat, Local or Coding.",
+      });
+    }
+    // Website edits arrive as a paired buildId + expectedVersion on an
+    // explicit coding request with no conversation. Anything else is a
+    // misdirected edit field, refused here before it can reach a handler.
+    const hasBuildId = body.buildId !== undefined;
+    const hasExpectedVersion = body.expectedVersion !== undefined;
+    if (hasBuildId !== hasExpectedVersion) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [hasBuildId ? "expectedVersion" : "buildId"],
+        message: "buildId and expectedVersion must be sent together to edit a saved website.",
+      });
+    }
+    if (hasBuildId || hasExpectedVersion) {
+      if (body.conversationId) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["buildId"],
+          message: "A saved website edit cannot be part of a conversation. Remove the conversation, or start a new build.",
+        });
+      }
+      if (body.agent !== "coding") {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["agent"],
+          message: "Editing a saved website needs the coding agent. Choose Coding, then send the edit again.",
+        });
+      }
+    }
     if (body.agent === "image-analyzer" && !body.fileName) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,

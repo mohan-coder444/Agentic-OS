@@ -453,21 +453,21 @@ export default function Cookbook() {
                   className="pl-9"
                 />
               </div>
-              <Select value={useCase} onChange={(e) => setUseCase(e.target.value)} className="w-[132px]">
+              <Select aria-label="Filter by use" value={useCase} onChange={(e) => setUseCase(e.target.value)} className="w-[132px]">
                 {USE_CASES.map((u) => (
                   <option key={u} value={u}>
                     {u || "All uses"}
                   </option>
                 ))}
               </Select>
-              <Select value={quant} onChange={(e) => setQuant(e.target.value)} className="w-[132px]">
+              <Select aria-label="Filter by quantization" value={quant} onChange={(e) => setQuant(e.target.value)} className="w-[132px]">
                 {QUANTS.map((q) => (
                   <option key={q} value={q}>
                     {q || "All quants"}
                   </option>
                 ))}
               </Select>
-              <Select value={sort} onChange={(e) => setSort(e.target.value)} className="w-[132px]">
+              <Select aria-label="Sort models" value={sort} onChange={(e) => setSort(e.target.value)} className="w-[132px]">
                 {SORTS.map((s) => (
                   <option key={s} value={s}>
                     Sort: {s}
@@ -533,6 +533,7 @@ export default function Cookbook() {
               ) : models.length === 0 ? (
                 <EmptyState
                   icon={HiOutlineCpuChip}
+                  headingLevel={2}
                   title="No models match"
                   body="Clear a filter or rescan the hardware to pull a fresh list."
                 />

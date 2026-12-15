@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { useSelector, useDispatch } from "react-redux";
+import { useSelector } from "react-redux";
+import { useWorkspaceDispatch } from "../store";
 import {
   HiOutlineArrowDownTray,
   HiOutlineArrowRightStartOnRectangle,
   HiOutlineArrowUp,
+  HiOutlineArrowsRightLeft,
   HiOutlineChatBubbleLeftRight,
   HiOutlineChevronDown,
   HiOutlineCodeBracket,
@@ -12,22 +14,30 @@ import {
   HiOutlineDocumentText,
   HiOutlineEllipsisHorizontal,
   HiOutlineGlobeAlt,
-  HiOutlineMicrophone,
   HiOutlinePaperClip,
   HiOutlinePhoto,
   HiOutlinePlus,
   HiOutlinePresentationChartBar,
-  HiOutlineSparkles,
   HiOutlineTrash,
   HiOutlineXMark,
 } from "react-icons/hi2";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { setBuilds, removeBuild, setActiveBuildId } from "../slices/builderSlice";
+import {
+  destroyedSelectionFor,
+  isEphemeralBuildId,
+  planRefreshRestore,
+  readBuildFocus,
+  readSelectedBuildId,
+  writeBuildFocus,
+  writeSelectedBuildId,
+} from "../websiteBuild";
 import CodePreview from "./CodePreview";
 import ArtifactPanel from "./ArtifactPanel";
 import LoadingAnimation from "./LoadingAnimation";
 import BuildView from "./BuildView";
+import { ContextBar, useWorkspace } from "../workspace";
 import api from "../axios";
 import { describeAgentError } from "../agentError";
 import { Avatar, Mark } from "../brand";
@@ -48,7 +58,7 @@ import {
 } from "../slices/chatSlice";
 
 const AGENTS = [
-  { id: "auto", label: "Auto", icon: HiOutlineSparkles },
+  { id: "auto", label: "Auto", icon: HiOutlineArrowsRightLeft },
   { id: "chat", label: "Chat", icon: HiOutlineChatBubbleLeftRight },
   { id: "local", label: "Local", icon: HiOutlineCpuChip },
   { id: "search", label: "Search", icon: HiOutlineGlobeAlt },
@@ -75,6 +85,23 @@ function shortModel(name) {
   return (name || "").replace(/^local:/, "");
 }
 
+function browserStorage(kind) {
+  try {
+    if (typeof window === "undefined") return null;
+    return kind === "session" ? window.sessionStorage : window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+function browserOrigin() {
+  try {
+    return typeof window === "undefined" ? "" : window.location.origin;
+  } catch {
+    return "";
+  }
+}
+
 // Agents throw instead of returning an empty answer, so a 200 without text is
 // a contract violation. Surface it as a failure rather than printing a stand-in
 // into an assistant bubble (spec §3.5 removed the "No response" fallback).
@@ -94,12 +121,14 @@ function requireReply(data) {
 }
 
 export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
-  const dispatch = useDispatch();
+  const { workspaceContext } = useWorkspace();
+  const dispatch = useWorkspaceDispatch();
   const toast = useToast();
   const confirm = useConfirm();
   const { conversations, activeId, messages, view, errors } = useSelector((s) => s.chat);
-  const { builds, activeBuildId } = useSelector((s) => s.builder);
+  const { builds, buildsById, activeBuildId } = useSelector((s) => s.builder);
   const user = useSelector((s) => s.user.userData);
+  const ownerId = user?._id || null;
 
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
@@ -108,12 +137,21 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
   const [selectedAgent, setSelectedAgent] = useState("auto");
   const [localModels, setLocalModels] = useState([]);
   const [selectedLocalModel, setSelectedLocalModel] = useState("auto");
+  // Gemini/Mistral models the server has keys for; "default" keeps the Groq chat model.
+  const [chatModels, setChatModels] = useState([]);
+  const [selectedChatModel, setSelectedChatModel] = useState("default");
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [conversationsError, setConversationsError] = useState(false);
 
   const fileInputRef = useRef(null);
   const textareaRef = useRef(null);
   const threadRef = useRef(null);
   const modelMenuRef = useRef(null);
+  // Until the builds list has loaded and the refresh-restore plan has run,
+  // the persistence effects below must not overwrite the remembered
+  // selection/focus they are about to read. State (not a ref) so the
+  // effects re-run once it settles even if nothing else changed.
+  const [restoreSettled, setRestoreSettled] = useState(false);
 
   const activeMessages = messages[activeId] || [];
   const activeConversation = conversations.find((c) => c._id === activeId);
@@ -166,21 +204,84 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
       .catch(() => {});
   }, [selectedAgent]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Load conversations on mount.
+  // Hosted chat models (Gemini, Mistral) the server has keys for.
   useEffect(() => {
+    api
+      .get("/agent/models/chat")
+      .then((r) => setChatModels(Array.isArray(r.data.chatModels) ? r.data.chatModels : []))
+      .catch(() => {});
+  }, []);
+
+  // A choice the server no longer offers falls back to the default chat model.
+  useEffect(() => {
+    if (selectedChatModel !== "default" && !chatModels.some((m) => m.id === selectedChatModel)) {
+      setSelectedChatModel("default");
+    }
+  }, [chatModels, selectedChatModel]);
+
+  // Each pill has its own menu, so switching pills closes the open one.
+  useEffect(() => setModelMenuOpen(false), [selectedAgent]);
+
+  // Load conversations on mount.
+  const loadConversations = () => {
     api
       .get("/chat/conversations")
-      .then((r) => dispatch(setConversations(r.data.conversations)))
-      .catch(() => {});
-  }, [dispatch]);
+      .then((r) => {
+        setConversationsError(false);
+        dispatch(setConversations(r.data.conversations));
+      })
+      .catch(() => setConversationsError(true));
+  };
 
-  // Load build sessions on mount — same pattern as conversations.
   useEffect(() => {
+    loadConversations();
+  }, [dispatch]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Load build sessions on mount — same pattern as conversations. Once the
+  // list lands, restore this account's last selected website from storage
+  // (id only); the Build view itself reopens only when this tab was on it.
+  useEffect(() => {
+    setRestoreSettled(false);
+    const ownerAtLoad = ownerId;
+    const origin = browserOrigin();
     api
       .get("/chat/builds")
-      .then((r) => dispatch(setBuilds(r.data.builds || [])))
-      .catch(() => {});
-  }, [dispatch]);
+      .then((r) => {
+        const builds = r.data.builds || [];
+        dispatch(setBuilds(builds));
+        if (ownerAtLoad) {
+          const storedId = readSelectedBuildId(browserStorage("local"), ownerAtLoad, origin);
+          const plan = planRefreshRestore({
+            builds,
+            storedId,
+            hadBuildFocus: readBuildFocus(browserStorage("session"), ownerAtLoad, origin),
+          });
+          if (plan.buildId) dispatch(setActiveBuildId(plan.buildId));
+          else if (storedId) writeSelectedBuildId(browserStorage("local"), ownerAtLoad, null, origin);
+          if (plan.view) dispatch(setView(plan.view));
+        }
+        setRestoreSettled(true);
+      })
+      .catch((e) => {
+        setRestoreSettled(true);
+        console.warn("builds failed to load:", e?.response?.status || e?.message);
+      });
+  }, [dispatch, ownerId]);
+
+  // Persist only the selected website's id, per account and origin. Clearing
+  // follows the selection (New build, deletion, an unsaved draft), so a
+  // deleted or abandoned site is never reopened on the next refresh.
+  useEffect(() => {
+    if (!restoreSettled || !ownerId) return;
+    writeSelectedBuildId(browserStorage("local"), ownerId, activeBuildId, browserOrigin());
+  }, [activeBuildId, ownerId, restoreSettled]);
+
+  // Tab-specific focus: remember that this tab was on Build so a refresh
+  // reopens it there instead of hijacking a tab that was in Chats.
+  useEffect(() => {
+    if (!restoreSettled || !ownerId) return;
+    writeBuildFocus(browserStorage("session"), ownerId, view === "build", browserOrigin());
+  }, [view, ownerId, restoreSettled]);
 
   // Load messages when active changes.
   useEffect(() => {
@@ -188,7 +289,7 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
     api
       .get(`/chat/conversations/${activeId}/messages`)
       .then((r) => dispatch(setMessages({ conversationId: activeId, messages: r.data.messages })))
-      .catch(() => {});
+      .catch((e) => console.warn("messages failed to load:", e?.response?.status || e?.message));
   }, [activeId, messages, dispatch]);
 
   // Auto-grow the composer up to a ceiling; scroll the thread to the latest turn.
@@ -233,6 +334,37 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
     }
   };
 
+  // Clicking a website always lands in Build — including from Chats, where
+  // the sidebar lists builds below the conversations.
+  const activateBuild = (build) => {
+    dispatch(setActiveBuildId(build._id));
+    dispatch(setView("build"));
+    onSidebarOpenChange?.(false);
+  };
+
+  // New build always starts a separate website. An unsaved generated draft
+  // is never discarded silently: its removal is asked for out loud, because
+  // refresh or account switching would lose it without asking.
+  const handleNewBuild = async () => {
+    const active = activeBuildId ? buildsById[activeBuildId] : null;
+    if (active?._ephemeral || isEphemeralBuildId(activeBuildId)) {
+      const label = active?.title || "this unsaved site";
+      const ok = await confirm({
+        title: "Discard unsaved site?",
+        body: `“${label}” was generated but never saved. Starting a new build discards this unsaved copy permanently — download it first if you need it.`,
+        confirmLabel: "Discard unsaved site",
+        tone: "danger",
+      });
+      if (!ok) return;
+      dispatch(removeBuild(activeBuildId));
+    } else {
+      // Dispatching even when already null bumps the selection epoch, which
+      // invalidates any in-flight generation started from the blank state.
+      dispatch(setActiveBuildId(null));
+    }
+    onSidebarOpenChange?.(false);
+  };
+
   // Optimistic delete: drop from Redux first so the row disappears instantly,
   // then restore by refetching if the server rejects it.
   const handleDeleteConversation = async (event, conversation) => {
@@ -266,19 +398,44 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
   const handleDeleteBuild = async (event, build) => {
     event.stopPropagation();
     event.preventDefault();
-    const label = build.title || "this build";
-    const ok = await confirm({
-      title: "Delete build?",
-      body: `“${label}” and its generated files will be removed permanently.`,
-      confirmLabel: "Delete",
-      tone: "danger",
-    });
+    const label = build.title || "this website";
+    const ephemeral = Boolean(build._ephemeral || buildsById[build._id]?._ephemeral || isEphemeralBuildId(build._id));
+    const ok = await confirm(
+      ephemeral
+        ? {
+            title: "Discard unsaved site?",
+            body: `“${label}” was generated but never saved to your account. Discarding it removes this unsaved copy permanently.`,
+            confirmLabel: "Discard unsaved site",
+            tone: "danger",
+          }
+        : {
+            title: "Delete website?",
+            body: `“${label}” and every version of this website will be removed permanently.`,
+            confirmLabel: "Delete website",
+            tone: "danger",
+          }
+    );
     if (!ok) return;
 
     dispatch(removeBuild(build._id));
+    if (ephemeral) {
+      // Never saved server-side, so there is nothing to DELETE — local
+      // removal is the whole operation.
+      toast.info("Unsaved site discarded", "It was never saved to your account.");
+      return;
+    }
     try {
       await api.delete(`/chat/builds/${build._id}`);
-      toast.success("Build deleted");
+      toast.success("Website deleted");
+      const destroyed = destroyedSelectionFor(build._id);
+      const origin = browserOrigin();
+      if (
+        ownerId &&
+        destroyed &&
+        readSelectedBuildId(browserStorage("local"), ownerId, origin) === destroyed
+      ) {
+        writeSelectedBuildId(browserStorage("local"), ownerId, null, origin);
+      }
     } catch (err) {
       console.error("delete build failed:", err.response?.data || err.message);
       toast.error("Delete failed", err.response?.data?.message || err.message);
@@ -302,11 +459,13 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
     setSending(true);
     const body = {
       prompt: content,
+      workspaceContext,
       conversationId: activeId,
       agent,
       ...(upload ? { fileName: upload.fileName, fileType: upload.fileType } : {}),
     };
     if (agent === "local" && selectedLocalModel !== "auto") body.model = selectedLocalModel;
+    if (agent === "chat" && selectedChatModel !== "default") body.model = selectedChatModel;
     try {
       const agentRes = await api.post("/agent/run", body);
       const realContent = requireReply(agentRes.data);
@@ -316,6 +475,8 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
         _id: `a-${Date.now() + 1}`,
         role: "assistant",
         content: realContent,
+        routing: agentRes.data.routing,
+        route: agentRes.data.route,
         artifacts,
         createdAt: new Date().toISOString(),
       };
@@ -327,7 +488,7 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
         dispatch(updateConversationTitle({ id: activeId, title: content.slice(0, 50) }));
       }
     } catch (e) {
-      console.error("agent error:", e);
+      console.error("agent error:", e.response?.status || e.code);
       // Keep the user's message on screen. The agent stores it before it runs,
       // so for a model failure it already exists in the transcript; for a
       // request refused before that (400/403/413/429) it was never stored, so
@@ -350,6 +511,7 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
           prompt: content,
           agent,
           model: body.model,
+          workspaceContext: body.workspaceContext,
           fileName: body.fileName,
           fileType: body.fileType,
         },
@@ -369,6 +531,7 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
       // if any earlier attempt already stored it.
       const res = await api.post("/agent/run", {
         prompt: error.prompt,
+        workspaceContext: error.workspaceContext,
         conversationId: activeId,
         agent: error.agent,
         ...(error.model ? { model: error.model } : {}),
@@ -379,6 +542,8 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
         _id: `a-${Date.now()}`,
         role: "assistant",
         content: requireReply(res.data),
+        routing: res.data.routing,
+        route: res.data.route,
         artifacts: res.data.artifacts || [],
         createdAt: new Date().toISOString(),
       };
@@ -386,7 +551,11 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
       dispatch(clearError(activeId));
       const messages = await api.get(`/chat/conversations/${activeId}/messages`).catch(() => null);
       if (messages?.data?.messages) {
-        dispatch(setMessages({ conversationId: activeId, messages: messages.data.messages }));
+        const restored = messages.data.messages;
+        if (restored.at(-1)?.role === "assistant" && restored.at(-1).content === assistantMsg.content) {
+          Object.assign(restored.at(-1), { routing: assistantMsg.routing, route: assistantMsg.route });
+        }
+        dispatch(setMessages({ conversationId: activeId, messages: restored }));
       }
     } catch (e) {
       const info = describeAgentError(e);
@@ -486,10 +655,25 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
   };
 
   const isChats = view === "chats";
+  // Several untitled threads would all be announced as "New chat"; number them for screen readers.
+  const untitledNames = new Map();
+  conversations.forEach((c) => {
+    if (!c.title || c.title === "New chat") untitledNames.set(c._id, `New chat ${untitledNames.size + 1}`);
+  });
+  const chatMenu = selectedAgent === "chat" && chatModels.length > 0;
+  const localMenu = selectedAgent === "local" && localModels.length > 0;
   const modelLabel =
     selectedAgent === "local" && selectedLocalModel !== "auto"
       ? shortModel(selectedLocalModel)
-      : "auto · best fit";
+      : selectedAgent === "chat" && selectedChatModel !== "default"
+        ? chatModels.find((m) => m.id === selectedChatModel)?.label || selectedChatModel
+        : selectedAgent === "chat"
+          ? "default chat model"
+          : "auto · best fit";
+  const menuOptions = chatMenu
+    ? [{ value: "default", label: "Default chat model" }, ...chatModels.map((m) => ({ value: m.id, label: m.label }))]
+    : [{ value: "auto", label: "Auto · Cookbook default" }, ...localModels.map((m) => ({ value: `local:${m.name}`, label: m.label || m.name }))];
+  const menuValue = chatMenu ? selectedChatModel : selectedLocalModel;
   const canSend = !!input.trim() && !sending;
 
   return (
@@ -523,10 +707,7 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
           ) : (
             <button
               type="button"
-              onClick={() => {
-                dispatch(setActiveBuildId(null));
-                onSidebarOpenChange?.(false);
-              }}
+              onClick={handleNewBuild}
               className="flex h-[38px] items-center justify-center gap-2 rounded-[10px] bg-brass text-[13px] font-semibold text-brass-ink shadow-[0_1px_0_rgba(255,255,255,.18)_inset,0_8px_18px_-12px_var(--accent)] transition-colors hover:bg-brass-hover active:translate-y-px"
             >
               <HiOutlinePlus className="h-4 w-4" aria-hidden="true" />
@@ -570,22 +751,37 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
             <>
               <SideLabel text="Recent" count={conversations.length} />
               {conversations.length === 0 ? (
-                <p className="px-2.5 pb-2 pt-1 text-[11.5px] leading-relaxed text-subtle">
-                  No conversations yet. Start one above.
-                </p>
+                conversationsError ? (
+                  <>
+                    <div role="alert" className="mx-1 mb-2 rounded-lg border border-[color:var(--danger-line)] bg-[color:var(--danger-soft)] px-2.5 py-2">
+                      <p className="text-[12px] font-medium leading-snug text-ink">Couldn't load conversations.</p>
+                      <p className="mt-0.5 text-[11.5px] leading-snug text-muted">
+                        The chat service didn't answer. New messages still work.
+                      </p>
+                      <Button size="sm" variant="secondary" className="mt-2" onClick={loadConversations}>
+                        Try again
+                      </Button>
+                    </div>
+                  </>
+                ) : (
+                  <p className="px-2.5 pb-2 pt-1 text-[11.5px] leading-relaxed text-subtle">
+                    No conversations yet. Start one above.
+                  </p>
+                )
               ) : (
                 conversations.map((c) => (
                   <SideRow
                     key={c._id}
                     icon={HiOutlineChatBubbleLeftRight}
                     title={c.title || "New chat"}
+                    accessibleTitle={untitledNames.get(c._id)}
                     active={activeId === c._id}
                     onActivate={() => {
                       dispatch(setActiveId(c._id));
                       onSidebarOpenChange?.(false);
                     }}
                     onDelete={(event) => handleDeleteConversation(event, c)}
-                    deleteLabel={`Delete conversation: ${c.title || "New chat"}`}
+                    deleteLabel={`Delete conversation: ${untitledNames.get(c._id) || c.title}`}
                   />
                 ))
               )}
@@ -599,12 +795,9 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
                       icon={HiOutlineCodeBracketSquare}
                       title={b.title || "Untitled build"}
                       active={activeBuildId === b._id}
-                      onActivate={() => {
-                        dispatch(setActiveBuildId(b._id));
-                        onSidebarOpenChange?.(false);
-                      }}
+                      onActivate={() => activateBuild(b)}
                       onDelete={(event) => handleDeleteBuild(event, b)}
-                      deleteLabel={`Delete build: ${b.title || "Untitled"}`}
+                      deleteLabel={`${b._ephemeral ? "Discard unsaved site" : "Delete website"}: ${b.title || "Untitled"}`}
                     />
                   ))}
                 </>
@@ -624,12 +817,9 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
                     icon={HiOutlineCodeBracketSquare}
                     title={b.title || "Untitled build"}
                     active={activeBuildId === b._id}
-                    onActivate={() => {
-                      dispatch(setActiveBuildId(b._id));
-                      onSidebarOpenChange?.(false);
-                    }}
+                    onActivate={() => activateBuild(b)}
                     onDelete={(event) => handleDeleteBuild(event, b)}
-                    deleteLabel={`Delete build: ${b.title || "Untitled"}`}
+                    deleteLabel={`${b._ephemeral ? "Discard unsaved site" : "Delete website"}: ${b.title || "Untitled"}`}
                   />
                 ))
               )}
@@ -666,6 +856,10 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
                   <Dot tone={sending ? "warn" : "ok"} />
                   <span className="mono">{selectedAgent === "auto" ? "auto routing" : selectedAgent}</span>
                 </span>
+                {/* The dot only changes colour; say the same thing to screen readers. */}
+                <span className="sr-only" role="status" aria-live="polite">
+                  {sending ? "Nexus is answering" : ""}
+                </span>
                 <span className="hidden items-center rounded-md border border-line bg-surface px-2 py-[3px] text-[10.5px] text-muted md:inline-flex">
                   <span className="mono">20-turn memory</span>
                 </span>
@@ -688,7 +882,7 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
 
             <div
               ref={threadRef}
-              className="scroll-none min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4 pb-[210px] pt-6 sm:px-6"
+              className="scroll-none min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4 pb-4 pt-6 sm:px-6"
             >
               {!activeId ? (
                 <div className="mx-auto flex h-full max-w-thread items-center justify-center">
@@ -696,9 +890,11 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
                     <Mark size={38} />
                     <h2 className="font-display text-[30px] leading-none text-ink">Nothing open yet</h2>
                     <p className="text-[13px] leading-relaxed text-muted">
-                      Pick a thread in the sidebar, or start a fresh one.
+                      <span className="hidden lg:inline">Pick a conversation in the sidebar, or start a fresh one.</span>
+                      <span className="lg:hidden">Open your conversations from the menu, or start a fresh one.</span>
                     </p>
-                    <Button variant="primary" icon={HiOutlinePlus} className="mt-1" onClick={handleNewChat}>
+                    {/* The sidebar already has New chat on wide screens; keep one primary action there. */}
+                    <Button variant="primary" icon={HiOutlinePlus} className="mt-1 lg:hidden" onClick={handleNewChat}>
                       New chat
                     </Button>
                   </div>
@@ -755,6 +951,11 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
                         <div className="min-w-0 flex-1">
                           <div className="mb-1.5 flex flex-wrap items-center gap-2">
                             <b className="text-[12.5px] font-semibold tracking-[-0.005em] text-ink">Nexus</b>
+                            {m.routing && (
+                              <span className="mono text-[10.5px] text-muted" title={m.routing.reason}>
+                                {m.route} · {m.routing.source} · {m.routing.elapsedMs} ms
+                              </span>
+                            )}
                             {artifact?.modelUsed && (
                               <span className="rounded border border-line px-1.5 py-px text-[9.5px] uppercase tracking-[0.08em] text-subtle">
                                 {artifact.modelUsed}
@@ -799,13 +1000,10 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
 
             {/* ── composer ── */}
             <div
-              className="pointer-events-none absolute inset-x-0 bottom-0 z-[5] px-4 pb-3 pt-[58px] sm:px-6"
-              style={{
-                background:
-                  "linear-gradient(to bottom, transparent 0, color-mix(in srgb, var(--bg) 72%, transparent) 24px, var(--bg) 58px)",
-              }}
+              className="relative z-[5] shrink-0 bg-bg px-4 pb-3 pt-2 sm:px-6"
             >
               <div className="pointer-events-auto mx-auto max-w-thread">
+                <ContextBar className="mb-2" />
                 <div
                   className="scroll-none mb-2 flex items-center gap-1 overflow-x-auto px-0.5 pb-1"
                   role="group"
@@ -894,49 +1092,54 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
                     <IconButton label="Attach a PDF or image" size="md" onClick={() => fileInputRef.current?.click()}>
                       <HiOutlinePaperClip className="h-4 w-4" />
                     </IconButton>
-                    <IconButton
-                      label="Voice input"
-                      size="md"
-                      onClick={() => toast.info("Voice input isn't available yet", "Type your prompt for now.")}
-                    >
-                      <HiOutlineMicrophone className="h-4 w-4" />
-                    </IconButton>
-
                     <div className="flex-1" />
 
                     <div className="relative" ref={modelMenuRef}>
                       <button
                         type="button"
-                        disabled={selectedAgent !== "local" || localModels.length === 0}
+                        disabled={!chatMenu && !localMenu}
                         onClick={() => setModelMenuOpen((value) => !value)}
+                        aria-haspopup="true"
+                        aria-expanded={modelMenuOpen}
+                        aria-controls={modelMenuOpen ? "chat-model-menu" : undefined}
+                        aria-label={`Model: ${modelLabel}`}
                         title={
                           selectedAgent === "local"
                             ? "Choose the local model"
-                            : "Routing is automatic for this agent"
+                            : chatMenu
+                              ? "Choose the chat model"
+                              : "Routing is automatic for this agent"
                         }
                         className="inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-[7px] border border-line bg-surface2 px-2 text-[10.5px] text-muted transition-colors hover:border-line-strong hover:text-ink disabled:cursor-default disabled:hover:border-line disabled:hover:text-muted"
                       >
-                        <HiOutlineSparkles className="h-3 w-3 text-brass" aria-hidden="true" />
+                        <HiOutlineCpuChip className="h-3 w-3 text-brass" aria-hidden="true" />
                         <span className="mono max-w-[150px] truncate">{modelLabel}</span>
-                        {selectedAgent === "local" && localModels.length > 0 && (
+                        {(chatMenu || localMenu) && (
                           <HiOutlineChevronDown className="h-2.5 w-2.5" aria-hidden="true" />
                         )}
                       </button>
 
-                      {modelMenuOpen && (
-                        <div className="absolute bottom-[calc(100%+6px)] right-0 z-30 w-60 overflow-hidden rounded-xl border border-line bg-elev p-1 shadow-float">
-                          <p className="px-2.5 py-1.5 text-[9.5px] uppercase tracking-[0.12em] text-subtle">
-                            Local models
+                      {modelMenuOpen && (chatMenu || localMenu) && (
+                        <div
+                          id="chat-model-menu"
+                          role="group"
+                          aria-labelledby="chat-model-menu-label"
+                          className="absolute bottom-[calc(100%+6px)] right-0 z-30 w-60 overflow-hidden rounded-xl border border-line bg-elev p-1 shadow-float"
+                        >
+                          <p id="chat-model-menu-label" className="px-2.5 py-1.5 text-[11px] font-medium text-subtle">
+                            {chatMenu ? "Chat models" : "Local models"}
                           </p>
-                          {[{ name: "auto", label: "Auto · Cookbook default" }, ...localModels].map((m) => {
-                            const value = m.name === "auto" ? "auto" : `local:${m.name}`;
-                            const active = selectedLocalModel === value;
+                          {menuOptions.map((m) => {
+                            const value = m.value;
+                            const active = menuValue === value;
                             return (
                               <button
                                 key={value}
                                 type="button"
+                                aria-pressed={active}
                                 onClick={() => {
-                                  setSelectedLocalModel(value);
+                                  if (chatMenu) setSelectedChatModel(value);
+                                  else setSelectedLocalModel(value);
                                   setModelMenuOpen(false);
                                 }}
                                 className={cx(
@@ -945,7 +1148,7 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
                                 )}
                               >
                                 <span className="mono min-w-0 flex-1 truncate">
-                                  {m.label || m.name}
+                                  {m.label}
                                 </span>
                                 {active && <Dot tone="ok" />}
                               </button>
@@ -976,12 +1179,12 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
                     ↵
                   </kbd>
                   send
-                  <span className="opacity-50">·</span>
+                  <span aria-hidden="true">·</span>
                   <kbd className="mono rounded border border-line border-b-2 bg-surface px-1 text-[9.5px] text-muted">
                     ⇧↵
                   </kbd>
                   newline
-                  <span className="opacity-50">·</span>
+                  <span aria-hidden="true">·</span>
                   messages stay in this workspace
                 </p>
               </div>
@@ -1002,40 +1205,39 @@ function SideLabel({ text, count, className }) {
   );
 }
 
-function SideRow({ icon: Icon, title, active, onActivate, onDelete, deleteLabel }) {
+function SideRow({ icon: Icon, title, accessibleTitle, active, onActivate, onDelete, deleteLabel }) {
   return (
     <div
-      role="button"
-      tabIndex={0}
-      onClick={onActivate}
-      onKeyDown={(event) => {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          onActivate();
-        }
-      }}
       className={cx(
-        "group relative flex h-[38px] cursor-pointer select-none items-center gap-2.5 rounded-lg px-2.5 transition-colors duration-150",
+        "group relative flex h-[38px] items-center rounded-lg transition-colors duration-150",
         active
           ? "bg-brass-soft text-ink shadow-[inset_2px_0_0_var(--accent)]"
           : "text-muted hover:bg-surface2 hover:text-ink"
       )}
     >
-      <span
-        className={cx(
-          "grid h-[22px] w-[22px] shrink-0 place-items-center rounded-md transition-colors duration-150",
-          active ? "bg-brass text-brass-ink" : "bg-surface2 text-subtle"
-        )}
+      <button
+        type="button"
+        onClick={onActivate}
+        className="flex h-full min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2.5 text-left"
+        aria-current={active ? "true" : undefined}
+        aria-label={accessibleTitle}
       >
-        <Icon className="h-3 w-3" aria-hidden="true" />
-      </span>
-      <span className="min-w-0 flex-1 truncate text-[13px]">{title}</span>
+        <span
+          className={cx(
+            "grid h-[22px] w-[22px] shrink-0 place-items-center rounded-md transition-colors duration-150",
+            active ? "bg-brass text-brass-ink" : "bg-surface2 text-subtle"
+          )}
+        >
+          <Icon className="h-3 w-3" aria-hidden="true" />
+        </span>
+        <span className="min-w-0 flex-1 truncate text-[13px]">{title}</span>
+      </button>
       <button
         type="button"
         onClick={onDelete}
         aria-label={deleteLabel}
         title="Delete"
-        className="grid h-[22px] w-[22px] shrink-0 place-items-center rounded-md text-subtle opacity-0 transition-[opacity,background-color,color] duration-150 hover:bg-surface3 hover:text-danger focus:opacity-100 group-hover:opacity-100"
+        className="mr-1.5 grid h-6 w-6 shrink-0 place-items-center rounded-md text-subtle opacity-0 transition-[opacity,background-color,color] duration-150 hover:bg-surface3 hover:text-danger focus-visible:opacity-100 group-focus-within:opacity-100 group-hover:opacity-100 [@media(hover:none)]:opacity-100"
       >
         <HiOutlineTrash className="h-3 w-3" />
       </button>

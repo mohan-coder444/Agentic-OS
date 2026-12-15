@@ -16,8 +16,11 @@ test("Chat retries keep skipping the write once a failed attempt stored the prom
   const rateLimit = fromServer(429, { code: "RATE_LIMITED", retryable: true, resetIn: 42 });
   const modelFailure = fromServer(503, { code: "MODEL_UNAVAILABLE", retryable: true });
   const serviceFailure = fromServer(503, { code: "SERVICE_UNAVAILABLE", retryable: true });
-  const errors = { c1: { ...describeAgentError(rateLimit), prompt: "Hello", agent: "chat" } };
+  const attemptContext = { skills: [{ name: "Format", body: "Keep it short." }] };
+  const errors = { c1: { ...describeAgentError(rateLimit), prompt: "Hello", agent: "chat", workspaceContext: attemptContext } };
   const retries = [];
+  const contexts = [];
+  const workspaceContext = { skills: [{ name: "Changed", body: "Use another format." }] };
   let nextFailure;
 
   // Run the component's handler with a fake API and store, without rendering JSX.
@@ -26,7 +29,8 @@ test("Chat retries keep skipping the write once a failed attempt stored the prom
   const handleRetry = runInNewContext(`${handler}\nhandleRetry`, {
     activeId: "c1",
     errors,
-    api: { post: async (_, body) => { retries.push(body.retry); throw nextFailure; } },
+    workspaceContext,
+    api: { post: async (_, body) => { retries.push(body.retry); contexts.push(body.workspaceContext); throw nextFailure; } },
     dispatch: ({ conversationId, error }) => { errors[conversationId] = error; },
     setError: (payload) => payload,
     setSending: () => {},
@@ -38,6 +42,7 @@ test("Chat retries keep skipping the write once a failed attempt stored the prom
     await handleRetry();
   }
   assert.deepEqual(retries, [undefined, undefined, true, true, true, true]);
+  assert.deepEqual(contexts, Array(6).fill(attemptContext));
 });
 
 test("a typed 503 is retryable and keeps the server's message", () => {
@@ -52,6 +57,15 @@ test("a typed 503 is retryable and keeps the server's message", () => {
   assert.equal(out.status, 503);
   // A 503 means the agent had already stored the prompt before it ran.
   assert.equal(out.stored, true);
+});
+
+test("a validation refusal shows the specific issue instead of 'Invalid input'", () => {
+  const out = describeAgentError(fromServer(400, {
+    message: "Invalid input", code: "INVALID_INPUT", retryable: false,
+    issues: [{ path: "workspaceContext", message: "PDF, slide and image agents can't use selected skills or a tool result." }],
+  }));
+  assert.equal(out.text, "PDF, slide and image agents can't use selected skills or a tool result.");
+  assert.equal(out.stored, false);
 });
 
 test("a 400 is not retryable and stored nothing", () => {

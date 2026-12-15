@@ -1,0 +1,17 @@
+{
+  "checkpoint": "laya-typed-decisions",
+  "revision": "4d97aac55f30519d9a992818523e81cd33eedc94",
+  "sha256": "4fa56de72383a9d3efa9cfa78955733c81b9fc8067a587ca4beb82c78107a24e",
+  "question": {
+    "type": "choice",
+    "instructions": "Which Nexus agent should handle the user's main request? Select the result requested, even if the user mentions other tasks.",
+    "criteria": {
+      "chat": "Answer, explain, brainstorm, rewrite, or converse without live lookup or a requested artifact.",
+      "search": "Find or look up current, external, or source-backed information on the web.",
+      "coding": "Write, debug, modify, or review code, or build a software project or website.",
+      "pdf": "Create, read, analyze, summarize, or extract a PDF document.",
+      "ppt": "Create or modify a slide deck, presentation, PowerPoint, or slides.",
+      "image": "Generate, edit, or analyze an image, illustration, visual, or photograph."
+    }
+  }
+}

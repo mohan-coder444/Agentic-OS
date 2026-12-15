@@ -1,0 +1,249 @@
+// Proxying to the four services, mirroring `express-http-proxy` 2.1.2
+// with `parseReqBody: false` and RC3's `sanitizeProxyHeaders` decorator
+// (backend/gateway/index.js, utils/proxySanitize.js): client-supplied
+// internal headers are removed, then the verified identity and the
+// configured service key are injected, the mount prefix is stripped, and
+// the body streams through untouched — never buffered, never capped.
+// Responses copy the upstream's status and headers (replacing same-named
+// gateway headers, as `res.set` does); only `transfer-encoding` is
+// dropped by RC3, and `connection`/`keep-alive` are dropped here too
+// because hyper owns the client connection.
+
+use std::error::Error as StdError;
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use axum::body::{Body, Bytes};
+use axum::extract::Request;
+use axum::http::{HeaderName, HeaderValue, Uri, header};
+use axum::response::Response;
+use futures_core::Stream;
+use futures_util::StreamExt as _;
+use http_body::{Frame, SizeHint};
+use hyper_util::client::legacy::{Client, connect::HttpConnector};
+use hyper_util::rt::TokioExecutor;
+
+use super::config::GatewayConfig;
+use super::cors;
+use super::errors;
+
+// Agent runs can take a minute or more; RC3 imposes no proxy timeout on
+// the response body. Headers get a generous bound so a wedged service
+// cannot pin the gateway forever.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(300);
+
+type BoxError = Box<dyn StdError + Send + Sync>;
+pub type GatewayClient = Client<HttpConnector, LockedStreamBody>;
+
+/// The client request body. axum's incoming-body stream is `Send` but
+/// not `Sync` (it is an unsync box), while hyper's client wants both;
+/// the mutex serializes polling, which hyper only ever drives from one
+/// task, and makes the wrapper honestly `Sync`. `exact` is `Some(0)`
+/// for the empty-body case so no chunked framing is invented for a
+/// plain GET; a streamed client body reports an unknown length.
+type FrameStream = Pin<Box<dyn Stream<Item = Result<Frame<Bytes>, BoxError>> + Send>>;
+
+pub struct LockedStreamBody {
+    stream: std::sync::Mutex<FrameStream>,
+    exact: Option<u64>,
+}
+
+impl LockedStreamBody {
+    fn streamed(body: Body) -> Self {
+        let frames = body.into_data_stream().map(|result| {
+            result
+                .map(Frame::data)
+                .map_err(|error| -> BoxError { Box::new(io::Error::other(error)) })
+        });
+        Self {
+            stream: std::sync::Mutex::new(Box::pin(frames)),
+            exact: None,
+        }
+    }
+
+    fn empty() -> Self {
+        let frames = futures_util::stream::empty::<Result<Frame<Bytes>, BoxError>>();
+        Self {
+            stream: std::sync::Mutex::new(Box::pin(frames)),
+            exact: Some(0),
+        }
+    }
+}
+
+impl http_body::Body for LockedStreamBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let mut guard = self.stream.lock().expect("body stream mutex");
+        guard.as_mut().poll_next(cx)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self.exact {
+            Some(len) => SizeHint::with_exact(len),
+            None => SizeHint::default(),
+        }
+    }
+}
+
+pub fn build_client() -> GatewayClient {
+    Client::builder(TokioExecutor::new()).build(HttpConnector::new())
+}
+
+// Headers a browser must never be able to set toward a service: RC3's
+// INTERNAL_HEADERS strip list, plus the hop-by-hop framing headers hyper
+// regenerates for the upstream leg.
+const STRIPPED: [&str; 12] = [
+    "expect",
+    "x-user-id",
+    "x-from-agent",
+    "x-role",
+    "x-nexus-service-key",
+    "host",
+    "connection",
+    "keep-alive",
+    "transfer-encoding",
+    "te",
+    "trailer",
+    "proxy-authorization",
+];
+
+/// Forwards one request. `user_id` is present only after a successful
+/// session check; the service key is always injected when configured.
+pub async fn forward(
+    client: &GatewayClient,
+    config: &GatewayConfig,
+    request: Request<Body>,
+    upstream: &Uri,
+    prefix: &str,
+    user_id: Option<String>,
+    cors_headers: &[(HeaderName, HeaderValue)],
+) -> Response {
+    let (parts, body) = request.into_parts();
+    let Some(uri) = upstream_uri(&parts, upstream, prefix) else {
+        return with_cors(errors::proxy_reset(), cors_headers);
+    };
+    let hyper_body = if has_streamed_body(&parts.headers) {
+        LockedStreamBody::streamed(body)
+    } else {
+        LockedStreamBody::empty()
+    };
+    let mut builder = hyper::http::Request::builder()
+        .method(parts.method.clone())
+        .uri(uri);
+    for (name, value) in parts.headers.iter() {
+        if STRIPPED.contains(&name.as_str()) {
+            continue;
+        }
+        builder = builder.header(name.clone(), value.clone());
+    }
+    // Identity: stripped above, re-injected only from the verified
+    // session — a forged client copy can never survive the trip.
+    if let Some(user_id) = &user_id
+        && let Ok(value) = HeaderValue::try_from(user_id.as_str())
+    {
+        builder = builder.header("x-user-id", value);
+    }
+    if !config.service_key.is_empty()
+        && let Ok(value) = HeaderValue::try_from(config.service_key.as_str())
+    {
+        builder = builder.header("x-nexus-service-key", value);
+    }
+    if let Some(authority) = upstream.authority()
+        && let Ok(value) = HeaderValue::try_from(authority.as_str())
+    {
+        builder = builder.header(header::HOST, value);
+    }
+    let hyper_request = match builder.body(hyper_body) {
+        Ok(request) => request,
+        Err(_) => return with_cors(errors::proxy_reset(), cors_headers),
+    };
+    match tokio::time::timeout(HEADER_TIMEOUT, client.request(hyper_request)).await {
+        Ok(Ok(upstream_response)) => {
+            let (parts, upstream_body) = upstream_response.into_parts();
+            let mut response = Response::new(Body::new(upstream_body));
+            *response.status_mut() = parts.status;
+            cors::apply(response.headers_mut(), cors_headers);
+            let mut seen: Vec<HeaderName> = Vec::new();
+            for (name, value) in parts.headers.iter() {
+                if matches!(
+                    name.as_str(),
+                    "transfer-encoding" | "connection" | "keep-alive"
+                ) {
+                    continue;
+                }
+                if !seen.contains(name) {
+                    seen.push(name.clone());
+                    response.headers_mut().remove(name);
+                }
+                response.headers_mut().append(name.clone(), value.clone());
+            }
+            response
+        }
+        Ok(Err(error)) if is_refused(&error) => {
+            with_cors(errors::service_unavailable(), cors_headers)
+        }
+        _ => with_cors(errors::proxy_reset(), cors_headers),
+    }
+}
+
+fn with_cors(mut response: Response, cors_headers: &[(HeaderName, HeaderValue)]) -> Response {
+    cors::apply(response.headers_mut(), cors_headers);
+    response
+}
+
+// Original URL minus the mount prefix (`^/auth` in RC3), empty becoming
+// `/` and a bare query becoming `/?…` — express-http-proxy's joining.
+fn upstream_uri(parts: &axum::http::request::Parts, upstream: &Uri, prefix: &str) -> Option<Uri> {
+    let original = parts
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
+    let stripped = original.strip_prefix(prefix).unwrap_or(original);
+    let path_and_query = if stripped.is_empty() {
+        "/".to_string()
+    } else if let Some(query) = stripped.strip_prefix('?') {
+        format!("/?{query}")
+    } else {
+        stripped.to_string()
+    };
+    let scheme = upstream.scheme_str().unwrap_or("http");
+    let authority = upstream.authority().map(|a| a.as_str()).unwrap_or("");
+    format!("{scheme}://{authority}{path_and_query}")
+        .parse()
+        .ok()
+}
+
+// A request carries a streamable body when the client framed one:
+// chunked, or a positive Content-Length. Anything else forwards empty,
+// so a plain GET never acquires a chunked body on the upstream leg.
+fn has_streamed_body(headers: &axum::http::HeaderMap) -> bool {
+    if headers.contains_key(header::TRANSFER_ENCODING) {
+        return true;
+    }
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .is_some_and(|len| len > 0)
+}
+
+fn is_refused(error: &(dyn StdError + 'static)) -> bool {
+    let mut current: Option<&(dyn StdError + 'static)> = Some(error);
+    while let Some(err) = current {
+        if let Some(io_error) = err.downcast_ref::<io::Error>()
+            && io_error.kind() == io::ErrorKind::ConnectionRefused
+        {
+            return true;
+        }
+        current = err.source();
+    }
+    false
+}

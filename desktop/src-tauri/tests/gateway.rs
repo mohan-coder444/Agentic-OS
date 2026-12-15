@@ -1,0 +1,1472 @@
+// The Rust gateway against RC3's Node gateway, over real loopback HTTP.
+//
+// Stubs: four axum upstreams that record what arrived and answer with a
+// configurable status/headers/body, and a tiny RESP responder for Redis.
+// Tokens are HS256-signed here with synthetic secrets only.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use axum::Router;
+use axum::extract::{Request, State};
+use axum::http::{HeaderValue, Uri};
+use axum::response::Response;
+use base64::Engine as _;
+use hmac::{Hmac, Mac};
+use nexus_desktop::gateway::{
+    Gateway, GatewayConfig, RedisTarget, Secret, Upstreams, serve_gateway,
+};
+use nexus_desktop::server::Server;
+use sha2::Sha256;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+
+const JWT_SECRET: &str = "test-jwt-secret";
+const SERVICE_KEY: &str = "test-service-key";
+const REDIS_PASSWORD: &str = "test-redis-password";
+
+const BODY_API: &str = r#"{"msg":"gateway"}"#;
+const BODY_401: &str =
+    r#"{"message":"Not authenticated","code":"NOT_AUTHENTICATED","retryable":false}"#;
+const BODY_503_DEFAULT: &str = r#"{"message":"The service is unavailable right now.","code":"SERVICE_UNAVAILABLE","retryable":true}"#;
+const BODY_503_SESSION: &str =
+    r#"{"message":"Session store unavailable","code":"SERVICE_UNAVAILABLE","retryable":true}"#;
+const ETAG_API: &str = r#"W/"11-dbzlQJJWFNR7QcSXSt54A6svpXo""#;
+
+const PAGE_404_HEAD: &str = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
+<title>Error</title>\n</head>\n<body>\n<pre>";
+const PAGE_404_TAIL: &str = "</pre>\n</body>\n</html>\n";
+
+// ---- raw HTTP client -------------------------------------------------
+
+#[derive(Debug)]
+struct Resp {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Resp {
+    fn get(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+            .next()
+    }
+    fn all(&self, name: &str) -> Vec<&str> {
+        self.headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+            .collect()
+    }
+    fn has(&self, name: &str) -> bool {
+        self.headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case(name))
+    }
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
+async fn http(
+    addr: SocketAddr,
+    method: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Resp {
+    async move {
+        let mut stream = TcpStream::connect(addr).await.expect("connect to gateway");
+        let mut req = format!("{method} {target} HTTP/1.1\r\nhost: {addr}\r\n");
+        for (name, value) in headers {
+            req.push_str(&format!("{name}: {value}\r\n"));
+        }
+        req.push_str(&format!("content-length: {}\r\n\r\n", body.len()));
+        stream.write_all(req.as_bytes()).await.expect("write head");
+        if !body.is_empty() {
+            stream.write_all(body).await.expect("write body");
+        }
+        let mut reader = BufReader::new(stream);
+        let mut status_line = String::new();
+        reader
+            .read_line(&mut status_line)
+            .await
+            .expect("read status");
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_else(|| panic!("bad status line: {status_line:?}"))
+            .parse()
+            .expect("status code");
+        let mut hdrs: Vec<(String, String)> = Vec::new();
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await.expect("read header");
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            let line = line.trim_end_matches(['\r', '\n']);
+            if let Some((k, v)) = line.split_once(':') {
+                hdrs.push((k.trim().to_lowercase(), v.trim().to_string()));
+            }
+        }
+        let resp = Resp {
+            status,
+            headers: hdrs,
+            body: Vec::new(),
+        };
+        if method == "HEAD" || status == 204 || status == 304 || (100..200).contains(&status) {
+            return resp;
+        }
+        let body_bytes = if resp
+            .all("transfer-encoding")
+            .iter()
+            .any(|v| v.contains("chunked"))
+        {
+            let mut out = Vec::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.expect("chunk size");
+                let size_str = line.trim().split(';').next().unwrap_or("0");
+                let size = usize::from_str_radix(size_str, 16).unwrap_or(0);
+                if size == 0 {
+                    // trailers until empty line
+                    loop {
+                        let mut t = String::new();
+                        let n = reader.read_line(&mut t).await.expect("trailer");
+                        if n == 0 || t == "\r\n" || t == "\n" {
+                            break;
+                        }
+                    }
+                    break;
+                }
+                let start = out.len();
+                out.resize(start + size, 0);
+                reader.read_exact(&mut out[start..]).await.expect("chunk");
+                let mut crlf = [0u8; 2];
+                reader.read_exact(&mut crlf).await.expect("chunk crlf");
+            }
+            out
+        } else if let Some(len) = resp
+            .get("content-length")
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            let mut out = vec![0u8; len];
+            reader.read_exact(&mut out).await.expect("body");
+            out
+        } else {
+            let mut out = Vec::new();
+            reader.read_to_end(&mut out).await.expect("body to eof");
+            out
+        };
+        Resp {
+            status: resp.status,
+            headers: resp.headers,
+            body: body_bytes,
+        }
+    }
+    .await
+}
+
+async fn call(
+    addr: SocketAddr,
+    method: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Resp {
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        http(addr, method, target, headers, body),
+    )
+    .await
+    .expect("gateway answered in time")
+}
+
+// ---- tokens ----------------------------------------------------------
+
+fn b64url(data: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data)
+}
+
+fn sign(secret: &str, header: &str, payload: &str) -> String {
+    let input = format!(
+        "{}.{}",
+        b64url(header.as_bytes()),
+        b64url(payload.as_bytes())
+    );
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("hmac key");
+    mac.update(input.as_bytes());
+    format!("{input}.{}", b64url(&mac.finalize().into_bytes()))
+}
+
+fn token(payload: serde_json::Value) -> String {
+    sign(
+        JWT_SECRET,
+        r#"{"alg":"HS256","typ":"JWT"}"#,
+        &payload.to_string(),
+    )
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_secs()
+}
+
+fn valid_token() -> String {
+    token(serde_json::json!({"userId": "user-1", "sid": "sid-1"}))
+}
+
+fn cookie(t: &str) -> String {
+    format!("sessionId={t}")
+}
+
+fn expected_etag(body: &[u8]) -> String {
+    use sha1::Digest as _;
+    let digest = sha1::Sha1::digest(body);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(digest);
+    format!(r#"W/"{:x}-{}""#, body.len(), &b64[..27])
+}
+
+// ---- stub upstream ---------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct Recorded {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Recorded {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+    fn has(&self, name: &str) -> bool {
+        self.header(name).is_some()
+    }
+}
+
+struct Stub {
+    recorded: Arc<StdMutex<Vec<Recorded>>>,
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+async fn stub_handler(State(stub): State<Arc<Stub>>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .unwrap_or_default();
+    let headers = parts
+        .headers
+        .iter()
+        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+        .collect();
+    stub.recorded.lock().expect("record lock").push(Recorded {
+        method: parts.method.as_str().to_string(),
+        target: parts
+            .uri
+            .path_and_query()
+            .map_or("/", |pq| pq.as_str())
+            .to_string(),
+        headers,
+        body: bytes.to_vec(),
+    });
+    let mut response = Response::new(axum::body::Body::from(stub.body.clone()));
+    *response.status_mut() = axum::http::StatusCode::from_u16(stub.status).expect("stub status");
+    for (name, value) in &stub.headers {
+        let header_name: axum::http::HeaderName = name
+            .parse()
+            .unwrap_or_else(|_| panic!("stub header name {name}"));
+        let header_value =
+            HeaderValue::try_from(value.as_str()).unwrap_or_else(|_| panic!("stub header value"));
+        response.headers_mut().append(header_name, header_value);
+    }
+    response
+}
+
+async fn start_stub(
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+) -> (SocketAddr, Arc<StdMutex<Vec<Recorded>>>) {
+    let recorded = Arc::new(StdMutex::new(Vec::new()));
+    let stub = Arc::new(Stub {
+        recorded: recorded.clone(),
+        status,
+        headers,
+        body,
+    });
+    let app = Router::new().fallback(stub_handler).with_state(stub);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind stub");
+    let addr = listener.local_addr().expect("stub addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (addr, recorded)
+}
+
+// ---- stub Redis (RESP) -----------------------------------------------
+
+#[derive(Clone)]
+enum RedisMode {
+    Map(Arc<StdMutex<HashMap<String, String>>>),
+    Hang,
+}
+
+async fn read_command<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+) -> Option<Vec<Vec<u8>>> {
+    let mut line = String::new();
+    if reader.read_line(&mut line).await.ok()? == 0 {
+        return None;
+    }
+    let count: usize = line.trim().trim_start_matches('*').parse().ok()?;
+    let mut parts = Vec::new();
+    for _ in 0..count {
+        let mut len_line = String::new();
+        reader.read_line(&mut len_line).await.ok()?;
+        let len: i64 = len_line.trim().trim_start_matches('$').parse().ok()?;
+        if len < 0 {
+            parts.push(Vec::new());
+            continue;
+        }
+        let mut buf = vec![0u8; len as usize + 2];
+        reader.read_exact(&mut buf).await.ok()?;
+        buf.truncate(len as usize);
+        parts.push(buf);
+    }
+    Some(parts)
+}
+
+fn resp_bulk(value: &str) -> Vec<u8> {
+    format!("${}\r\n{}\r\n", value.len(), value).into_bytes()
+}
+
+async fn start_redis(mode: RedisMode) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind redis");
+    let addr = listener.local_addr().expect("redis addr");
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mode = mode.clone();
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                match mode {
+                    RedisMode::Hang => {
+                        // Swallow every command, answer nothing.
+                        loop {
+                            if read_command(&mut reader).await.is_none() {
+                                break;
+                            }
+                        }
+                    }
+                    RedisMode::Map(map) => {
+                        while let Some(parts) = read_command(&mut reader).await {
+                            let cmd = parts.first().map(|p| p.to_ascii_uppercase());
+                            let reply: Vec<u8> = match cmd.as_deref() {
+                                Some(b"AUTH") => b"+OK\r\n".to_vec(),
+                                Some(b"GET") if parts.len() > 1 => {
+                                    let key = String::from_utf8_lossy(&parts[1]).into_owned();
+                                    match map.lock().expect("redis map").get(&key) {
+                                        Some(v) => resp_bulk(v),
+                                        None => b"$-1\r\n".to_vec(),
+                                    }
+                                }
+                                _ => b"-ERR unknown command\r\n".to_vec(),
+                            };
+                            if write_half.write_all(&reply).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+fn session_map(entries: &[(&str, &str)]) -> Arc<StdMutex<HashMap<String, String>>> {
+    Arc::new(StdMutex::new(
+        entries
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+    ))
+}
+
+// ---- harness ---------------------------------------------------------
+
+struct Harness {
+    server: Server,
+    addr: SocketAddr,
+    auth: Arc<StdMutex<Vec<Recorded>>>,
+    chat: Arc<StdMutex<Vec<Recorded>>>,
+    agent: Arc<StdMutex<Vec<Recorded>>>,
+    cookbook: Arc<StdMutex<Vec<Recorded>>>,
+}
+
+fn uri_for(addr: SocketAddr) -> Uri {
+    format!("http://{addr}").parse().expect("upstream uri")
+}
+
+async fn harness(redis: SocketAddr, origins: Vec<String>) -> Harness {
+    let (auth_addr, auth) = start_stub(
+        200,
+        vec![("content-type".into(), "application/json".into())],
+        br#"{"from":"auth"}"#.to_vec(),
+    )
+    .await;
+    let (chat_addr, chat) = start_stub(
+        200,
+        vec![("content-type".into(), "application/json".into())],
+        br#"{"from":"chat"}"#.to_vec(),
+    )
+    .await;
+    let (agent_addr, agent) = start_stub(
+        200,
+        vec![("content-type".into(), "application/json".into())],
+        br#"{"from":"agent"}"#.to_vec(),
+    )
+    .await;
+    let (cook_addr, cookbook) = start_stub(
+        200,
+        vec![("content-type".into(), "application/json".into())],
+        br#"{"from":"cookbook"}"#.to_vec(),
+    )
+    .await;
+    let cfg = GatewayConfig {
+        jwt_secret: Secret::new(JWT_SECRET),
+        redis: RedisTarget {
+            host: "127.0.0.1".into(),
+            port: redis.port(),
+            password: Some(Secret::new(REDIS_PASSWORD)),
+        },
+        service_key: Secret::new(SERVICE_KEY),
+        upstreams: Upstreams {
+            auth: uri_for(auth_addr),
+            chat: uri_for(chat_addr),
+            agent: uri_for(agent_addr),
+            cookbook: uri_for(cook_addr),
+        },
+        allowed_origins: origins,
+    };
+    let gateway = Gateway::new();
+    gateway.configure(cfg);
+    let server = serve_gateway(gateway.clone(), 0)
+        .await
+        .expect("serve gateway");
+    let addr = SocketAddr::from(([127, 0, 0, 1], server.port()));
+    Harness {
+        server,
+        addr,
+        auth,
+        chat,
+        agent,
+        cookbook,
+    }
+}
+
+async fn default_harness() -> (Harness, SocketAddr) {
+    let redis = start_redis(RedisMode::Map(session_map(&[(
+        "session:sid-1",
+        r#"{"userId":"user-1"}"#,
+    )])))
+    .await;
+    let h = harness(
+        redis,
+        vec![
+            "http://localhost:5173".into(),
+            "http://localhost:4321".into(),
+        ],
+    )
+    .await;
+    (h, redis)
+}
+
+fn last(recorded: &Arc<StdMutex<Vec<Recorded>>>) -> Recorded {
+    recorded
+        .lock()
+        .expect("record lock")
+        .last()
+        .expect("a recorded request")
+        .clone()
+}
+
+fn count(recorded: &Arc<StdMutex<Vec<Recorded>>>) -> usize {
+    recorded.lock().expect("record lock").len()
+}
+
+async fn closed_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    drop(listener);
+    port
+}
+
+// ---- tests -----------------------------------------------------------
+
+#[tokio::test]
+async fn api_ok_with_exact_etag_and_cors() {
+    let (h, _redis) = default_harness().await;
+    let resp = call(h.addr, "GET", "/api", &[], &[]).await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.text(), BODY_API);
+    assert_eq!(
+        resp.get("content-type"),
+        Some("application/json; charset=utf-8")
+    );
+    assert_eq!(resp.get("etag"), Some(ETAG_API));
+    assert_eq!(expected_etag(BODY_API.as_bytes()), ETAG_API);
+    assert_eq!(resp.get("vary"), Some("Origin"));
+    assert_eq!(resp.get("access-control-allow-credentials"), Some("true"));
+    assert!(
+        !resp.has("access-control-allow-origin"),
+        "no Origin sent, no ACAO"
+    );
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn unknown_signed_out_is_401() {
+    let (h, _redis) = default_harness().await;
+    let resp = call(h.addr, "GET", "/nope", &[], &[]).await;
+    assert_eq!(resp.status, 401);
+    assert_eq!(resp.text(), BODY_401);
+    assert_eq!(
+        resp.get("content-type"),
+        Some("application/json; charset=utf-8")
+    );
+    assert_eq!(
+        resp.get("etag"),
+        Some(expected_etag(BODY_401.as_bytes()).as_str())
+    );
+    assert_eq!(resp.get("vary"), Some("Origin"));
+    assert_eq!(resp.get("access-control-allow-credentials"), Some("true"));
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn public_routes_forward_without_cookie() {
+    let (h, _redis) = default_harness().await;
+    // POST /auth/google
+    let resp = call(
+        h.addr,
+        "POST",
+        "/auth/google",
+        &[("content-type", "application/json")],
+        b"{}",
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    let rec = last(&h.auth);
+    assert_eq!(rec.method, "POST");
+    assert_eq!(rec.target, "/google");
+    assert!(
+        !rec.has("x-user-id"),
+        "public route sets no caller identity"
+    );
+    assert_eq!(rec.header("x-nexus-service-key"), Some(SERVICE_KEY));
+    // POST /auth/logout
+    let resp = call(h.addr, "POST", "/auth/logout", &[], b"").await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(last(&h.auth).target, "/logout");
+    // The four service /api probes.
+    for (path, recorded) in [
+        ("/auth/api", &h.auth),
+        ("/chat/api", &h.chat),
+        ("/agent/api", &h.agent),
+        ("/cookbook/api", &h.cookbook),
+    ] {
+        let resp = call(h.addr, "GET", path, &[], &[]).await;
+        assert_eq!(resp.status, 200, "{path}");
+        let rec = last(recorded);
+        assert_eq!(rec.target, "/api", "{path} prefix stripped");
+        assert!(!rec.has("x-user-id"), "{path}");
+        assert_eq!(
+            rec.header("x-nexus-service-key"),
+            Some(SERVICE_KEY),
+            "{path}"
+        );
+    }
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn valid_session_forwarded_with_identity_and_clean_headers() {
+    let (h, _redis) = default_harness().await;
+    let tok = valid_token();
+    let cookie_hdr = cookie(&tok);
+    let resp = call(
+        h.addr,
+        "GET",
+        "/chat/conversations?x=1",
+        &[
+            ("cookie", cookie_hdr.as_str()),
+            ("x-user-id", "evil-user"),
+            ("x-from-agent", "1"),
+            ("x-role", "admin"),
+            ("x-nexus-service-key", "evil-key"),
+            ("expect", "100-continue"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.text(), r#"{"from":"chat"}"#);
+    let rec = last(&h.chat);
+    assert_eq!(rec.target, "/conversations?x=1");
+    assert_eq!(rec.header("x-user-id"), Some("user-1"));
+    assert_eq!(rec.header("x-nexus-service-key"), Some(SERVICE_KEY));
+    for forbidden in ["x-from-agent", "x-role", "expect"] {
+        assert!(!rec.has(forbidden), "forged {forbidden} reached upstream");
+    }
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn prefix_stripping_edge_paths() {
+    let (h, _redis) = default_harness().await;
+    let tok = valid_token();
+    let ck = cookie(&tok);
+    for (target, _want) in [
+        ("/auth", "/"),
+        ("/auth/", "/"),
+        ("/auth?x=1", "/?x=1"),
+        ("/chat", "/"),
+    ] {
+        let resp = call(h.addr, "GET", target, &[("cookie", ck.as_str())], &[]).await;
+        assert_eq!(resp.status, 200, "{target}");
+    }
+    // auth recorded the three auth ones in order
+    let recs = h.auth.lock().expect("lock").clone();
+    assert_eq!(recs[0].target, "/");
+    assert_eq!(recs[1].target, "/");
+    assert_eq!(recs[2].target, "/?x=1");
+    assert_eq!(last(&h.chat).target, "/");
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn auth_failures_are_401() {
+    let (h, _redis) = default_harness().await;
+    let now = now_secs();
+    let cases: Vec<(String, String)> = vec![
+        (
+            "bad-signature".into(),
+            sign(
+                "wrong-secret",
+                r#"{"alg":"HS256","typ":"JWT"}"#,
+                r#"{"userId":"user-1","sid":"sid-1"}"#,
+            ),
+        ),
+        (
+            "alg-none".into(),
+            format!(
+                "{}.{}.",
+                b64url(br#"{"alg":"none","typ":"JWT"}"#),
+                b64url(br#"{"userId":"user-1","sid":"sid-1"}"#)
+            ),
+        ),
+        (
+            "missing-sid".into(),
+            token(serde_json::json!({"userId": "user-1"})),
+        ),
+        (
+            "missing-userid".into(),
+            token(serde_json::json!({"sid": "sid-1"})),
+        ),
+        (
+            "empty-userid".into(),
+            token(serde_json::json!({"userId": "", "sid": "sid-1"})),
+        ),
+        (
+            "zero-userid".into(),
+            token(serde_json::json!({"userId": 0, "sid": "sid-1"})),
+        ),
+        (
+            "expired".into(),
+            token(serde_json::json!({"userId": "user-1", "sid": "sid-1", "exp": now - 10})),
+        ),
+        (
+            "future-nbf".into(),
+            token(serde_json::json!({"userId": "user-1", "sid": "sid-1", "nbf": now + 3600})),
+        ),
+        (
+            "redis-miss".into(),
+            token(serde_json::json!({"userId": "user-1", "sid": "no-such"})),
+        ),
+        ("garbage".into(), "not-a-token".into()),
+    ];
+    for (name, tok) in &cases {
+        let ck = cookie(tok);
+        let resp = call(
+            h.addr,
+            "GET",
+            "/chat/conversations",
+            &[("cookie", ck.as_str())],
+            &[],
+        )
+        .await;
+        assert_eq!(resp.status, 401, "{name}");
+        assert_eq!(resp.text(), BODY_401, "{name}");
+    }
+    // Redis record belongs to someone else.
+    let other = token(serde_json::json!({"userId": "someone-else", "sid": "sid-1"}));
+    let ck = cookie(&other);
+    let resp = call(
+        h.addr,
+        "GET",
+        "/chat/conversations",
+        &[("cookie", ck.as_str())],
+        &[],
+    )
+    .await;
+    assert_eq!(resp.status, 401, "redis userId mismatch");
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn hs512_token_is_401() {
+    use sha2::Sha512;
+    let (h, _redis) = default_harness().await;
+    let input = format!(
+        "{}.{}",
+        b64url(br#"{"alg":"HS512","typ":"JWT"}"#),
+        b64url(br#"{"userId":"user-1","sid":"sid-1"}"#)
+    );
+    let mut mac = Hmac::<Sha512>::new_from_slice(JWT_SECRET.as_bytes()).expect("hmac");
+    mac.update(input.as_bytes());
+    let tok = format!("{input}.{}", b64url(&mac.finalize().into_bytes()));
+    let ck = cookie(&tok);
+    let resp = call(
+        h.addr,
+        "GET",
+        "/chat/conversations",
+        &[("cookie", ck.as_str())],
+        &[],
+    )
+    .await;
+    assert_eq!(resp.status, 401);
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn redis_down_is_503_within_4s() {
+    let redis_port = closed_port().await;
+    let redis = SocketAddr::from(([127, 0, 0, 1], redis_port));
+    let h = harness(redis, vec!["http://localhost:5173".into()]).await;
+    let ck = cookie(&valid_token());
+    let start = Instant::now();
+    let resp = call(
+        h.addr,
+        "GET",
+        "/chat/conversations",
+        &[("cookie", ck.as_str())],
+        &[],
+    )
+    .await;
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "took {:?}",
+        start.elapsed()
+    );
+    assert_eq!(resp.status, 503);
+    assert_eq!(resp.text(), BODY_503_SESSION);
+    assert_eq!(
+        resp.get("etag"),
+        Some(expected_etag(BODY_503_SESSION.as_bytes()).as_str())
+    );
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn redis_hang_is_503_within_4s() {
+    let redis = start_redis(RedisMode::Hang).await;
+    let h = harness(redis, vec!["http://localhost:5173".into()]).await;
+    let ck = cookie(&valid_token());
+    let start = Instant::now();
+    let resp = call(
+        h.addr,
+        "GET",
+        "/chat/conversations",
+        &[("cookie", ck.as_str())],
+        &[],
+    )
+    .await;
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "took {:?}",
+        start.elapsed()
+    );
+    assert_eq!(resp.status, 503);
+    assert_eq!(resp.text(), BODY_503_SESSION);
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn redis_bad_json_is_503() {
+    let redis = start_redis(RedisMode::Map(session_map(&[(
+        "session:sid-1",
+        "<not-json>",
+    )])))
+    .await;
+    let h = harness(redis, vec!["http://localhost:5173".into()]).await;
+    let ck = cookie(&valid_token());
+    let resp = call(
+        h.addr,
+        "GET",
+        "/chat/conversations",
+        &[("cookie", ck.as_str())],
+        &[],
+    )
+    .await;
+    assert_eq!(resp.status, 503);
+    assert_eq!(resp.text(), BODY_503_SESSION);
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn cors_allowed_unknown_and_absent_origins() {
+    let (h, _redis) = default_harness().await;
+    // Allowed origin echoed.
+    let resp = call(
+        h.addr,
+        "GET",
+        "/api",
+        &[("origin", "http://localhost:4321")],
+        &[],
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(
+        resp.get("access-control-allow-origin"),
+        Some("http://localhost:4321")
+    );
+    assert_eq!(resp.get("access-control-allow-credentials"), Some("true"));
+    assert_eq!(resp.get("vary"), Some("Origin"));
+    // Unknown origin: no ACAO, request still proceeds.
+    let resp = call(
+        h.addr,
+        "GET",
+        "/api",
+        &[("origin", "http://evil.example")],
+        &[],
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    assert!(!resp.has("access-control-allow-origin"));
+    assert_eq!(resp.get("access-control-allow-credentials"), Some("true"));
+    assert_eq!(resp.get("vary"), Some("Origin"));
+    // No origin at all.
+    let resp = call(h.addr, "GET", "/api", &[], &[]).await;
+    assert!(!resp.has("access-control-allow-origin"));
+    assert_eq!(resp.get("vary"), Some("Origin"));
+    assert_eq!(resp.get("access-control-allow-credentials"), Some("true"));
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn cors_preflight_exact() {
+    let (h, _redis) = default_harness().await;
+    let resp = call(
+        h.addr,
+        "OPTIONS",
+        "/chat/conversations",
+        &[
+            ("origin", "http://localhost:4321"),
+            ("access-control-request-method", "POST"),
+            ("access-control-request-headers", "content-type"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(resp.status, 204);
+    assert_eq!(
+        resp.get("access-control-allow-origin"),
+        Some("http://localhost:4321")
+    );
+    assert_eq!(resp.get("access-control-allow-credentials"), Some("true"));
+    assert_eq!(
+        resp.get("access-control-allow-methods"),
+        Some("GET,HEAD,PUT,PATCH,POST,DELETE")
+    );
+    assert_eq!(
+        resp.get("access-control-allow-headers"),
+        Some("content-type")
+    );
+    assert_eq!(
+        resp.get("vary"),
+        Some("Origin, Access-Control-Request-Headers")
+    );
+    // RC3/Node sends `Content-Length: 0` here; hyper strips CL on 204
+    // by design (RFC 7230), and recorded case 004 does not pin CL.
+    assert!(resp.get("content-length").is_none_or(|v| v == "0"));
+    assert!(resp.body.is_empty());
+    assert_eq!(count(&h.chat), 0, "preflight never reaches the proxy");
+    // Unknown path preflights too.
+    let resp = call(
+        h.addr,
+        "OPTIONS",
+        "/nope?x=1",
+        &[
+            ("origin", "http://localhost:5173"),
+            ("access-control-request-method", "GET"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(resp.status, 204);
+    assert!(!resp.has("access-control-allow-headers"));
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn upstream_response_passes_through() {
+    let redis = start_redis(RedisMode::Map(session_map(&[(
+        "session:sid-1",
+        r#"{"userId":"user-1"}"#,
+    )])))
+    .await;
+    let (chat_addr, _chat) = start_stub(
+        201,
+        vec![
+            ("content-type".into(), "application/vnd.test".into()),
+            ("x-custom".into(), "yes".into()),
+            ("set-cookie".into(), "a=1; Path=/".into()),
+            ("set-cookie".into(), "b=2; Path=/".into()),
+        ],
+        b"plan-body".to_vec(),
+    )
+    .await;
+    let (auth_addr, _a) = start_stub(200, vec![], b"a".to_vec()).await;
+    let (agent_addr, _ag) = start_stub(200, vec![], b"g".to_vec()).await;
+    let (cook_addr, _c) = start_stub(200, vec![], b"c".to_vec()).await;
+    let cfg = GatewayConfig {
+        jwt_secret: Secret::new(JWT_SECRET),
+        redis: RedisTarget {
+            host: "127.0.0.1".into(),
+            port: redis.port(),
+            password: None,
+        },
+        service_key: Secret::new(SERVICE_KEY),
+        upstreams: Upstreams {
+            auth: uri_for(auth_addr),
+            chat: uri_for(chat_addr),
+            agent: uri_for(agent_addr),
+            cookbook: uri_for(cook_addr),
+        },
+        allowed_origins: vec!["http://localhost:5173".into()],
+    };
+    let gateway = Gateway::new();
+    gateway.configure(cfg);
+    let server = serve_gateway(gateway, 0).await.expect("serve");
+    let addr = SocketAddr::from(([127, 0, 0, 1], server.port()));
+    let ck = cookie(&valid_token());
+    let resp = call(addr, "GET", "/chat/thing", &[("cookie", ck.as_str())], &[]).await;
+    assert_eq!(resp.status, 201);
+    assert_eq!(resp.text(), "plan-body");
+    assert_eq!(resp.get("content-type"), Some("application/vnd.test"));
+    assert_eq!(resp.get("x-custom"), Some("yes"));
+    assert_eq!(resp.all("set-cookie"), vec!["a=1; Path=/", "b=2; Path=/"]);
+    assert_eq!(resp.get("vary"), Some("Origin"), "upstream sent no Vary");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn upstream_vary_replaces_gateway_vary() {
+    let redis = start_redis(RedisMode::Map(session_map(&[(
+        "session:sid-1",
+        r#"{"userId":"user-1"}"#,
+    )])))
+    .await;
+    let (chat_addr, _chat) = start_stub(
+        200,
+        vec![("vary".into(), "Accept-Encoding".into())],
+        b"x".to_vec(),
+    )
+    .await;
+    let (auth_addr, _a) = start_stub(200, vec![], b"a".to_vec()).await;
+    let (agent_addr, _ag) = start_stub(200, vec![], b"g".to_vec()).await;
+    let (cook_addr, _c) = start_stub(200, vec![], b"c".to_vec()).await;
+    let cfg = GatewayConfig {
+        jwt_secret: Secret::new(JWT_SECRET),
+        redis: RedisTarget {
+            host: "127.0.0.1".into(),
+            port: redis.port(),
+            password: None,
+        },
+        service_key: Secret::new(SERVICE_KEY),
+        upstreams: Upstreams {
+            auth: uri_for(auth_addr),
+            chat: uri_for(chat_addr),
+            agent: uri_for(agent_addr),
+            cookbook: uri_for(cook_addr),
+        },
+        allowed_origins: vec!["http://localhost:5173".into()],
+    };
+    let gateway = Gateway::new();
+    gateway.configure(cfg);
+    let server = serve_gateway(gateway, 0).await.expect("serve");
+    let addr = SocketAddr::from(([127, 0, 0, 1], server.port()));
+    let ck = cookie(&valid_token());
+    let resp = call(addr, "GET", "/chat/thing", &[("cookie", ck.as_str())], &[]).await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.get("vary"), Some("Accept-Encoding"));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn ten_mb_body_streams_intact() {
+    use sha2::Digest as _;
+    let (h, _redis) = default_harness().await;
+    let mut payload = vec![0u8; 10 * 1024 * 1024];
+    for (i, b) in payload.iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+    let want = sha2::Sha256::digest(&payload);
+    let ck = cookie(&valid_token());
+    let resp = call(
+        h.addr,
+        "POST",
+        "/chat/echo",
+        &[
+            ("cookie", ck.as_str()),
+            ("content-type", "application/octet-stream"),
+        ],
+        &payload,
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    let rec = last(&h.chat);
+    assert_eq!(rec.body.len(), 10 * 1024 * 1024);
+    assert_eq!(sha2::Sha256::digest(&rec.body), want);
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn not_found_page_exact_bytes() {
+    let (h, _redis) = default_harness().await;
+    let ck = cookie(&valid_token());
+    let resp = call(h.addr, "GET", "/nope", &[("cookie", ck.as_str())], &[]).await;
+    assert_eq!(resp.status, 404);
+    assert_eq!(
+        resp.text(),
+        format!("{PAGE_404_HEAD}Cannot GET /nope{PAGE_404_TAIL}")
+    );
+    assert_eq!(resp.get("content-type"), Some("text/html; charset=utf-8"));
+    assert_eq!(
+        resp.get("content-security-policy"),
+        Some("default-src 'none'")
+    );
+    assert_eq!(resp.get("x-content-type-options"), Some("nosniff"));
+    assert!(!resp.has("etag"));
+    assert_eq!(resp.get("vary"), Some("Origin"));
+    // POST /api falls through to the 404 page once signed in.
+    let resp = call(h.addr, "POST", "/api", &[("cookie", ck.as_str())], &[]).await;
+    assert_eq!(resp.status, 404);
+    assert_eq!(
+        resp.text(),
+        format!("{PAGE_404_HEAD}Cannot POST /api{PAGE_404_TAIL}")
+    );
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn authx_is_not_proxied() {
+    let (h, _redis) = default_harness().await;
+    let ck = cookie(&valid_token());
+    let resp = call(h.addr, "GET", "/authx", &[("cookie", ck.as_str())], &[]).await;
+    assert_eq!(resp.status, 404);
+    assert_eq!(
+        resp.text(),
+        format!("{PAGE_404_HEAD}Cannot GET /authx{PAGE_404_TAIL}")
+    );
+    assert_eq!(count(&h.auth), 0);
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn trailing_slash_public_lookalike_is_401() {
+    let (h, _redis) = default_harness().await;
+    let resp = call(h.addr, "GET", "/auth/api/", &[], &[]).await;
+    assert_eq!(resp.status, 401);
+    assert_eq!(resp.text(), BODY_401);
+    // Signed in, Express non-strict routing answers /api/ and /api alike.
+    let ck = cookie(&valid_token());
+    let resp = call(h.addr, "GET", "/api/", &[("cookie", ck.as_str())], &[]).await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.text(), BODY_API);
+    let resp = call(h.addr, "GET", "/api/", &[], &[]).await;
+    assert_eq!(resp.status, 401, "GET /api/ is not in the exact public set");
+    // HEAD /api needs a session (public set is exact), then routes.
+    let resp = call(h.addr, "HEAD", "/api", &[], &[]).await;
+    assert_eq!(resp.status, 401);
+    let resp = call(h.addr, "HEAD", "/api", &[("cookie", ck.as_str())], &[]).await;
+    assert_eq!(resp.status, 200);
+    assert!(resp.body.is_empty());
+    assert_eq!(resp.get("etag"), Some(ETAG_API));
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn numeric_userid_and_sid_match_string_forms() {
+    let redis = start_redis(RedisMode::Map(session_map(&[
+        ("session:sid-1", r#"{"userId":"42"}"#),
+        ("session:777", r#"{"userId":"user-1"}"#),
+    ])))
+    .await;
+    let h = harness(redis, vec!["http://localhost:5173".into()]).await;
+    // Numeric userId in token, string in Redis.
+    let tok = token(serde_json::json!({"userId": 42, "sid": "sid-1"}));
+    let ck = cookie(&tok);
+    let resp = call(h.addr, "GET", "/chat/x", &[("cookie", ck.as_str())], &[]).await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(last(&h.chat).header("x-user-id"), Some("42"));
+    // Numeric sid: Redis key is its JS string form.
+    let tok = token(serde_json::json!({"userId": "user-1", "sid": 777}));
+    let ck = cookie(&tok);
+    let resp = call(h.addr, "GET", "/chat/x", &[("cookie", ck.as_str())], &[]).await;
+    assert_eq!(resp.status, 200);
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn cookie_first_occurrence_and_quotes() {
+    let (h, _redis) = default_harness().await;
+    let tok = valid_token();
+    // Quoted value.
+    let ck = format!(r#"other=1; sessionId="{tok}""#);
+    let resp = call(h.addr, "GET", "/chat/x", &[("cookie", ck.as_str())], &[]).await;
+    assert_eq!(resp.status, 200, "quoted sessionId accepted");
+    // First occurrence wins: forged first -> 401.
+    let ck = format!("sessionId=forged; sessionId={tok}");
+    let resp = call(h.addr, "GET", "/chat/x", &[("cookie", ck.as_str())], &[]).await;
+    assert_eq!(resp.status, 401, "first sessionId wins");
+    // A cookie named differently does not count.
+    let ck = format!("notsessionId={tok}");
+    let resp = call(h.addr, "GET", "/chat/x", &[("cookie", ck.as_str())], &[]).await;
+    assert_eq!(resp.status, 401);
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn unconfigured_gateway_answers_api_and_503() {
+    let gateway = Gateway::new();
+    assert!(!gateway.is_configured());
+    let server = serve_gateway(gateway.clone(), 0).await.expect("serve");
+    let addr = SocketAddr::from(([127, 0, 0, 1], server.port()));
+    let resp = call(addr, "GET", "/api", &[], &[]).await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.text(), BODY_API);
+    let resp = call(addr, "GET", "/api/", &[], &[]).await;
+    assert_eq!(resp.status, 200);
+    let resp = call(addr, "HEAD", "/api", &[], &[]).await;
+    assert_eq!(resp.status, 200);
+    for (method, path) in [
+        ("GET", "/nope"),
+        ("POST", "/auth/google"),
+        ("GET", "/chat/x"),
+    ] {
+        let resp = call(addr, method, path, &[], &[]).await;
+        assert_eq!(resp.status, 503, "{method} {path}");
+        assert_eq!(resp.text(), BODY_503_DEFAULT, "{method} {path}");
+        assert_eq!(
+            resp.get("content-type"),
+            Some("application/json; charset=utf-8")
+        );
+    }
+    // Preflight still answers.
+    let resp = call(
+        addr,
+        "OPTIONS",
+        "/chat/x",
+        &[
+            ("origin", "http://localhost:5173"),
+            ("access-control-request-method", "GET"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(resp.status, 204);
+    assert_eq!(
+        resp.get("access-control-allow-origin"),
+        Some("http://localhost:5173")
+    );
+    // Configuring later flips behaviour atomically.
+    let redis = start_redis(RedisMode::Map(session_map(&[]))).await;
+    let (auth_addr, _a) = start_stub(200, vec![], b"a".to_vec()).await;
+    let (chat_addr, _c) = start_stub(200, vec![], b"c".to_vec()).await;
+    let (agent_addr, _g) = start_stub(200, vec![], b"g".to_vec()).await;
+    let (cook_addr, _k) = start_stub(200, vec![], b"k".to_vec()).await;
+    gateway.configure(GatewayConfig {
+        jwt_secret: Secret::new(JWT_SECRET),
+        redis: RedisTarget {
+            host: "127.0.0.1".into(),
+            port: redis.port(),
+            password: None,
+        },
+        service_key: Secret::new(SERVICE_KEY),
+        upstreams: Upstreams {
+            auth: uri_for(auth_addr),
+            chat: uri_for(chat_addr),
+            agent: uri_for(agent_addr),
+            cookbook: uri_for(cook_addr),
+        },
+        allowed_origins: vec!["http://localhost:5173".into()],
+    });
+    assert!(gateway.is_configured());
+    let resp = call(addr, "GET", "/chat/x", &[], &[]).await;
+    assert_eq!(resp.status, 401, "now configured: session check runs");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn upstream_refused_is_503_json() {
+    let redis = start_redis(RedisMode::Map(session_map(&[(
+        "session:sid-1",
+        r#"{"userId":"user-1"}"#,
+    )])))
+    .await;
+    let dead = closed_port().await;
+    let (auth_addr, _a) = start_stub(200, vec![], b"a".to_vec()).await;
+    let (agent_addr, _g) = start_stub(200, vec![], b"g".to_vec()).await;
+    let (cook_addr, _k) = start_stub(200, vec![], b"k".to_vec()).await;
+    let cfg = GatewayConfig {
+        jwt_secret: Secret::new(JWT_SECRET),
+        redis: RedisTarget {
+            host: "127.0.0.1".into(),
+            port: redis.port(),
+            password: None,
+        },
+        service_key: Secret::new(SERVICE_KEY),
+        upstreams: Upstreams {
+            auth: uri_for(auth_addr),
+            chat: uri_for(SocketAddr::from(([127, 0, 0, 1], dead))),
+            agent: uri_for(agent_addr),
+            cookbook: uri_for(cook_addr),
+        },
+        allowed_origins: vec!["http://localhost:5173".into()],
+    };
+    let gateway = Gateway::new();
+    gateway.configure(cfg);
+    let server = serve_gateway(gateway, 0).await.expect("serve");
+    let addr = SocketAddr::from(([127, 0, 0, 1], server.port()));
+    let ck = cookie(&valid_token());
+    let resp = call(addr, "GET", "/chat/x", &[("cookie", ck.as_str())], &[]).await;
+    assert_eq!(resp.status, 503);
+    assert_eq!(resp.text(), BODY_503_DEFAULT);
+    assert_eq!(
+        resp.get("etag"),
+        Some(expected_etag(BODY_503_DEFAULT.as_bytes()).as_str())
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn upstream_reset_is_504() {
+    let redis = start_redis(RedisMode::Map(session_map(&[(
+        "session:sid-1",
+        r#"{"userId":"user-1"}"#,
+    )])))
+    .await;
+    // A raw listener that accepts and immediately drops the connection.
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind resetter");
+    let dead_addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            drop(stream);
+        }
+    });
+    let (auth_addr, _a) = start_stub(200, vec![], b"a".to_vec()).await;
+    let (agent_addr, _g) = start_stub(200, vec![], b"g".to_vec()).await;
+    let (cook_addr, _k) = start_stub(200, vec![], b"k".to_vec()).await;
+    let cfg = GatewayConfig {
+        jwt_secret: Secret::new(JWT_SECRET),
+        redis: RedisTarget {
+            host: "127.0.0.1".into(),
+            port: redis.port(),
+            password: None,
+        },
+        service_key: Secret::new(SERVICE_KEY),
+        upstreams: Upstreams {
+            auth: uri_for(auth_addr),
+            chat: uri_for(dead_addr),
+            agent: uri_for(agent_addr),
+            cookbook: uri_for(cook_addr),
+        },
+        allowed_origins: vec!["http://localhost:5173".into()],
+    };
+    let gateway = Gateway::new();
+    gateway.configure(cfg);
+    let server = serve_gateway(gateway, 0).await.expect("serve");
+    let addr = SocketAddr::from(([127, 0, 0, 1], server.port()));
+    let ck = cookie(&valid_token());
+    let resp = call(addr, "GET", "/chat/x", &[("cookie", ck.as_str())], &[]).await;
+    assert_eq!(resp.status, 504);
+    assert_eq!(resp.get("content-type"), Some("text/plain"));
+    assert_eq!(
+        resp.get("x-timeout-reason"),
+        Some("express-http-proxy reset the request.")
+    );
+    assert!(resp.body.is_empty());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn origin_trailing_slash_normalized() {
+    let redis = start_redis(RedisMode::Map(session_map(&[]))).await;
+    let h = harness(redis, vec!["http://localhost:5173/".into()]).await;
+    let resp = call(
+        h.addr,
+        "GET",
+        "/api",
+        &[("origin", "http://localhost:5173")],
+        &[],
+    )
+    .await;
+    assert_eq!(
+        resp.get("access-control-allow-origin"),
+        Some("http://localhost:5173")
+    );
+    let resp = call(
+        h.addr,
+        "GET",
+        "/api",
+        &[("origin", "http://localhost:5173/")],
+        &[],
+    )
+    .await;
+    assert_eq!(
+        resp.get("access-control-allow-origin"),
+        Some("http://localhost:5173/")
+    );
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn host_header_rewritten_to_upstream() {
+    let (h, _redis) = default_harness().await;
+    let ck = cookie(&valid_token());
+    let resp = call(h.addr, "GET", "/chat/x", &[("cookie", ck.as_str())], &[]).await;
+    assert_eq!(resp.status, 200);
+    let rec = last(&h.chat);
+    let host = rec.header("host").expect("host rewritten, not dropped");
+    assert!(
+        host.starts_with("127.0.0.1:"),
+        "host is upstream authority: {host}"
+    );
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn config_from_env_files_reads_and_redacts() {
+    let dir = std::env::temp_dir().join(format!("nexus-gateway-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let gateway_env = dir.join("gateway.env");
+    let root_env = dir.join("root.env");
+    std::fs::write(
+        &gateway_env,
+        "# comment\r\nexport JWT_SECRET=\"synthetic-jwt\"\r\nOTHER=1\r\n",
+    )
+    .expect("write gateway env");
+    std::fs::write(
+        &root_env,
+        "REDIS_PASSWORD='synthetic-pw'\nNEXUS_SERVICE_KEY=synthetic-key\n",
+    )
+    .expect("write root env");
+    let upstreams = Upstreams {
+        auth: "http://127.0.0.1:8001".parse().expect("uri"),
+        chat: "http://127.0.0.1:8002".parse().expect("uri"),
+        agent: "http://127.0.0.1:8003".parse().expect("uri"),
+        cookbook: "http://127.0.0.1:8004".parse().expect("uri"),
+    };
+    let cfg = GatewayConfig::from_env_files(
+        &gateway_env,
+        &root_env,
+        ("127.0.0.1", 6379),
+        upstreams,
+        vec!["http://localhost:5173".into()],
+    )
+    .expect("config loads");
+    assert_eq!(cfg.jwt_secret.as_str(), "synthetic-jwt");
+    assert_eq!(cfg.service_key.as_str(), "synthetic-key");
+    assert_eq!(
+        cfg.redis.password.as_ref().map(|p| p.as_str()),
+        Some("synthetic-pw")
+    );
+    assert_eq!(cfg.redis.host, "127.0.0.1");
+    assert_eq!(cfg.redis.port, 6379);
+    let debug = format!("{cfg:?}");
+    for secret in ["synthetic-jwt", "synthetic-key", "synthetic-pw"] {
+        assert!(!debug.contains(secret), "Debug must redact secrets");
+    }
+    // Missing JWT_SECRET: error names the variable and file, never a value.
+    std::fs::write(&gateway_env, "OTHER=1\n").expect("rewrite");
+    let err = GatewayConfig::from_env_files(
+        &gateway_env,
+        &root_env,
+        ("127.0.0.1", 6379),
+        Upstreams {
+            auth: "http://127.0.0.1:8001".parse().expect("uri"),
+            chat: "http://127.0.0.1:8002".parse().expect("uri"),
+            agent: "http://127.0.0.1:8003".parse().expect("uri"),
+            cookbook: "http://127.0.0.1:8004".parse().expect("uri"),
+        },
+        vec![],
+    )
+    .expect_err("missing JWT_SECRET must fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("JWT_SECRET"),
+        "error names the variable: {msg}"
+    );
+    assert!(msg.contains("gateway.env"), "error names the file: {msg}");
+    assert!(
+        !msg.contains("synthetic"),
+        "error must not leak values: {msg}"
+    );
+    // Empty REDIS_PASSWORD means no AUTH.
+    std::fs::write(&gateway_env, "JWT_SECRET=synthetic-jwt\n").expect("rewrite");
+    std::fs::write(
+        &root_env,
+        "REDIS_PASSWORD=\nNEXUS_SERVICE_KEY=synthetic-key\n",
+    )
+    .expect("rewrite root");
+    let cfg = GatewayConfig::from_env_files(
+        &gateway_env,
+        &root_env,
+        ("127.0.0.1", 6379),
+        Upstreams {
+            auth: "http://127.0.0.1:8001".parse().expect("uri"),
+            chat: "http://127.0.0.1:8002".parse().expect("uri"),
+            agent: "http://127.0.0.1:8003".parse().expect("uri"),
+            cookbook: "http://127.0.0.1:8004".parse().expect("uri"),
+        },
+        vec![],
+    )
+    .expect("config loads with empty redis password");
+    assert!(cfg.redis.password.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}

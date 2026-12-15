@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +17,6 @@ use axum::body::{Body, Bytes};
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::Response;
-use socket2::{Domain, Protocol, Socket, Type};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -32,13 +31,6 @@ connect-src 'self' https://identitytoolkit.googleapis.com https://securetoken.go
 frame-src https:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
 const MISSING_DIST: &str = "frontend/dist not found — run the frontend build first";
-
-// Both loopback addresses are bound because WebView2 may resolve `localhost`
-// to either. Binding only one of them makes the app fail on the other.
-const LOOPBACK: [IpAddr; 2] = [
-    IpAddr::V4(Ipv4Addr::LOCALHOST),
-    IpAddr::V6(Ipv6Addr::LOCALHOST),
-];
 
 /// The bundled frontend: request paths ("/assets/app-AbCd1234.js") to bytes.
 #[derive(Clone, Default)]
@@ -132,6 +124,10 @@ pub struct Error {
 }
 
 impl Error {
+    pub(crate) fn new(host: IpAddr, port: u16, source: io::Error) -> Self {
+        Self { host, port, source }
+    }
+
     pub fn kind(&self) -> io::ErrorKind {
         self.source.kind()
     }
@@ -194,7 +190,7 @@ pub async fn serve(assets: Assets, callback: Callback) -> Result<Server, Error> 
 
 /// Binds both loopback addresses on `port` (0 picks one) or neither.
 pub async fn serve_on(assets: Assets, callback: Callback, port: u16) -> Result<Server, Error> {
-    let listeners = bind_both(port)?;
+    let listeners = crate::net::bind_both(port)?;
     let port = listeners[0].local_addr().map(|a| a.port()).unwrap_or(port);
     let state = Arc::new(State {
         assets,
@@ -239,81 +235,34 @@ fn listener_host(listener: &std::net::TcpListener) -> IpAddr {
         .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
 }
 
-// Every socket is bound before any is served, so a failure on the second
-// address drops the first one before it ever accepted a connection.
-fn bind_both(port: u16) -> Result<Vec<std::net::TcpListener>, Error> {
-    // An ephemeral IPv4 port can happen to be taken on IPv6. Only then is it
-    // worth trying another one; a fixed port fails at once.
-    let attempts = if port == 0 { 8 } else { 1 };
-    let mut last = None;
-    for _ in 0..attempts {
-        let first = bind_one(LOOPBACK[0], port)?;
-        let bound = first
-            .local_addr()
-            .map(|a| a.port())
-            .map_err(|source| Error {
-                host: LOOPBACK[0],
-                port,
-                source,
-            })?;
-        match bind_one(LOOPBACK[1], bound) {
-            Ok(second) => return Ok(vec![first, second]),
-            Err(error) => {
-                drop(first);
-                let retry = port == 0 && error.kind() == io::ErrorKind::AddrInUse;
-                last = Some(error);
-                if !retry {
-                    break;
-                }
-            }
-        }
+/// Serves `app` on both loopback addresses on `port` (0 picks one) or
+/// neither, returning the Stage 1 `Server` handle. The gateway shares this
+/// bind so both servers fail the same way when a port is taken.
+pub(crate) async fn serve_router(app: Router, port: u16) -> Result<Server, Error> {
+    let listeners = crate::net::bind_both(port)?;
+    let port = listeners[0].local_addr().map(|a| a.port()).unwrap_or(port);
+    let (stop, _) = watch::channel(());
+    let mut tasks = Vec::with_capacity(listeners.len());
+    let mut ready = Vec::with_capacity(listeners.len());
+    for listener in listeners {
+        let host = listener_host(&listener);
+        ready.push(
+            tokio::net::TcpListener::from_std(listener)
+                .map_err(|source| Error::new(host, port, source))?,
+        );
     }
-    Err(last.expect("at least one attempt"))
-}
-
-fn bind_one(host: IpAddr, port: u16) -> Result<std::net::TcpListener, Error> {
-    let fail = |source| Error { host, port, source };
-    let addr = SocketAddr::new(host, port);
-    let socket =
-        Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP)).map_err(fail)?;
-    if host.is_ipv6() {
-        socket.set_only_v6(true).map_err(fail)?;
+    for listener in ready {
+        let app = app.clone();
+        let mut stopped = stop.subscribe();
+        tasks.push(tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stopped.changed().await;
+                })
+                .await;
+        }));
     }
-    exclusive(&socket).map_err(fail)?;
-    socket.bind(&addr.into()).map_err(fail)?;
-    socket.listen(1024).map_err(fail)?;
-    socket.set_nonblocking(true).map_err(fail)?;
-    Ok(socket.into())
-}
-
-// Without SO_EXCLUSIVEADDRUSE, Windows lets another process bind the same
-// address with SO_REUSEADDR and take over connections meant for the app.
-#[cfg(windows)]
-fn exclusive(socket: &Socket) -> io::Result<()> {
-    use std::os::windows::io::AsRawSocket;
-    use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET, setsockopt};
-    let on: i32 = 1;
-    // SAFETY: the socket is open for the duration of the call, and optval
-    // points to a live i32 whose size is passed as optlen.
-    let result = unsafe {
-        setsockopt(
-            socket.as_raw_socket() as usize,
-            SOL_SOCKET,
-            SO_EXCLUSIVEADDRUSE,
-            (&on as *const i32).cast(),
-            size_of::<i32>() as i32,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[cfg(not(windows))]
-fn exclusive(_socket: &Socket) -> io::Result<()> {
-    Ok(())
+    Ok(Server { port, stop, tasks })
 }
 
 struct State {

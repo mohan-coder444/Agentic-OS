@@ -80,6 +80,11 @@ export const runBodySchema = z
       .optional(),
     model: z.string().max(MAX_MODEL).optional(),
     conversationId: objectId.optional(),
+    // An edit of a saved website: paired fields only, resolved and saved by
+    // the controller. No files travel in this body — the server fetches the
+    // current saved files itself, so client-supplied source is never used.
+    buildId: objectId.optional(),
+    expectedVersion: z.number().int().positive().optional(),
     fileName: fileName.optional(),
     fileType: z.enum(FILE_TYPES).optional(),
     extractedText: z.string().max(MAX_EXTRACTED).optional(),
@@ -93,6 +98,34 @@ export const runBodySchema = z
         path: ["workspaceContext"],
         message: "PDF, slide and image agents can't use selected skills or a tool result. Clear them, or choose Chat, Local or Coding.",
       });
+    }
+    // Website edits arrive as a paired buildId + expectedVersion on an
+    // explicit coding request with no conversation. Anything else is a
+    // misdirected edit field, refused here before it can reach a handler.
+    const hasBuildId = body.buildId !== undefined;
+    const hasExpectedVersion = body.expectedVersion !== undefined;
+    if (hasBuildId !== hasExpectedVersion) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [hasBuildId ? "expectedVersion" : "buildId"],
+        message: "buildId and expectedVersion must be sent together to edit a saved website.",
+      });
+    }
+    if (hasBuildId || hasExpectedVersion) {
+      if (body.conversationId) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["buildId"],
+          message: "A saved website edit cannot be part of a conversation. Remove the conversation, or start a new build.",
+        });
+      }
+      if (body.agent !== "coding") {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["agent"],
+          message: "Editing a saved website needs the coding agent. Choose Coding, then send the edit again.",
+        });
+      }
     }
     if (body.agent === "image-analyzer" && !body.fileName) {
       ctx.addIssue({

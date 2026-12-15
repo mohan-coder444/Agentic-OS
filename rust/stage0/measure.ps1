@@ -9,6 +9,13 @@
     vmmemWslMb         vmmemWSL/vmmem working set alone, MB
     freeMbIdle         free physical RAM, MB
 
+  -Shell Electron (default) keeps the Stage 0 portable behaviour. -Shell Tauri
+  launches the release exe directly (no CDP) with a fresh temp profile via
+  NEXUS_USER_DATA/APPDATA/LOCALAPPDATA in the child env (ProcessStartInfo),
+  times launch to the first visible "Nexus AI" window owned by the launched
+  PID, and measures the launched process plus all descendants (CreationDate
+  checked) including WebView2 children.
+
   -Phase running (default; Docker and all 7 1cortexai containers running) prints:
     dockerRunningMb    vmmemWSL + Docker Desktop + com.docker.* working sets, MB
     vmmemWslMb         vmmemWSL/vmmem working set alone, MB
@@ -41,6 +48,7 @@
 #>
 param(
   [ValidateSet("idle", "running")][string]$Phase = "running",
+  [ValidateSet("Electron", "Tauri")][string]$Shell = "Electron",
   [string]$App,
   [string]$Gateway,
   [string]$Project = "1cortexai",
@@ -93,6 +101,105 @@ function Test-Under([string]$Path, [string[]]$Dirs) {
   return $false
 }
 
+# --- Pure helpers (dot-sourced by rust/stage1/measure.test.ps1) -------------
+
+function Get-DescendantIds {
+  param([int]$RootId, [object[]]$Processes, [datetime]$LaunchTime)
+  # Root first, then breadth-first descendants sorted by pid. A descendant
+  # counts only when its CreationDate is at/after launch, so a reused pid
+  # from before the launch is never counted (and neither is its subtree).
+  $byParent = @{}
+  foreach ($p in $Processes) {
+    $pp = [int]$p.ParentProcessId
+    if (-not $byParent.ContainsKey($pp)) { $byParent[$pp] = @() }
+    $byParent[$pp] = @($byParent[$pp]) + $p
+  }
+  $root = @($Processes | Where-Object { [int]$_.ProcessId -eq $RootId }) | Select-Object -First 1
+  if (-not $root) { return @() }
+  $ids = @($RootId)
+  $queue = [System.Collections.Generic.List[object]]::new()
+  $queue.Add($root)
+  while ($queue.Count -gt 0) {
+    $current = $queue[0]
+    $queue.RemoveAt(0)
+    $children = @()
+    if ($byParent.ContainsKey([int]$current.ProcessId)) {
+      $children = @($byParent[[int]$current.ProcessId] | Sort-Object { [int]$_.ProcessId })
+    }
+    foreach ($child in $children) {
+      if ([datetime]$child.CreationDate -ge $LaunchTime) {
+        $ids += [int]$child.ProcessId
+        $queue.Add($child)
+      }
+    }
+  }
+  return $ids
+}
+
+function Test-NexusWindowTitle {
+  param([AllowNull()][AllowEmptyString()][string]$Title)
+  return ($Title -like "*Nexus AI*")
+}
+
+function Get-NexusWindowProcess {
+  param([object[]]$Processes)
+  return @($Processes | Where-Object { Test-NexusWindowTitle $_.MainWindowTitle })
+}
+
+function New-TauriChildEnv {
+  param([string]$ProfileDir, [hashtable]$BaseEnv)
+  $overrides = [ordered]@{
+    NEXUS_USER_DATA = $ProfileDir
+    APPDATA         = Join-Path $ProfileDir "appdata"
+    LOCALAPPDATA    = Join-Path $ProfileDir "localappdata"
+  }
+  $envOut = [ordered]@{}
+  if ($BaseEnv) {
+    foreach ($key in @($BaseEnv.Keys)) {
+      $lower = ([string]$key).ToLowerInvariant()
+      $skip = $false
+      foreach ($ok in @($overrides.Keys)) {
+        if ($lower -eq ([string]$ok).ToLowerInvariant()) { $skip = $true }
+      }
+      if (-not $skip) { $envOut[[string]$key] = [string]$BaseEnv[$key] }
+    }
+  }
+  foreach ($key in @($overrides.Keys)) { $envOut[[string]$key] = [string]$overrides[$key] }
+  if (-not $envOut.Contains("PATH") -and $env:PATH) { $envOut["PATH"] = $env:PATH }
+  return $envOut
+}
+
+function Get-TreeWorkingSetMb {
+  param([object[]]$Processes, [int[]]$Ids)
+  # Accept both CIM fixtures (.ProcessId) and live Get-Process objects (.Id).
+  $selected = @($Processes | Where-Object {
+    $pidValue = $_.ProcessId
+    if ($null -eq $pidValue) { $pidValue = $_.Id }
+    $Ids -contains [int]$pidValue
+  })
+  if ($selected.Count -eq 0) { return 0 }
+  $sum = ($selected | Measure-Object WorkingSet64 -Sum).Sum
+  if (-not $sum) { return 0 }
+  return [math]::Round($sum / 1MB, 1)
+}
+
+function Get-MeasuredProcessCounts {
+  param([object[]]$Processes)
+  $counts = [ordered]@{}
+  foreach ($p in $Processes) {
+    $name = [string]$p.ProcessName
+    if (-not $name) { $name = [string]$p.Name }
+    if (-not $name) { continue }
+    if (-not $counts.Contains($name)) { $counts[$name] = 0 }
+    $counts[$name]++
+  }
+  return $counts
+}
+
+# Main body. Skipped when dot-sourced (rust/stage1/measure.test.ps1 uses
+# only the pure helpers above).
+if ($MyInvocation.InvocationName -ne '.') {
+
 # Docker cost: the Linux VM plus Docker Desktop's own Windows processes.
 $vmNames = @("vmmemWSL", "vmmem")
 $dockerNames = $vmNames + @("Docker Desktop", "com.docker.backend", "com.docker.build", "com.docker.dev-envs")
@@ -106,13 +213,21 @@ if ($Phase -eq "idle") {
     dockerIdleMb = Get-WorkingSetMb $dockerNames
     vmmemWslMb   = Get-WorkingSetMb $vmNames
     freeMbIdle   = Get-FreeMb
-    notes        = [ordered]@{ measuredAt = (Get-Date).ToString("s"); containerCount = 0 }
+    notes        = [ordered]@{ measuredAt = (Get-Date).ToString("s"); containerCount = 0; shell = $Shell }
   } | ConvertTo-Json -Depth 4
   return
 }
 
 if (-not $App -or -not $Gateway) { throw "Phase running needs -App and -Gateway" }
 if (-not (Test-Path -LiteralPath $App)) { throw "App not found: $App" }
+$exeBytes = (Get-Item -LiteralPath $App).Length
+$profileLabel = if ($Shell -eq "Tauri") { "fresh temp" } else { "existing app user data" }
+$tauriProfile = $null
+$tauriProfileRemoved = $null
+$launchedPid = $null
+$tauriProcess = $null
+$tauriDescIds = @()
+$tauriLaunchTimeForTree = $null
 $launcherDir = Split-Path -Parent (Resolve-Path -LiteralPath $App).Path
 if ([System.IO.Path]::GetPathRoot($launcherDir).TrimEnd('\') -eq $launcherDir.TrimEnd('\')) {
   throw "App must not be in a drive root ($launcherDir); move it into a folder"
@@ -162,7 +277,11 @@ $ollamaWarmSeconds = [math]::Round($run.total_duration / 1e9, 2)
 # The electron-builder portable exe unpacks to a NEW %TEMP%\ns*.tmp\7z-out on every launch
 # and runs "Nexus AI.exe" from there; NSIS deletes it when the launcher exits normally.
 $appName = [System.IO.Path]::GetFileNameWithoutExtension($App)
-if (Get-Process -Name $appName, "Nexus AI" -ErrorAction SilentlyContinue) { throw "Nexus is already running; close it first" }
+if ($Shell -eq "Tauri") {
+  if (Get-Process -Name "nexus-ai-desktop" -ErrorAction SilentlyContinue) { throw "Nexus Tauri is already running; close it first" }
+} elseif (Get-Process -Name $appName, "Nexus AI" -ErrorAction SilentlyContinue) {
+  throw "Nexus is already running; close it first"
+}
 
 # Cold-start evidence, gathered before launch.
 $now = Get-Date
@@ -175,12 +294,19 @@ if (Test-Path -LiteralPath $stampFile) {
   $secondsSinceLastMeasureLaunch = [math]::Round(($now.ToUniversalTime() - $last.ToUniversalTime()).TotalSeconds, 0)
 }
 $secondsSinceAppUserDataWrite = $null
-$userDataDir = @("nexus-ai-desktop", "Nexus AI") | ForEach-Object { Join-Path $env:APPDATA $_ } |
-  Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-if ($userDataDir) {
-  $newest = Get-ChildItem -LiteralPath $userDataDir -Recurse -Force -ErrorAction SilentlyContinue |
-    Sort-Object LastWriteTime -Descending | Select-Object -First 1
-  if ($newest) { $secondsSinceAppUserDataWrite = [math]::Round(($now - $newest.LastWriteTime).TotalSeconds, 0) }
+if ($Shell -eq "Tauri") {
+  # Fresh temp profile: no prior user-data write exists by construction.
+  $tauriProfile = Join-Path ([System.IO.Path]::GetTempPath()) ("nexus-tauri-measure-" + [guid]::NewGuid().ToString("N"))
+  $null = New-Item -ItemType Directory -Force -Path (Join-Path $tauriProfile "appdata")
+  $null = New-Item -ItemType Directory -Force -Path (Join-Path $tauriProfile "localappdata")
+} else {
+  $userDataDir = @("nexus-ai-desktop", "Nexus AI") | ForEach-Object { Join-Path $env:APPDATA $_ } |
+    Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+  if ($userDataDir) {
+    $newest = Get-ChildItem -LiteralPath $userDataDir -Recurse -Force -ErrorAction SilentlyContinue |
+      Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if ($newest) { $secondsSinceAppUserDataWrite = [math]::Round(($now - $newest.LastWriteTime).TotalSeconds, 0) }
+  }
 }
 $coldStart = Test-ColdStart $uptimeSeconds $secondsSinceLastMeasureLaunch $secondsSinceAppUserDataWrite
 
@@ -195,35 +321,108 @@ try {
   $null = New-Item -ItemType Directory -Force -Path $stampDir
   Set-Content -LiteralPath $stampFile -Value ((Get-Date).ToUniversalTime().ToString("o")) -NoNewline
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
-  $launcher = Start-Process -FilePath $App -PassThru
-  $appStartSeconds = $null
-  $shown = $null
-  while ($sw.Elapsed.TotalSeconds -lt $StartTimeoutSeconds) {
-    $shown = Get-Process | Where-Object {
-      $before -notcontains $_.Id -and $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -like "*Nexus*"
-    } | Select-Object -First 1
-    if ($shown) { $appStartSeconds = [math]::Round($sw.Elapsed.TotalSeconds, 2); break }
-    Start-Sleep -Milliseconds 100
-  }
-  if ($null -eq $appStartSeconds) { throw "App window did not appear within $StartTimeoutSeconds s" }
-  if ($shown.Path) { $unpackDir = Split-Path -Parent $shown.Path }
-  Start-Sleep -Seconds $SettleSeconds
-  $appProcs = @(Get-Process | Where-Object { $before -notcontains $_.Id -and (Test-Under $_.Path @($launcherDir, $unpackDir)) })
-  $appWorkingSetMb = [math]::Round((($appProcs | Measure-Object WorkingSet64 -Sum).Sum) / 1MB, 1)
+  if ($Shell -eq "Tauri") {
+    # Direct launch, no CDP, per-child env via ProcessStartInfo (Start-Process
+    # cannot set per-child environment). Fresh temp profile in
+    # $tauriProfile (NEXUS_USER_DATA + APPDATA/LOCALAPPDATA inside it).
+    $baseEnv = @{}
+    Get-ChildItem Env: | ForEach-Object { $baseEnv[$_.Name] = $_.Value }
+    $childEnv = New-TauriChildEnv -ProfileDir $tauriProfile -BaseEnv $baseEnv
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = (Resolve-Path -LiteralPath $App).Path
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $false
+    $psi.WorkingDirectory = Split-Path -Parent $psi.FileName
+    foreach ($existingKey in @($psi.EnvironmentVariables.Keys)) {
+      if (@("nexus_user_data", "appdata", "localappdata", "webview2_additional_browser_arguments") -contains ([string]$existingKey).ToLowerInvariant()) {
+        $psi.EnvironmentVariables.Remove([string]$existingKey)
+      }
+    }
+    foreach ($key in @($childEnv.Keys)) { $psi.EnvironmentVariables[[string]$key] = [string]$childEnv[$key] }
+    $launchTime = Get-Date
+    $tauriLaunchTimeForTree = $launchTime.AddSeconds(-2)
+    $tauriProcess = [System.Diagnostics.Process]::Start($psi)
+    $launchedPid = $tauriProcess.Id
+    $appStartSeconds = $null
+    while ($sw.Elapsed.TotalSeconds -lt $StartTimeoutSeconds) {
+      $shownProc = Get-Process -Id $launchedPid -ErrorAction SilentlyContinue |
+        Where-Object { $_.MainWindowHandle -ne 0 -and (Test-NexusWindowTitle $_.MainWindowTitle) } |
+        Select-Object -First 1
+      if ($shownProc) { $appStartSeconds = [math]::Round($sw.Elapsed.TotalSeconds, 2); break }
+      Start-Sleep -Milliseconds 100
+    }
+    if ($null -eq $appStartSeconds) { throw "App window did not appear within $StartTimeoutSeconds s" }
+    Start-Sleep -Seconds $SettleSeconds
+    $cimProcs = @(Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, CreationDate, Name)
+    $tauriDescIds = @(Get-DescendantIds -RootId $launchedPid -Processes $cimProcs -LaunchTime $tauriLaunchTimeForTree)
+    if ($tauriDescIds.Count -eq 0) { throw "Tauri process tree not found for launched pid $launchedPid" }
+    $appProcs = @(Get-Process -Id $tauriDescIds -ErrorAction SilentlyContinue)
+    $appWorkingSetMb = Get-TreeWorkingSetMb -Processes $appProcs -Ids $tauriDescIds
+    $freeMbAllRunning = Get-FreeMb
+  } else {
+    $launcher = Start-Process -FilePath $App -PassThru
+    $appStartSeconds = $null
+    $shown = $null
+    while ($sw.Elapsed.TotalSeconds -lt $StartTimeoutSeconds) {
+      $shown = Get-Process | Where-Object {
+        $before -notcontains $_.Id -and $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -like "*Nexus*"
+      } | Select-Object -First 1
+      if ($shown) { $appStartSeconds = [math]::Round($sw.Elapsed.TotalSeconds, 2); break }
+      Start-Sleep -Milliseconds 100
+    }
+    if ($null -eq $appStartSeconds) { throw "App window did not appear within $StartTimeoutSeconds s" }
+    if ($shown.Path) { $unpackDir = Split-Path -Parent $shown.Path }
+    Start-Sleep -Seconds $SettleSeconds
+    $appProcs = @(Get-Process | Where-Object { $before -notcontains $_.Id -and (Test-Under $_.Path @($launcherDir, $unpackDir)) })
+    $appWorkingSetMb = [math]::Round((($appProcs | Measure-Object WorkingSet64 -Sum).Sum) / 1MB, 1)
 
-  # Free RAM with stack, app and model all loaded.
-  $freeMbAllRunning = Get-FreeMb
+    # Free RAM with stack, app and model all loaded.
+    $freeMbAllRunning = Get-FreeMb
+  }
 } finally {
-  # Close the app window, let the launcher exit on its own (so NSIS removes its unpack
-  # folder), then force-stop whatever is left.
-  foreach ($p in $appProcs) { if ($p.MainWindowHandle -ne 0) { $null = $p.CloseMainWindow() } }
-  if ($launcher) { $null = $launcher.WaitForExit(10000) }
-  $nsNew = @(Get-ChildItem $env:TEMP -Directory -Filter "ns*.tmp" -ErrorAction SilentlyContinue |
-    ForEach-Object FullName | Where-Object { $nsBefore -notcontains $_ })
-  Get-Process | Where-Object { $before -notcontains $_.Id -and (Test-Under $_.Path (@($launcherDir, $unpackDir) + $nsNew)) } |
-    Stop-Process -Force -ErrorAction SilentlyContinue
-  if ($launcher -and -not $launcher.HasExited) { $launcher | Stop-Process -Force -ErrorAction SilentlyContinue }
+  if ($Shell -eq "Tauri") {
+    # Close only this run's window, wait for exit, then stop only the
+    # launched PID tree captured above (plus a fresh walk with the same
+    # launch stamp). Unrelated processes are never touched.
+    if ($launchedPid) {
+      $selfProc = Get-Process -Id $launchedPid -ErrorAction SilentlyContinue
+      if ($selfProc -and $selfProc.MainWindowHandle -ne 0) { $null = $selfProc.CloseMainWindow() }
+    }
+    if ($tauriProcess) { try { $null = $tauriProcess.WaitForExit(15000) } catch {} }
+    $stopIds = @($tauriDescIds)
+    if ($launchedPid -and $stopIds -notcontains $launchedPid) { $stopIds = @($launchedPid) + $stopIds }
+    try {
+      if ($launchedPid -and $tauriLaunchTimeForTree) {
+        $cimAgain = @(Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, CreationDate, Name)
+        foreach ($freshId in @(Get-DescendantIds -RootId $launchedPid -Processes $cimAgain -LaunchTime $tauriLaunchTimeForTree)) {
+          if ($stopIds -notcontains $freshId) { $stopIds += $freshId }
+        }
+      }
+    } catch {}
+    foreach ($stopId in $stopIds) { Stop-Process -Id $stopId -Force -ErrorAction SilentlyContinue }
+    if ($tauriProfile -and (Test-Path -LiteralPath $tauriProfile)) {
+      for ($attempt = 1; $attempt -le 5; $attempt++) {
+        try { Remove-Item -LiteralPath $tauriProfile -Recurse -Force -ErrorAction Stop } catch {}
+        if (-not (Test-Path -LiteralPath $tauriProfile)) { break }
+        Start-Sleep -Milliseconds 500
+      }
+    }
+    if ($tauriProfile) { $tauriProfileRemoved = -not (Test-Path -LiteralPath $tauriProfile) }
+  } else {
+    # Close the app window, let the launcher exit on its own (so NSIS removes its unpack
+    # folder), then force-stop whatever is left.
+    foreach ($p in $appProcs) { if ($p.MainWindowHandle -ne 0) { $null = $p.CloseMainWindow() } }
+    if ($launcher) { $null = $launcher.WaitForExit(10000) }
+    $nsNew = @(Get-ChildItem $env:TEMP -Directory -Filter "ns*.tmp" -ErrorAction SilentlyContinue |
+      ForEach-Object FullName | Where-Object { $nsBefore -notcontains $_ })
+    Get-Process | Where-Object { $before -notcontains $_.Id -and (Test-Under $_.Path (@($launcherDir, $unpackDir) + $nsNew)) } |
+      Stop-Process -Force -ErrorAction SilentlyContinue
+    if ($launcher -and -not $launcher.HasExited) { $launcher | Stop-Process -Force -ErrorAction SilentlyContinue }
+  }
 }
+
+$measuredProcesses = [ordered]@{}
+if ($appProcs -and $appProcs.Count -gt 0) { $measuredProcesses = Get-MeasuredProcessCounts -Processes $appProcs }
 
 [ordered]@{
   phase             = "running"
@@ -250,5 +449,12 @@ try {
     ollamaEvalTokens            = $run.eval_count
     ollamaTokensPerSecond       = if ($run.eval_duration) { [math]::Round($run.eval_count / ($run.eval_duration / 1e9), 1) } else { $null }
     ollamaLoadSeconds           = [math]::Round($run.load_duration / 1e9, 2)
+    shell                       = $Shell
+    exeBytes                    = $exeBytes
+    measuredProcesses           = $measuredProcesses
+    profile                     = $profileLabel
+    profileRemoved              = $tauriProfileRemoved
   }
 } | ConvertTo-Json -Depth 4
+
+} # end main-body guard ($MyInvocation.InvocationName -ne '.')

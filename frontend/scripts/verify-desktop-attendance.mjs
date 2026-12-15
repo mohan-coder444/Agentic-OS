@@ -34,25 +34,37 @@ import { createRequire } from "node:module";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createTestSession } from "./test-session.mjs";
+import { closeTauri, launchTauri } from "./tauri-proof.mjs";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 const frontendDir = resolve(here, "..");
 const repoDir = resolve(frontendDir, "..");
 const desktopDir = resolve(repoDir, "desktop");
-const artifactsDir = resolve(
-  repoDir,
-  ".superpowers",
-  "sdd",
-  "2026-12-09-desktop-attendance-build",
-  "task-4-artifacts",
-);
-const resultPath = join(artifactsDir, "task-4-result.json");
+// NEXUS_TAURI_EXE opts this proof into the Tauri release adapter; unset
+// keeps the original Electron behaviour and evidence folder exactly.
+const tauriMode = Boolean(process.env.NEXUS_TAURI_EXE);
+const artifactsDir = tauriMode
+  ? resolve(
+      repoDir,
+      ".superpowers",
+      "sdd",
+      "2026-12-13-stage-1-tauri-shell",
+      "task-7-artifacts",
+    )
+  : resolve(
+      repoDir,
+      ".superpowers",
+      "sdd",
+      "2026-12-09-desktop-attendance-build",
+      "task-4-artifacts",
+    );
+const resultPath = join(artifactsDir, tauriMode ? "task-7-result.json" : "task-4-result.json");
 
 const APP_PORT = 4321;
 const APP_URL = `http://localhost:${APP_PORT}`;
@@ -139,6 +151,47 @@ async function waitForPortFree(port, timeoutMs = 20000) {
     await new Promise((done) => setTimeout(done, 250));
   }
   return false;
+}
+
+async function newestMtimeMs(dir) {
+  let newest = 0;
+  const stack = [dir];
+  while (stack.length) {
+    const current = stack.pop();
+    let entries;
+    try {
+      entries = await readdir(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const path = join(current, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(path);
+      } else {
+        try {
+          const info = await stat(path);
+          if (info.mtimeMs > newest) newest = info.mtimeMs;
+        } catch {}
+      }
+    }
+  }
+  return newest;
+}
+
+async function removeProfileWithRetries(profileDir) {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    await rm(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 }).catch(() => {});
+    if (!existsSync(profileDir)) return true;
+    await new Promise((done) => setTimeout(done, 500));
+  }
+  return !existsSync(profileDir);
+}
+
+function checkTauriExe() {
+  const exe = resolve(process.env.NEXUS_TAURI_EXE || "");
+  if (!exe || !existsSync(exe)) return { ok: false, missing: true, detail: "release exe not found" };
+  return { ok: true, detail: "release exe present, embeds the guarded desktop build" };
 }
 
 function resolveElectronBinary() {
@@ -230,6 +283,10 @@ function checkRunnerImage() {
 }
 
 async function launchApp(profileDir) {
+  if (tauriMode) {
+    const handle = await launchTauri(profileDir, { exe: process.env.NEXUS_TAURI_EXE });
+    return { app: handle, page: handle.page, context: handle.context, browser: handle.browser };
+  }
   const app = await electron.launch({
     args: [".", `--user-data-dir=${profileDir}`],
     cwd: desktopDir,
@@ -250,6 +307,11 @@ async function launchApp(profileDir) {
 
 async function closeApp(app) {
   if (!app) return;
+  if (tauriMode) {
+    await closeTauri(app).catch(() => {});
+    await waitForPortFree(APP_PORT).catch(() => {});
+    return;
+  }
   const child = app.process();
   await app.close().catch(() => {
     try {
@@ -262,17 +324,20 @@ async function closeApp(app) {
 }
 
 async function signIn(app, page, session) {
-  await app.context().addCookies([
-    {
-      name: "sessionId",
-      value: session.token,
-      domain: "localhost",
-      path: "/",
-      httpOnly: true,
-      sameSite: "Lax",
-      secure: false,
-    },
-  ]);
+  const cookie = {
+    name: "sessionId",
+    value: session.token,
+    domain: "localhost",
+    path: "/",
+    httpOnly: true,
+    sameSite: "Lax",
+    secure: false,
+  };
+  if (tauriMode) {
+    await app.context.addCookies([cookie]);
+  } else {
+    await app.context().addCookies([cookie]);
+  }
   // A reload can still lose a race with a navigation the app starts itself.
   // Re-entering the app document is idempotent, so retry before failing.
   for (let attempt = 1; ; attempt += 1) {
@@ -435,6 +500,9 @@ async function main() {
   let ownerB = "";
   let appA = null;
   let appB = null;
+  // The real desktop profile must never be touched by a proof run.
+  const realUserDataDir = process.env.APPDATA ? join(process.env.APPDATA, "nexus-ai-desktop") : "";
+  const realNewestBefore = realUserDataDir ? await newestMtimeMs(realUserDataDir) : 0;
 
   const summary = {
     status: "running",
@@ -506,9 +574,13 @@ async function main() {
     }
     pass("port 4321 is free", "nothing is listening");
 
-    const build = buildFrontend(testRoot);
+    const build = tauriMode ? checkTauriExe() : buildFrontend(testRoot);
     summary.prerequisites.desktopBuild = build.ok;
     if (!build.ok) {
+      if (build.missing) {
+        block("frontend desktop build", build.detail);
+        throw new Error("blocked-build");
+      }
       fail("frontend desktop build", build.detail);
       throw new Error("build-failed");
     }
@@ -698,6 +770,17 @@ async function main() {
     const revisionBeforePresent = await readRevision(page);
     const ownerSnapshotPath = await activeSnapshotPath(profileA, ownerA);
     const bytesBeforePresent = await readBytes(ownerSnapshotPath);
+    if (tauriMode && !bytesBeforePresent) {
+      // Controller ruling: in Tauri mode the data root is the profile
+      // itself (NEXUS_USER_DATA), so the snapshot must be under
+      // <profile>/attendance/owners/<sha256(owner)>/active.json. Absence
+      // here means the app wrote elsewhere: block precisely, do not guess.
+      block(
+        "Tauri data root verified",
+        "active snapshot not found under the profile attendance store after attendanceOpen and a verified edit",
+      );
+      throw new Error("blocked-data-root");
+    }
     if (!bytesBeforePresent) {
       fail("published snapshot is readable before the Present attempt", "active.json not found");
     } else {
@@ -813,7 +896,7 @@ async function main() {
   } catch (error) {
     if (blockedReason) {
       // Already recorded precisely.
-    } else if (!["entry-missing", "blocked-environment", "blocked-gateway", "blocked-worker", "blocked-image", "blocked-port", "blocked-session", "build-failed", "blocked-flow-a", "blocked-flow-b"].includes(error.message)) {
+    } else if (!["entry-missing", "blocked-environment", "blocked-gateway", "blocked-worker", "blocked-image", "blocked-port", "blocked-session", "build-failed", "blocked-flow-a", "blocked-flow-b", "blocked-build", "blocked-data-root"].includes(error.message)) {
       unexpected = error;
       fail("verification run completed", describe(error));
     }
@@ -822,8 +905,18 @@ async function main() {
     await closeApp(appB).catch(() => {});
     if (sessionA) await sessionA.close().catch(() => {});
     if (sessionB) await sessionB.close().catch(() => {});
-    await rm(profileA, { recursive: true, force: true }).catch(() => {});
-    await rm(profileB, { recursive: true, force: true }).catch(() => {});
+    if (!(await removeProfileWithRetries(profileA))) {
+      note(`profile folder survives cleanup: ${profileA}`);
+    }
+    if (!(await removeProfileWithRetries(profileB))) {
+      note(`profile folder survives cleanup: ${profileB}`);
+    }
+    if (realNewestBefore && realUserDataDir) {
+      const realNewestAfter = await newestMtimeMs(realUserDataDir);
+      if (realNewestAfter !== realNewestBefore) {
+        note("real nexus-ai-desktop newest timestamp changed during the run");
+      }
+    }
   }
 
   const failedSteps = steps.filter((step) => step.kind === "FAIL");

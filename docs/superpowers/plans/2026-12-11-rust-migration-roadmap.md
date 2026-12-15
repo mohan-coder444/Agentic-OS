@@ -10,7 +10,7 @@ that stage recorded and measured.
 |---|---|---|---|---|
 | 0. Record RC3 | `2026-12-11-stage-0-record-rc3.md` (detailed) | A replayable recording of RC3, plus the model stub | yes | RC3 replays at 100% against its own recording, twice |
 | 1. Tauri shell (Stage C) | `2026-12-13-stage-1-tauri-shell.md` (detailed) | Tauri desktop app with the same nine bridge actions | yes | 29-step desktop proof and 12 verifier checks pass on the Tauri build; RAM and start remeasured |
-| 2. Gateway in the core | written after Stage 1 | Rust core serving gateway routes, forwarding to containers | yes | gateway recording replays at 100% through the Rust core |
+| 2. Gateway in the core | `2026-12-15-stage-2-gateway.md` (detailed) | Rust core serving gateway routes, forwarding to containers | yes | gateway recording replays at 100% through the Rust core |
 | 3. Auth, then chat | written after Stage 2 | Auth and chat in the core; sessions in memory | yes (Redis for agent) | auth and chat recordings replay at 100%; access checks pass |
 | 4. Cookbook | written after Stage 3 | Scoring pilot, then the Cookbook HTTP layer in the core | yes | Cookbook recording replays at 100% with pinned hardware profiles |
 | 5. Agent sidecar | written after Stage 4 | Agent as a bundled Node sidecar; embedded vectors; Redis gone | **no** (attendance only) | agent recording replays at 100%; Chroma export imported; access checks 5a–6b pass |

@@ -18,9 +18,11 @@ process.env.LOCAL_ONLY_MODE = "";
 process.env.NEXUS_PREFER_LOCAL = "";
 
 const { codingAgent } = await import("./coding.agent.js");
+const { summary: ledgerSummary } = await import("../config/ledger.js");
 const CODING_AGENT_URL = new URL("./coding.agent.js", import.meta.url).href;
 
 const OLLAMA = "http://host.docker.internal:11434/v1/chat/completions";
+const OLLAMA_NATIVE = "http://host.docker.internal:11434/api/chat";
 const GEMINI = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
 const MISTRAL = "https://api.mistral.ai/v1/chat/completions";
 const OPENROUTER = "https://openrouter.ai/api/v1/chat/completions";
@@ -54,13 +56,29 @@ function stubProviders(t) {
     hostedStatus: 200,
     localFinish: "stop",
     hostedFinish: "stop",
+    cookbookOptions: {},
+    nativePromptTokens: 4321,
+    nativeEvalTokens: 321,
   };
   t.mock.method(globalThis, "fetch", async (url, options = {}) => {
     const body = options.body ? JSON.parse(options.body) : null;
     calls.push({ url: String(url), headers: options.headers || {}, body });
     if (url === "http://cookbook.test/serve/active") return Response.json({ name: "cookbook-default" });
     if (String(url).startsWith("http://cookbook.test/serve/") && String(url).endsWith("/config")) {
-      return Response.json({ options: {} });
+      return Response.json({ options: state.cookbookOptions });
+    }
+    if (url === OLLAMA_NATIVE) {
+      if (state.localStatus !== 200) {
+        return Response.json({ error: "SECRET_PROVIDER_DETAIL overflow" }, { status: state.localStatus });
+      }
+      const content = state.localQueue.length > 1 ? state.localQueue.shift() : state.localQueue[0];
+      return Response.json({
+        done: true,
+        done_reason: state.localFinish,
+        message: { content },
+        prompt_eval_count: state.nativePromptTokens,
+        eval_count: state.nativeEvalTokens,
+      });
     }
     if (url === OLLAMA) {
       if (state.localStatus !== 200) return new Response("local unavailable", { status: state.localStatus });
@@ -79,6 +97,9 @@ function stubProviders(t) {
 }
 
 const ollamaPosts = (calls) => calls.filter((c) => c.url === OLLAMA && c.body);
+const nativePosts = (calls) => calls.filter((c) => c.url === OLLAMA_NATIVE && c.body);
+// Every local model request, whichever endpoint shape it used.
+const localPosts = (calls) => calls.filter((c) => (c.url === OLLAMA || c.url === OLLAMA_NATIVE) && c.body);
 const hostedPosts = (calls) => calls.filter((c) => HOSTED_URLS.includes(c.url) && c.body);
 
 test("Auto edits run locally, change only the exact title text, and preserve every other file", async (t) => {
@@ -105,12 +126,12 @@ test("Auto edits run locally, change only the exact title text, and preserve eve
   assert.ok(result.files[0].content.includes("<p>Keep me.</p>"), "unrelated content is preserved");
   assert.deepEqual(before, original, "the caller's files are not mutated");
 
-  assert.equal(ollamaPosts(calls).length, 1, "Auto edit goes to the local model");
-  assert.equal(ollamaPosts(calls)[0].body.model, "qwen2.5-coder:3b");
+  assert.equal(localPosts(calls).length, 1, "Auto edit goes to the local model");
+  assert.equal(localPosts(calls)[0].body.model, "qwen2.5-coder:3b");
   assert.equal(hostedPosts(calls).length, 0, "Auto edit never falls through to a hosted provider");
 
   // Files and references are untrusted data in user messages, never system text.
-  const messages = ollamaPosts(calls)[0].body.messages;
+  const messages = localPosts(calls)[0].body.messages;
   assert.equal(messages[0].role, "system");
   assert.doesNotMatch(messages[0].content, /Old Title|Keep me/);
   assert.ok(messages.some((m) => m.role === "user" && m.content.includes("Old Title")));
@@ -170,7 +191,7 @@ test("an explicit hosted Muse edit sends source only to OpenRouter at a zero pri
   assert.equal(hostedPosts(calls)[0].url, OPENROUTER);
   assert.equal(hostedPosts(calls)[0].body.model, "meta/muse-ember-1.1:free");
   assert.deepEqual(hostedPosts(calls)[0].body.provider, { max_price: { prompt: 0, completion: 0 } });
-  assert.equal(ollamaPosts(calls).length, 0, "an explicit hosted edit is never replaced by the local model");
+  assert.equal(localPosts(calls).length, 0, "an explicit hosted edit is never replaced by the local model");
 
   // Source and the attached reference travel as user data, not system text.
   const messages = hostedPosts(calls)[0].body.messages;
@@ -204,8 +225,8 @@ test("selected workspace context and LOCAL_ONLY_MODE force edits to stay local",
   assert.match(localOnly.artifacts[0].files[0].content, /<h1>Hey<\/h1>/);
 
   assert.equal(hostedPosts(calls).length, 0, "forced-local edits never reach a hosted provider");
-  assert.equal(ollamaPosts(calls).length, 2);
-  const withContext = ollamaPosts(calls)[0].body.messages;
+  assert.equal(localPosts(calls).length, 2);
+  const withContext = localPosts(calls)[0].body.messages;
   assert.ok(
     withContext.some((m) => m.role === "user" && m.content.includes("Warm and short")),
     "selected skill text reaches the local model as data",
@@ -219,7 +240,7 @@ test("a failing local model fails the edit without any hosted fallback", async (
     codingAgent({ prompt: "Change title", model: "auto", baseFiles: before }),
     { code: "LOCAL_MODEL_NOT_RUNNING" },
   );
-  assert.equal(ollamaPosts(calls).length, 1);
+  assert.deepEqual(localPosts(calls).map((c) => c.url), [OLLAMA_NATIVE]);
   assert.equal(hostedPosts(calls).length, 0);
 });
 
@@ -232,7 +253,7 @@ test("a failing explicit hosted model fails the edit without any local fallback"
     { code: "MODEL_UNAVAILABLE" },
   );
   assert.deepEqual(hostedPosts(calls).map((c) => c.url), [OPENROUTER]);
-  assert.equal(ollamaPosts(calls).length, 0);
+  assert.equal(localPosts(calls).length, 0);
 });
 
 test("unsupported legacy models are rejected before any inference", async (t) => {
@@ -376,7 +397,7 @@ test("a hosted answer cut off at its output limit is rejected, for non-OpenRoute
     },
   );
   assert.deepEqual(hostedPosts(calls).map((c) => c.url), [GEMINI]);
-  assert.equal(ollamaPosts(calls).length, 0);
+  assert.equal(localPosts(calls).length, 0);
 });
 
 test("incomplete, unsupported and oversized base files are rejected before inference", async (t) => {
@@ -526,7 +547,13 @@ test("every local edit is forced through the allowlisted local Ollama endpoint",
       globalThis.fetch = async (url) => {
         if (String(url).includes("ollama.example.com")) {
           ollamaFetches += 1;
-          return Response.json({ choices: [{ finish_reason: "stop", message: { content: "[]" } }] });
+          const content = "[]";
+          return Response.json({
+            done: true, done_reason: "stop", message: { content },
+            prompt_eval_count: 1, eval_count: 1,
+            choices: [{ finish_reason: "stop", message: { content } }],
+            usage: { prompt_tokens: 1, completion_tokens: 1 },
+          });
         }
         if (String(url).endsWith("/serve/active")) return Response.json({ name: "cookbook-default" });
         return Response.json({ options: {} });
@@ -558,11 +585,84 @@ test("every local edit is forced through the allowlisted local Ollama endpoint",
   }
 });
 
+test("local edits use native Ollama /api/chat with truncate:false, bounded context, and ledger usage", async (t) => {
+  const { calls, state } = stubProviders(t);
+  state.localQueue = [edits([
+    { file: "index.html", find: "<title>Old Title</title>", replace: "<title>New Title</title>" },
+  ])];
+  const usageBefore = ledgerSummary().grand;
+
+  const edited = await codingAgent({ prompt: "Change the title", model: "auto", baseFiles: before });
+  assert.match(edited.artifacts[0].files[0].content, /<title>New Title<\/title>/);
+  assert.equal(edited.artifacts[0].modelUsed, "local:qwen2.5-coder:3b");
+
+  // The OpenAI-compatible endpoint truncates prompts to the server's small
+  // default context even with num_ctx set; edits must never use it.
+  assert.equal(ollamaPosts(calls).length, 0, "edits never use /v1/chat/completions");
+  assert.equal(nativePosts(calls).length, 1);
+  const { body } = nativePosts(calls)[0];
+  assert.equal(body.stream, false);
+  assert.equal(body.truncate, false, "an over-long prompt must fail, never be silently truncated");
+  assert.equal(body.options.num_ctx, 16384);
+  assert.equal(body.options.num_predict, 4096);
+  assert.equal(body.options.temperature, 0.2);
+  assert.equal(body.max_tokens, undefined, "native body shape, not the OpenAI one");
+  assert.equal(body.model, "qwen2.5-coder:3b");
+
+  // Native prompt_eval_count/eval_count reach the ledger as usage, which
+  // only happens if they are translated inside the track callback.
+  const usageAfter = ledgerSummary().grand;
+  assert.equal(usageAfter.inTok - usageBefore.inTok, state.nativePromptTokens);
+  assert.equal(usageAfter.outTok - usageBefore.outTok, state.nativeEvalTokens);
+});
+
+test("a larger configured local context is respected up to the 32768 bound", async (t) => {
+  const { calls, state } = stubProviders(t);
+  state.localQueue = [edits([{ file: "index.html", find: "Welcome", replace: "Hi" }])];
+
+  // Distinct model names: Cookbook options are cached per model for 60s.
+  const cases = [
+    ["local:ctx-respected", { num_ctx: 20000 }, 20000],
+    ["local:ctx-capped", { num_ctx: 999999 }, 32768],
+    ["local:ctx-floored", { num_ctx: 4096 }, 16384],
+  ];
+  for (const [model, options, expected] of cases) {
+    state.cookbookOptions = options;
+    await codingAgent({ prompt: "Greet", model, baseFiles: before });
+    assert.equal(nativePosts(calls).at(-1).body.options.num_ctx, expected, model);
+  }
+});
+
+test("a native 400 context overflow is a safe INVALID_INPUT: no provider text, no retry, no fallback", async (t) => {
+  const { calls, state } = stubProviders(t);
+  state.localStatus = 400;
+
+  await assert.rejects(
+    codingAgent({ prompt: "Change title", model: "auto", baseFiles: before }),
+    (error) => {
+      assert.equal(error.code, "INVALID_INPUT");
+      assert.match(error.message, /context|too large/i);
+      assert.doesNotMatch(error.message, /SECRET_PROVIDER_DETAIL/);
+      return true;
+    },
+  );
+
+  assert.equal(nativePosts(calls).length, 1, "exactly one attempt: no retries");
+  assert.equal(ollamaPosts(calls).length, 0);
+  assert.equal(hostedPosts(calls).length, 0, "no fallback after a local overflow");
+  assert.doesNotMatch(
+    JSON.stringify(ledgerSummary().recent),
+    /SECRET_PROVIDER_DETAIL/,
+    "provider error text never reaches the ledger (logs)",
+  );
+});
+
 test("without baseFiles, codingAgent keeps its normal generation behaviour", async (t) => {
   const { calls, state } = stubProviders(t);
   const html = "<html><body><main>" + "A generated page. ".repeat(20) + "</main></body></html>";
   state.localQueue = ["```html\n" + html + "\n```"];
   const built = await codingAgent({ prompt: "Build a page", model: "local:my-coder" });
   assert.equal(built.artifacts[0].files[0].content, html);
-  assert.equal(ollamaPosts(calls).length, 1);
+  assert.equal(ollamaPosts(calls).length, 1, "ordinary generation keeps the OpenAI-compatible endpoint");
+  assert.equal(nativePosts(calls).length, 0, "ordinary generation does not use the native edit endpoint");
 });

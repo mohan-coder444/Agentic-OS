@@ -11,7 +11,7 @@
 import { AgentError } from "../utils/agentError.js";
 import { findModel } from "../config/models.js";
 import { HOSTED_MODELS, findHostedModel, hostedChat } from "../config/hosted.js";
-import { localChat } from "./local.agent.js";
+import { localEditChat } from "./local.agent.js";
 import { localInference, workspaceMessages } from "./workspace.js";
 
 export const SUPPORTED_EDIT_FILES = Object.freeze(["index.html", "style.css", "script.js"]);
@@ -253,15 +253,19 @@ export const editWebsite = async (state) => {
   if (route.kind === "local") {
     let reply;
     try {
-      // Every local edit is forced-local at the endpoint too: localChat then
-      // only accepts an allowlisted loopback Ollama endpoint, so site source
-      // can never be sent to a non-loopback or cloud Ollama URL — for Auto
-      // and explicit local models just as much as for forced-local ones.
-      reply = await localChat(messages, {
+      // Local edits use the native Ollama endpoint (localEditChat):
+      // truncate:false with an explicit bounded num_ctx, always through the
+      // allowlisted loopback gate, so site source can never be sent to a
+      // non-loopback or cloud Ollama URL, and an over-long page fails
+      // instead of being silently truncated. That overflow arrives as a
+      // safe INVALID_INPUT and is passed through; any other local failure
+      // is reported as the model not running. Neither case falls back.
+      reply = await localEditChat(messages, {
         temperature: 0.2, maxTokens: 4096, model: route.model,
         ledgerAgent: "coding", localOnly: true,
       });
-    } catch {
+    } catch (error) {
+      if (error instanceof AgentError) throw error;
       throw new AgentError("LOCAL_MODEL_NOT_RUNNING", "The local model did not return a usable edit. Check the selected model in Cookbook and try again.");
     }
     content = reply.content;

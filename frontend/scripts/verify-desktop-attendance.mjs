@@ -40,7 +40,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createTestSession } from "./test-session.mjs";
-import { closeTauri, launchTauri } from "./tauri-proof.mjs";
+import { closeTauri, launchTauri, realProfileVerdict } from "./tauri-proof.mjs";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 const frontendDir = resolve(here, "..");
@@ -911,9 +911,22 @@ async function main() {
     if (!(await removeProfileWithRetries(profileB))) {
       note(`profile folder survives cleanup: ${profileB}`);
     }
-    if (realNewestBefore && realUserDataDir) {
+    if (realUserDataDir) {
       const realNewestAfter = await newestMtimeMs(realUserDataDir);
-      if (realNewestAfter !== realNewestBefore) {
+      const verdict = realProfileVerdict({
+        tauri: tauriMode,
+        before: realNewestBefore,
+        after: realNewestAfter,
+      });
+      if (verdict === "fail") {
+        // Tauri mode must never write to the real profile: a changed
+        // timestamp fails the proof through the normal summary logic.
+        // Unchanged adds no step, keeping the 29 baseline names intact.
+        fail(
+          "the real user profile is untouched",
+          "newest timestamp under the real profile changed during the run",
+        );
+      } else if (verdict === "note") {
         note("real nexus-ai-desktop newest timestamp changed during the run");
       }
     }

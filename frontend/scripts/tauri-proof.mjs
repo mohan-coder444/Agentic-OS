@@ -88,6 +88,16 @@ export async function pickFreePort() {
   return lastPort;
 }
 
+// Decision for the real-profile timestamp check in the proof's finally:
+// Tauri mode must FAIL when the real profile changed; Electron mode uses
+// the real profile by design, so it stays a note. Unchanged is "ok" in
+// both modes and must add no step (the 29 baseline names stay identical).
+export function realProfileVerdict({ tauri, before, after }) {
+  const changed = (before || 0) !== (after || 0);
+  if (!changed) return "ok";
+  return tauri ? "fail" : "note";
+}
+
 function profileProcessIds(profileDir) {
   const result = spawnSync(
     "pwsh",

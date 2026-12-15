@@ -36,7 +36,7 @@ Ran `pwsh rust/stage0/measure.ps1 -Phase running -App D:\NexusAI-Share\Nexus.AI.
 }
 ```
 
-The cold flag is a heuristic. A fresh profile and absent launch stamp give no prior timestamps. Startup includes portable extraction and ends at window appearance. The RAM reading is the sum of process working sets 12 seconds later. The VM already includes container memory. Repeat RC3 and Tauri under the same conditions on comparison day.
+The cold flag is a heuristic. An absent launch stamp gives no prior timestamp. Startup includes portable extraction and ends at window appearance. The RAM reading is the sum of process working sets 12 seconds later. The VM already includes container memory. Repeat RC3 and Tauri under the same conditions on comparison day.
 
 ## Reference checks
 
@@ -58,16 +58,18 @@ Baseline comparison (programmatic): step names and order are **identical** to `r
 Disclosure — four earlier attempts on 2026-12-15, none of them an app assertion failure:
 
 1. Run 1 (00:04, pre-reboot): 23/1/0 — page closed during Flow B (`Target page, context or browser has been closed`); no matching crash event. Flow A had fully passed.
-2. The machine rebooted at 07:23:55 local. Docker Desktop did not autostart; it returned by itself at 07:53 and the seven containers self-restored via restart policy (this task never started/stopped containers). Ollama autostarted.
-3. Run 2: 15/1 — CDP endpoint not confirmed within 30 s at a restart relaunch under post-reboot load. Adapter hardened (separate `/json/version` and profile-CIM phases; close waits for this run's WebView2 to disappear).
-4. Run 3: 27/0/1 — Flow B blocked twice with `verification-unavailable` while another tenant's Ollama model was loaded (free RAM 640 MB). The real-Docker verifier test for base/absent/present passed directly (29.8 s).
-5. Run 4: 8/1 — endpoint timeout at first launch during a 135 s model-swap warm-up.
+
+The machine rebooted at 07:23:55 local. Docker Desktop did not autostart; it returned by itself at 07:53 and the seven containers self-restored via restart policy (this task never started/stopped containers). Ollama autostarted.
+
+2. Run 2: 15/1 — CDP endpoint not confirmed within 30 s at a restart relaunch under post-reboot load. Adapter hardened (separate `/json/version` and profile-CIM phases; close waits for this run's WebView2 to disappear).
+3. Run 3: 27/0/1 — Flow B blocked twice with `verification-unavailable` while another tenant's Ollama model was loaded (free RAM 640 MB). The real-Docker verifier test for base/absent/present passed directly (29.8 s).
+4. Run 4: 8/1 — endpoint timeout at first launch during a 135 s model-swap warm-up.
 
 Run 5 passed once the machine had settled (free RAM 3.65 GB, model warm in 7 s). All runs used revocable test sessions, `close()`d in `finally`; proof profiles were removed and the real `%APPDATA%\nexus-ai-desktop` newest timestamp was unchanged by every proof run (verified 2026-12-15 morning and by the proof's own finally-check).
 
 ### Paired measurements (same day, Electron / Tauri / Electron / Tauri)
 
-Same machine, same seven running `1cortexai` containers, warm model, no CDP. Electron ran with a private TEMP/TMP/APPDATA per run (removed afterwards, app exited and 4321 free confirmed first); Tauri used a fresh temp profile. Launches were ≥60 s apart (stamp differences 226 s, 108 s, 110 s). 12 s settle, 30 gateway requests on one keep-alive connection after 1 warm-up, in every reading.
+Same machine, same seven running `1cortexai` containers, warm model, no CDP. Electron's portable unpack ran under a private TEMP/TMP per run (removed afterwards, app exited and 4321 free confirmed first) but its Chromium user data was the existing real profile (see the isolation disclosure below); Tauri used a fresh temp profile per launch (`NEXUS_USER_DATA`) and wrote nothing to the real profile. Launches were ≥60 s apart (stamp differences 226 s, 108 s, 110 s). 12 s settle, 30 gateway requests on one keep-alive connection after 1 warm-up, in every reading.
 
 | | Electron 1 | Electron 2 | Tauri 1 | Tauri 2 |
 |---|---|---|---|---|
@@ -82,9 +84,11 @@ Same machine, same seven running `1cortexai` containers, warm model, no CDP. Ele
 
 Averages: Electron 435.0 MB and 9.65 s; Tauri 418.4 MB and 1.09 s. The app-RAM change is −16.6 MB (−3.8%) by the working-set-sum method (shared pages are counted in each process); the launch change is −8.56 s. Container memory is not added to the WSL number, and Docker/WSL readings drift with VM state across the sequence.
 
-Labels: Electron's time includes portable self-extraction (it unpacks on every launch); both shells launched with fresh profiles on a machine with ~5 h uptime (including suspend time after a morning reboot), not cold boots, and both binaries had already run that day (Tauri's 0.55 s reading is warm-cache). The `coldStart` heuristic reads false for readings 2–4 solely because the paired launches share one stamp file; the profiles were fresh for every launch. One stale `ns*.tmp` unpack dir was present in the real TEMP during the Tauri runs (pre-existing; the Electron runs' private TEMPs had none).
+Labels: Electron's time includes portable self-extraction (it unpacks on every launch). The readings are **not profile-matched**: Tauri launched with a fresh temp profile per launch (`NEXUS_USER_DATA`, empty profile, nothing written to the real profile), while Electron launched with its existing real Chromium profile (warm; portable unpack in a private TEMP — see the isolation disclosure below). That asymmetry likely biases the comparison in Electron's favour on time-to-window (a warm profile avoids first-run setup) and can raise Electron's RAM via caches, while Tauri's empty profile makes it do first-run setup (raising its time and RAM somewhat); the numbers stand as measured. Both ran on a machine with ~5 h uptime (including suspend time after a morning reboot), not cold boots, and both binaries had already run that day (Tauri's 0.55 s reading is warm-cache). The `coldStart` heuristic reads false for readings 2–4 solely because the paired launches share one stamp file. One stale `ns*.tmp` unpack dir was present in the real TEMP during the Tauri runs (pre-existing; the Electron runs' private TEMPs had none).
 
 Disclosure on the Electron isolation method: setting `APPDATA` for the measuring process (the controller's 2026-12-13 preflight method, prescribed again for this task) redirected the portable unpack (private TEMP) but **not** Electron's Chromium user-data, which Electron resolves via the RoamingAppData known folder. The two Electron launches therefore refreshed cache/storage files inside the real `%APPDATA%\nexus-ai-desktop` (ShaderCache, Network/Cookies, IndexedDB for `http://localhost:4321`, Preferences — 33 files across the two launches at 12:21 and 12:26), exactly as any normal RC3 launch does. Verified untouched: the real `attendance/` store (newest 2026-12-09) and settings (no `settings.json` in the real profile). The Tauri runs and all proof runs were fully isolated (`NEXUS_USER_DATA` honoured) and wrote nothing there. The Electron readings remain comparable to the Stage 0/preflight method, which used the same isolation.
+
+Future measurements: `APPDATA` redirection does not isolate Electron, because Electron resolves its user data through the RoamingAppData known folder, ignoring the process environment. Future Electron readings must either (a) run in a sacrificial Windows user or VM, or (b) snapshot the real `%APPDATA%\nexus-ai-desktop` before and restore it after, while hashing `attendance/` and `settings.json` before and after, or (c) for RAM-only readings, launch the unpacked `Nexus AI.exe` with `--user-data-dir=<temp>`. The method used for the readings above must not be described as fresh-profile isolation.
 
 ### What Stage 1 does and does not change
 

@@ -161,6 +161,8 @@ function New-TauriChildEnv {
       foreach ($ok in @($overrides.Keys)) {
         if ($lower -eq ([string]$ok).ToLowerInvariant()) { $skip = $true }
       }
+      # A measurement must never enable CDP, even if the parent env asks for it.
+      if ($lower -eq "webview2_additional_browser_arguments") { $skip = $true }
       if (-not $skip) { $envOut[[string]$key] = [string]$BaseEnv[$key] }
     }
   }
@@ -340,6 +342,7 @@ try {
     }
     foreach ($key in @($childEnv.Keys)) { $psi.EnvironmentVariables[[string]$key] = [string]$childEnv[$key] }
     $launchTime = Get-Date
+    # Launch time minus 2 s is an intentional clock-granularity tolerance for CreationDate checks.
     $tauriLaunchTimeForTree = $launchTime.AddSeconds(-2)
     $tauriProcess = [System.Diagnostics.Process]::Start($psi)
     $launchedPid = $tauriProcess.Id
@@ -360,6 +363,10 @@ try {
     $appWorkingSetMb = Get-TreeWorkingSetMb -Processes $appProcs -Ids $tauriDescIds
     $freeMbAllRunning = Get-FreeMb
   } else {
+    # Electron isolation limit: private TEMP redirects only the portable unpack;
+    # user data comes from the real profile (RoamingAppData known folder ignores
+    # APPDATA). Future isolated readings: sacrificial user/VM, snapshot-restore
+    # with hashing, or --user-data-dir for RAM-only. See RESULTS.md.
     $launcher = Start-Process -FilePath $App -PassThru
     $appStartSeconds = $null
     $shown = $null

@@ -42,6 +42,7 @@ $env = New-TauriChildEnv -ProfileDir $profile -BaseEnv @{
   APPDATA       = "C:\Users\real\AppData\Roaming"
   LOCALAPPDATA  = "C:\Users\real\AppData\Local"
   SystemRoot    = "C:\Windows"
+  WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=9999"
 }
 Assert-True ($env["NEXUS_USER_DATA"] -eq $profile) "env NEXUS_USER_DATA is the profile"
 Assert-True ($env["APPDATA"] -eq (Join-Path $profile "appdata")) "env APPDATA inside profile"
@@ -49,6 +50,7 @@ Assert-True ($env["LOCALAPPDATA"] -eq (Join-Path $profile "localappdata")) "env 
 Assert-True ($env["PATH"] -eq "C:\Windows\system32;C:\tools") "env PATH preserved"
 Assert-True ($env["SystemRoot"] -eq "C:\Windows") "env unrelated keys preserved"
 Assert-True ((@($env.Keys | Where-Object { $_.ToLowerInvariant() -eq "appdata" }).Count) -eq 1) "env has exactly one APPDATA key"
+Assert-True ((@($env.Keys | Where-Object { $_.ToLowerInvariant() -eq "webview2_additional_browser_arguments" }).Count) -eq 0) "env strips inherited WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS (no CDP in measurements)"
 
 $treeMb = Get-TreeWorkingSetMb -Processes $procs -Ids $ids
 Assert-True ($treeMb -eq 60) "tree working set is 60 MB (fixture), got $treeMb"

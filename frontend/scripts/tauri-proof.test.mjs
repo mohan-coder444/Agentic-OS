@@ -2,7 +2,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import { buildChildEnv, pickFreePort, selectProfileProcessIds } from "./tauri-proof.mjs";
+import {
+  buildChildEnv,
+  pickFreePort,
+  realProfileVerdict,
+  selectProfileProcessIds,
+} from "./tauri-proof.mjs";
 
 const profile = join("C:\\Temp", "nexus-attendance-a-test");
 
@@ -45,6 +50,15 @@ test("profile-scoped filtering accepts fixture objects and never picks unrelated
     { pid: 602, name: "msedgewebview2.exe", commandLine: "" },
   ];
   assert.deepEqual(selectProfileProcessIds(entries, profile), [600]);
+});
+
+test("realProfileVerdict fails a changed real profile in Tauri mode only", () => {
+  assert.equal(realProfileVerdict({ tauri: true, before: 100, after: 200 }), "fail");
+  assert.equal(realProfileVerdict({ tauri: true, before: 100, after: 100 }), "ok");
+  assert.equal(realProfileVerdict({ tauri: true, before: 0, after: 123 }), "fail");
+  assert.equal(realProfileVerdict({ tauri: true, before: 0, after: 0 }), "ok");
+  assert.equal(realProfileVerdict({ tauri: false, before: 100, after: 200 }), "note");
+  assert.equal(realProfileVerdict({ tauri: false, before: 100, after: 100 }), "ok");
 });
 
 test("CDP port picking returns different free ports", async () => {

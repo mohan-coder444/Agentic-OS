@@ -1345,6 +1345,66 @@ async fn upstream_response_passes_through() {
 }
 
 #[tokio::test]
+async fn upstream_bare_content_type_gets_express_charset() {
+    // Regression (RC3 replay): Express 5 `res.set` expands Content-Type
+    // via mime.contentType, so the cookbook's bare `application/json`
+    // reaches clients as `application/json; charset=utf-8` through RC3.
+    // A content type that already carries a charset passes unchanged.
+    for (upstream_type, want) in [
+        ("application/json", "application/json; charset=utf-8"),
+        ("text/plain", "text/plain; charset=utf-8"),
+        (
+            "application/json; charset=latin1",
+            "application/json; charset=latin1",
+        ),
+    ] {
+        let redis = start_redis(RedisMode::Map(session_map(&[(
+            "session:sid-1",
+            r#"{"userId":"user-1"}"#,
+        )])))
+        .await;
+        let (chat_addr, _chat) = start_stub(
+            200,
+            vec![("content-type".into(), upstream_type.into())],
+            b"x".to_vec(),
+        )
+        .await;
+        let (auth_addr, _a) = start_stub(200, vec![], b"a".to_vec()).await;
+        let (agent_addr, _ag) = start_stub(200, vec![], b"g".to_vec()).await;
+        let (cook_addr, _c) = start_stub(200, vec![], b"c".to_vec()).await;
+        let cfg = GatewayConfig {
+            jwt_secret: Secret::new(JWT_SECRET),
+            redis: RedisTarget {
+                host: "127.0.0.1".into(),
+                port: redis.port(),
+                password: None,
+            },
+            service_key: Secret::new(SERVICE_KEY),
+            upstreams: Upstreams {
+                auth: uri_for(auth_addr),
+                chat: uri_for(chat_addr),
+                agent: uri_for(agent_addr),
+                cookbook: uri_for(cook_addr),
+            },
+            allowed_origins: vec!["http://localhost:5173".into()],
+        };
+        let gateway = Gateway::new();
+        gateway.configure(cfg);
+        let server = serve_gateway(gateway, 0).await.expect("serve");
+        let addr = SocketAddr::from(([127, 0, 0, 1], server.port()));
+        let ck = cookie(&valid_token());
+        let resp = call(addr, "GET", "/chat/thing", &[("cookie", ck.as_str())], &[]).await;
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            resp.get("content-type"),
+            Some(want),
+            "upstream {upstream_type}"
+        );
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test]
 async fn upstream_vary_replaces_gateway_vary() {
     let redis = start_redis(RedisMode::Map(session_map(&[(
         "session:sid-1",

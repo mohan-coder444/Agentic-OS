@@ -10,6 +10,10 @@ publish = false
 name = "nexus_desktop"
 path = "src/lib.rs"
 
+[[bin]]
+name = "nexus-gateway"
+path = "src/bin/nexus-gateway.rs"
+
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 base64 = "0.22"

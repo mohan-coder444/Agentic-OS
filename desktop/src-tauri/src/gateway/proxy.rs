@@ -7,7 +7,11 @@
 // Responses copy the upstream's status and headers (replacing same-named
 // gateway headers, as `res.set` does); only `transfer-encoding` is
 // dropped by RC3, and `connection`/`keep-alive` are dropped here too
-// because hyper owns the client connection.
+// because hyper owns the client connection. Express 5's `res.set` also
+// expands Content-Type through `mime.contentType`, appending
+// `; charset=utf-8` to a textual type that carries no charset — the
+// cookbook's bare `application/json` reaches clients with a charset
+// through RC3, and so it must here.
 
 use std::error::Error as StdError;
 use std::io;
@@ -182,7 +186,12 @@ pub async fn forward(
                     seen.push(name.clone());
                     response.headers_mut().remove(name);
                 }
-                response.headers_mut().append(name.clone(), value.clone());
+                let value = if name.as_str().eq_ignore_ascii_case("content-type") {
+                    express_content_type(value)
+                } else {
+                    value.clone()
+                };
+                response.headers_mut().append(name.clone(), value);
             }
             response
         }
@@ -191,6 +200,36 @@ pub async fn forward(
         }
         _ => with_cors(errors::proxy_reset(), cors_headers),
     }
+}
+
+/// Express 5 `res.set("content-type", value)` runs the value through
+/// `mime.contentType()`: a textual media type with no charset parameter
+/// gains `; charset=utf-8`; anything else (a charset already present, a
+/// binary or unknown type) passes through unchanged. The textual set is
+/// mime-db's UTF-8-charset types as the services here can produce them:
+/// every `text/*`, plus `application/json`, `application/javascript` and
+/// `application/manifest+json`.
+fn express_content_type(value: &HeaderValue) -> HeaderValue {
+    let Ok(text) = value.to_str() else {
+        return value.clone();
+    };
+    let mut segments = text.split(';');
+    let media = segments.next().unwrap_or("").trim().to_ascii_lowercase();
+    let has_charset = segments.any(|param| {
+        let param = param.trim();
+        let name = param.split('=').next().unwrap_or("").trim();
+        name.eq_ignore_ascii_case("charset")
+    });
+    if has_charset
+        || !(media.starts_with("text/")
+            || matches!(
+                media.as_str(),
+                "application/json" | "application/javascript" | "application/manifest+json"
+            ))
+    {
+        return value.clone();
+    }
+    HeaderValue::try_from(format!("{text}; charset=utf-8")).unwrap_or_else(|_| value.clone())
 }
 
 fn with_cors(mut response: Response, cors_headers: &[(HeaderName, HeaderValue)]) -> Response {

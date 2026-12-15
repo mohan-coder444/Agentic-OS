@@ -4,7 +4,7 @@ import { track } from "../config/ledger.js";
 import { AgentError } from "../utils/agentError.js";
 import { localInference, workspaceMessages } from "./workspace.js";
 import { findHostedModel, hostedChat } from "../config/hosted.js";
-import { editWebsite } from "./websiteEdit.js";
+import { editWebsite, isCompletePage } from "./websiteEdit.js";
 
 // A long CSS preamble alone can exceed the old size check. Only send a
 // complete document to srcDoc, even when the model forgets its closing fence.
@@ -15,11 +15,8 @@ function hostedPage(content, openRouterBuild) {
     return html.length > 200 ? html : null;
   }
   const html = content.trim().replace(/^```(?:html)?\s*/i, "").replace(/```$/, "").trimEnd();
-  const doc = html.match(/^(?:<!doctype\s+html[^>]*>\s*)?<html\b[^>]*>([\s\S]*)<\/html\s*>$/i);
-  if (!doc) return null;
-  const body = doc[1].replace(/^\s*<head\b[^>]*>[\s\S]*?<\/head\s*>/i, "")
-    .replace(/<!--[\s\S]*?-->|<(style|script|title)\b[^>]*>[\s\S]*?<\/\1\s*>|<\/?body\b[^>]*>/gi, "");
-  return body.trim() ? html : null;
+  // Same complete-page check website editing validates its results with.
+  return isCompletePage(html) ? html : null;
 }
 
 export const codingAgent = async (state) => {

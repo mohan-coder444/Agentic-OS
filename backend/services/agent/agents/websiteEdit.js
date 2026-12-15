@@ -36,7 +36,9 @@ function invalidEdit(message) {
   return new AgentError("MODEL_UNAVAILABLE", message);
 }
 
-function isCompletePage(content) {
+// Shared with normal generation in coding.agent.js (hostedPage), so an
+// edited page and a generated page are judged complete by the same check.
+export function isCompletePage(content) {
   const doc = content.trim().match(/^(?:<!doctype\s+html[^>]*>\s*)?<html\b[^>]*>([\s\S]*)<\/html\s*>$/i);
   if (!doc) return false;
   const body = doc[1].replace(/^\s*<head\b[^>]*>[\s\S]*?<\/head\s*>/i, "")
@@ -82,31 +84,31 @@ export function validateBaseFiles(baseFiles) {
   return files;
 }
 
-// Accepts a bare JSON array or an {"edits": [...]} object, with or without
-// Markdown fences. Anything else — prose, a truncated list, a differently
-// shaped object — is rejected whole instead of partially applied.
+// Strictly one entire JSON edit array, optionally wrapped in a matched
+// pair of json (or bare) Markdown fences. Nothing may precede or follow the
+// array — no extraction of a substring, so trailing junk, a second partial
+// array or prose around the JSON rejects the whole answer instead of
+// silently applying a prefix of it.
 export function parseWebsiteEdits(content) {
-  if (typeof content !== "string" || !content.trim()) {
-    throw invalidEdit("The model did not return a complete, valid JSON edit list.");
+  const reject = () => {
+    throw invalidEdit("The model did not return a complete, valid JSON edit list. Its answer may have been truncated or had extra text.");
+  };
+  if (typeof content !== "string" || !content.trim()) reject();
+  const text = content.trim();
+  let body = text;
+  if (text.startsWith("```")) {
+    const fenced = text.match(/^```(?:json)?[ \t]*\r?\n?([\s\S]*?)\r?\n?[ \t]*```$/i);
+    if (!fenced) reject();
+    body = fenced[1];
   }
-  const text = content.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```\s*$/, "");
-  const candidates = [text];
-  const starts = [text.indexOf("["), text.indexOf("{")].filter((i) => i >= 0);
-  if (starts.length) {
-    const from = Math.min(...starts);
-    const to = Math.max(text.lastIndexOf("]"), text.lastIndexOf("}"));
-    if (to > from) candidates.push(text.slice(from, to + 1));
+  let parsed;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    reject();
   }
-  for (const candidate of candidates) {
-    try {
-      const parsed = JSON.parse(candidate);
-      const list = Array.isArray(parsed) ? parsed : parsed?.edits;
-      if (Array.isArray(list)) return list;
-    } catch {
-      // Fall through to the extracted candidate, then to rejection.
-    }
-  }
-  throw invalidEdit("The model did not return a complete, valid JSON edit list. Its answer may have been truncated.");
+  if (!Array.isArray(parsed)) reject();
+  return parsed;
 }
 
 // Applies validated edits to copies of the original files. Ranges are
@@ -178,10 +180,17 @@ export function applyWebsiteEdits(beforeFiles, edits) {
   if (result.every((f, i) => f.content === files[i].content)) {
     throw invalidEdit("The edits would leave the website unchanged, so they were rejected as a no-op.");
   }
-  if (!isCompletePage(result.find((f) => f.name === "index.html").content)) {
-    throw invalidEdit("The edited page is incomplete, so the edits were rejected and the saved website is unchanged.");
+  // The result must satisfy the same constraints as the input did —
+  // supported/unique files, none empty, within the size bound, a complete
+  // page — or the next edit of this site would be impossible. A failure
+  // here is a defect in the model's edits, so it is converted from the
+  // input error to a retryable invalid edit.
+  try {
+    return validateBaseFiles(result);
+  } catch (error) {
+    if (!(error instanceof AgentError)) throw error;
+    throw invalidEdit(`The edits produced a website that is not valid to save (${error.message}). They were rejected and the saved website is unchanged.`);
   }
-  return result;
 }
 
 // Edit routing mirrors generation: an explicit local model stays local,
@@ -193,11 +202,11 @@ export function applyWebsiteEdits(beforeFiles, edits) {
 function resolveEditRoute(state) {
   const requested = findModel(state.model);
   const hostedChoice = !["auto", "local"].includes(requested.provider);
-  const localOnly = localInference(state, process.env, { hostedChoice });
-  if (requested.provider === "local") return { kind: "local", model: requested.id, localOnly };
-  if (localOnly || requested.provider === "auto") return { kind: "local", model: AUTO_EDIT_MODEL, localOnly };
+  const forcedLocal = localInference(state, process.env, { hostedChoice });
+  if (requested.provider === "local") return { kind: "local", model: requested.id };
+  if (forcedLocal || requested.provider === "auto") return { kind: "local", model: AUTO_EDIT_MODEL };
   const hosted = findHostedModel(requested.id);
-  if (hosted) return { kind: "hosted", model: requested.id, label: hosted.label, localOnly };
+  if (hosted) return { kind: "hosted", model: requested.id, label: hosted.label };
   const supported = [
     "Auto (edits locally)", "a local model",
     ...HOSTED_MODELS.map((m) => m.label),
@@ -244,9 +253,13 @@ export const editWebsite = async (state) => {
   if (route.kind === "local") {
     let reply;
     try {
+      // Every local edit is forced-local at the endpoint too: localChat then
+      // only accepts an allowlisted loopback Ollama endpoint, so site source
+      // can never be sent to a non-loopback or cloud Ollama URL — for Auto
+      // and explicit local models just as much as for forced-local ones.
       reply = await localChat(messages, {
         temperature: 0.2, maxTokens: 4096, model: route.model,
-        ledgerAgent: "coding", localOnly: route.localOnly,
+        ledgerAgent: "coding", localOnly: true,
       });
     } catch {
       throw new AgentError("LOCAL_MODEL_NOT_RUNNING", "The local model did not return a usable edit. Check the selected model in Cookbook and try again.");

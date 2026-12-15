@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import test from "node:test";
 
 // Exercises targeted website edits through codingAgent with mocked providers.
@@ -17,6 +18,7 @@ process.env.LOCAL_ONLY_MODE = "";
 process.env.NEXUS_PREFER_LOCAL = "";
 
 const { codingAgent } = await import("./coding.agent.js");
+const CODING_AGENT_URL = new URL("./coding.agent.js", import.meta.url).href;
 
 const OLLAMA = "http://host.docker.internal:11434/v1/chat/completions";
 const GEMINI = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
@@ -446,6 +448,114 @@ test("an edit that would break the page is rejected and nothing is returned", as
       return true;
     },
   );
+});
+
+test("model JSON must be one complete edit array, with nothing before or after it", async (t) => {
+  const { state } = stubProviders(t);
+  const validEdit = { file: "index.html", find: "<title>Old Title</title>", replace: "<title>New Title</title>" };
+  const valid = edits([validEdit]);
+  const cases = [
+    ["valid array followed by garbage", valid + " garbage"],
+    ["valid array followed by a second partial array", valid + " [{"],
+    ["valid array followed by an unmatched fence", valid + "\n```"],
+    ["fenced array with garbage after the fence", "```json\n" + valid + "\n``` garbage"],
+    ["prose before the array", "Here is the edit: " + valid],
+    ["unmatched opening fence", "```json\n" + valid],
+    ["object wrapper instead of an array", JSON.stringify({ edits: [validEdit] })],
+  ];
+  for (const [name, content] of cases) {
+    state.localQueue = [content];
+    await assert.rejects(
+      codingAgent({ prompt: "Change title", model: "auto", baseFiles: before }),
+      (error) => {
+        assert.equal(error.code, "MODEL_UNAVAILABLE", `${name}: ${error.message}`);
+        assert.match(error.message, /valid|complete/i, name);
+        return true;
+      },
+      name,
+    );
+  }
+
+  // A correctly matched fence around the one array is still accepted.
+  state.localQueue = ["```json\n" + valid + "\n```"];
+  const fenced = await codingAgent({ prompt: "Change title", model: "auto", baseFiles: before });
+  assert.match(fenced.artifacts[0].files[0].content, /<title>New Title<\/title>/);
+});
+
+test("edits whose result breaks the input constraints are rejected as retryable invalid edits", async (t) => {
+  const { state } = stubProviders(t);
+
+  // Emptying style.css would make the very next edit impossible: the result
+  // must satisfy the same constraints as the input did.
+  state.localQueue = [edits([{ file: "style.css", find: before[1].content, replace: "" }])];
+  await assert.rejects(
+    codingAgent({ prompt: "Remove all styling", model: "auto", baseFiles: before }),
+    (error) => {
+      assert.equal(error.code, "MODEL_UNAVAILABLE");
+      assert.equal(error.retryable, true);
+      assert.match(error.message, /empty|invalid|incomplete/i);
+      return true;
+    },
+  );
+
+  // A result over the size bound is likewise rejected whole, not saved.
+  const big = [{
+    name: "index.html",
+    content: "<!doctype html><html><head><title>Big</title></head><body><p>" + "x".repeat(125_000) + "</p><p>marker</p></body></html>",
+  }];
+  state.localQueue = [edits([{ file: "index.html", find: "marker", replace: "y".repeat(8000) }])];
+  await assert.rejects(
+    codingAgent({ prompt: "Expand the marker", model: "auto", baseFiles: big }),
+    (error) => {
+      assert.equal(error.code, "MODEL_UNAVAILABLE");
+      assert.equal(error.retryable, true);
+      assert.match(error.message, /too large|oversized|invalid/i);
+      return true;
+    },
+  );
+});
+
+test("every local edit is forced through the allowlisted local Ollama endpoint", async (t) => {
+  // localChat reads LOCAL_LLM_URL when its module loads, so this runs in a
+  // fresh child process: with a non-loopback (cloud) Ollama URL configured,
+  // forced-local edits must be refused before any model request is sent.
+  for (const model of ["auto", "local:my-coder"]) {
+    const script = `
+      const { codingAgent } = await import(${JSON.stringify(CODING_AGENT_URL)});
+      let ollamaFetches = 0;
+      globalThis.fetch = async (url) => {
+        if (String(url).includes("ollama.example.com")) {
+          ollamaFetches += 1;
+          return Response.json({ choices: [{ finish_reason: "stop", message: { content: "[]" } }] });
+        }
+        if (String(url).endsWith("/serve/active")) return Response.json({ name: "cookbook-default" });
+        return Response.json({ options: {} });
+      };
+      try {
+        await codingAgent({ prompt: "Change title", model: ${JSON.stringify(model)}, baseFiles: ${JSON.stringify(before)} });
+        console.log(JSON.stringify({ code: "UNEXPECTED_SUCCESS", ollamaFetches }));
+      } catch (error) {
+        console.log(JSON.stringify({ code: error.code, ollamaFetches }));
+      }
+    `;
+    const env = {
+      ...process.env,
+      LOCAL_LLM_URL: "https://ollama.example.com/v1",
+      LOCAL_ONLY_MODE: "",
+      NEXUS_PREFER_LOCAL: "",
+    };
+    for (const key of ["GROQ_API_KEY", "MISTRAL_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY",
+      "NEXUS_MISTRAL_CHAT_KEY", "NEXUS_OPENROUTER_CHAT_KEY"]) {
+      delete env[key];
+    }
+    const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+      encoding: "utf8", env, timeout: 60_000,
+    });
+    assert.equal(child.status, 0, `${model}: child failed: ${child.stderr}`);
+    const seen = JSON.parse(child.stdout.trim().split("\n").at(-1));
+    assert.equal(seen.code, "LOCAL_MODEL_NOT_RUNNING", model);
+    assert.equal(seen.ollamaFetches, 0, `${model} must not send the site to a non-local Ollama URL`);
+  }
 });
 
 test("without baseFiles, codingAgent keeps its normal generation behaviour", async (t) => {

@@ -62,6 +62,7 @@ export async function hostedChat(id, messages, { temperature = 0.7, maxTokens = 
   const provider = PROVIDERS[model.provider];
   const key = keyFor(model.provider, env);
   if (!key) throw new AgentError("MODEL_UNAVAILABLE", `${provider.name} is not configured on this server.`);
+  const openRouterBuild = model.provider === "openrouter" && ledgerAgent === "coding";
   let data;
   try {
     data = await track(ledgerAgent, model.provider, model.apiModel, async () => {
@@ -75,6 +76,8 @@ export async function hostedChat(id, messages, { temperature = 0.7, maxTokens = 
           model: model.apiModel, messages, temperature, max_tokens: maxTokens,
           // Free endpoints only: cap this request at zero price either way.
           ...(model.provider === "openrouter" ? { provider: { max_price: { prompt: 0, completion: 0 } } } : {}),
+          // Reasoning consumes the same output budget as the page. Muse requires it.
+          ...(openRouterBuild ? { reasoning: model.id === "muse-ember-free" ? { effort: "minimal" } : { enabled: false } } : {}),
         }),
       });
       if (!res.ok) {
@@ -90,7 +93,11 @@ export async function hostedChat(id, messages, { temperature = 0.7, maxTokens = 
     }
     throw new AgentError("MODEL_UNAVAILABLE", `${model.label} is unavailable right now. Try again or pick another model.`);
   }
-  const content = data?.choices?.[0]?.message?.content;
+  const choice = data?.choices?.[0];
+  if (openRouterBuild && choice?.finish_reason === "length") {
+    throw new AgentError("MODEL_UNAVAILABLE", `${model.label} reached its output limit before finishing the page. Try a smaller page or fewer sections.`);
+  }
+  const content = choice?.message?.content;
   if (typeof content !== "string" || !content.trim()) {
     throw new AgentError("MODEL_UNAVAILABLE", `${model.label} returned an empty answer.`);
   }

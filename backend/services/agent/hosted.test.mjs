@@ -227,6 +227,62 @@ test("Chat and Build use an explicit free model above Prefer local, and report s
   assert.deepEqual(failing.map((c) => c.url), [OPENROUTER, OPENROUTER], "neither agent silently switches provider");
 });
 
+test("OpenRouter Build reserves space for HTML without changing Chat or the zero price cap", async (t) => {
+  withEnv(t, { NEXUS_OPENROUTER_CHAT_KEY: "or-secret" });
+  const calls = fakeFetch(t, () => ({ choices: [{ finish_reason: "stop", message: { content: html } }] }));
+  for (const model of FREE_MODELS) {
+    await codingAgent({ agent: "coding", model: model.id, prompt: "Build a portfolio" });
+    const { body } = calls.at(-1);
+    assert.deepEqual(body.reasoning, model.id === "muse-ember-free" ? { effort: "minimal" } : { enabled: false });
+    assert.ok(body.max_tokens > 8000);
+    assert.deepEqual(body.provider.max_price, { prompt: 0, completion: 0 });
+    assert.doesNotMatch(body.messages[0].content, /return only valid json/i);
+  }
+  await chatAgent({ agent: "chat", model: "muse-ember-free", prompt: "hello" });
+  assert.equal(calls.at(-1).body.reasoning, undefined);
+  assert.equal(calls.at(-1).body.max_tokens, 2000);
+});
+
+for (const [model, content] of [
+  ["muse-ember-free", "```html\n<!DOCTYPE html><html><head><style>" + ".hero{color:red}".repeat(100)],
+  ["nemotron-super-vl-free", ""],
+]) {
+  test(`${model} reports output exhaustion instead of previewing a partial site or calling it empty`, async (t) => {
+    withEnv(t, { NEXUS_OPENROUTER_CHAT_KEY: "or-secret" });
+    const calls = fakeFetch(t, () => ({
+      choices: [{ finish_reason: "length", message: { content } }],
+      usage: { completion_tokens: 8000 },
+    }));
+    await assert.rejects(codingAgent({ agent: "coding", model, prompt: "Build a portfolio" }),
+      { code: "MODEL_UNAVAILABLE", retryable: true, message: /output limit/i });
+    assert.equal(calls.length, 1);
+  });
+}
+
+test("OpenRouter Build rejects missing page content even when the provider signals stop", async (t) => {
+  withEnv(t, { NEXUS_OPENROUTER_CHAT_KEY: "or-secret" });
+  const css = "<style>" + ".hero{color:red}".repeat(40) + "</style>";
+  const replies = [
+    "```html\n<html><head>" + css,
+    "<html><head>" + css + "</head><body>  </body></html>",
+    "Here is the plan. ".repeat(30),
+  ];
+  const next = replies.values();
+  fakeFetch(t, () => ({ choices: [{ finish_reason: "stop", message: { content: next.next().value } }] }));
+  for (let i = 0; i < replies.length; i++) {
+    await assert.rejects(codingAgent({ agent: "coding", model: "muse-ember-free", prompt: "Build a site" }),
+      { code: "MODEL_UNAVAILABLE", retryable: true });
+  }
+});
+
+test("OpenRouter Build extracts a complete document even when the final Markdown fence is missing", async (t) => {
+  withEnv(t, { NEXUS_OPENROUTER_CHAT_KEY: "or-secret" });
+  const doc = '<!doctype html><html lang="en"><body><h1>Portfolio</h1></body></html>';
+  fakeFetch(t, () => ({ choices: [{ finish_reason: "stop", message: { content: "```html\n" + doc } }] }));
+  const result = await codingAgent({ agent: "coding", model: "muse-ember-free", prompt: "Build a portfolio" });
+  assert.equal(result.artifacts[0].files[0].content, doc);
+});
+
 test("selected context and LOCAL_ONLY_MODE keep free OpenRouter choices local", async (t) => {
   withEnv(t, { NEXUS_OPENROUTER_CHAT_KEY: "or-secret" });
   delete process.env.OPENROUTER_API_KEY;

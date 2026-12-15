@@ -35,6 +35,29 @@ export const chatSchemas = {
       title: z.string().max(MAX_TITLE).optional(),
     }),
   },
+  // Agent-only append of a new version to an existing build. The caller must
+  // name the version its files were produced from; a mismatch is a 409.
+  appendBuildVersion: {
+    body: z.object({
+      expectedVersion: z.number().int().positive(),
+      prompt: z.string().min(1).max(MAX_PROMPT),
+      files: z.array(buildFile).max(MAX_FILES).optional(),
+      modelUsed: z.string().max(MAX_TITLE).optional(),
+    }),
+  },
+  // Restore copies an earlier snapshot into a brand-new latest version.
+  restoreBuild: {
+    body: z.object({
+      expectedVersion: z.number().int().positive(),
+      version: z.number().int().positive(),
+    }),
+  },
+  buildVersionParams: {
+    params: z.object({
+      id: objectId,
+      version: z.coerce.number().int().positive(),
+    }),
+  },
   // The agent service writes a message with the assistant's artifacts
   // attached. The artifact shape is the same as a build's files.
   addMessage: {

@@ -72,7 +72,16 @@ impl Gateway {
 
     /// Atomically (re)configures the gateway. In-flight requests keep
     /// the snapshot they started with.
+    ///
+    /// An empty `jwt_secret` or `service_key` is refused: the call is a
+    /// no-op and the previous state is retained (a never-configured
+    /// gateway stays unconfigured, answering `/api` and 503s). A secret
+    /// that verifies nothing and a key that admits nothing must never
+    /// silently install.
     pub fn configure(&self, config: GatewayConfig) {
+        if config.jwt_secret.is_empty() || config.service_key.is_empty() {
+            return;
+        }
         let config = Arc::new(config);
         let runtime = Arc::new(Runtime {
             redis: Arc::new(RedisClient::new(config.redis.clone())),

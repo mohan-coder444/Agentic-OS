@@ -23,6 +23,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 // request; a single 3.5 s envelope keeps the gateway's answer inside the
 // ~4 s RC3 shows while never hanging (detail §5).
 const COMMAND_ENVELOPE: Duration = Duration::from_millis(3500);
+const MAX_REDIS_BULK: i64 = 1_048_576;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Claims {
@@ -40,17 +41,20 @@ fn b64url_decode(segment: &str) -> Option<Vec<u8>> {
         .ok()
 }
 
-fn now_seconds() -> f64 {
+/// jsonwebtoken's `clockTimestamp = Math.floor(Date.now() / 1000)`:
+/// whole seconds, so a token cannot pass on a fractional-second edge.
+fn now_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Verifies an HS256 JWT the way `jsonwebtoken.verify(token, secret,
 /// { algorithms: ["HS256"] })` does for the claims the gateway reads:
 /// header `alg` exactly `HS256`, constant-time HMAC-SHA256 signature,
-/// `exp`/`nbf` honored when numeric, and truthy `sid` and `userId`.
+/// present-but-non-numeric `exp`/`nbf` rejected (verify.js), numeric
+/// ones compared against whole-second now, and truthy `sid`/`userId`.
 pub fn verify_token(token: &str, secret: &Secret) -> Option<Claims> {
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 {
@@ -71,16 +75,21 @@ pub fn verify_token(token: &str, secret: &Secret) -> Option<Claims> {
     let payload_bytes = b64url_decode(parts[1])?;
     let payload: Value = serde_json::from_slice(&payload_bytes).ok()?;
     let object = payload.as_object()?;
-    let now = now_seconds();
-    if let Some(exp) = object.get("exp").and_then(Value::as_f64)
-        && now >= exp
-    {
-        return None;
+    // jsonwebtoken verify.js: a present-but-non-numeric `nbf`/`exp`
+    // (JSON null counts as present) is invalid, exactly like an expired
+    // or not-yet-valid numeric one.
+    let now = now_seconds() as f64;
+    if let Some(nbf) = object.get("nbf") {
+        let nbf = nbf.as_f64()?;
+        if nbf > now {
+            return None;
+        }
     }
-    if let Some(nbf) = object.get("nbf").and_then(Value::as_f64)
-        && now < nbf
-    {
-        return None;
+    if let Some(exp) = object.get("exp") {
+        let exp = exp.as_f64()?;
+        if now >= exp {
+            return None;
+        }
     }
     let sid = object.get("sid")?;
     let user_id = object.get("userId")?;
@@ -317,6 +326,11 @@ async fn read_reply(reader: &mut BufReader<ReadHalf<TcpStream>>) -> Result<Resp,
             if len < 0 {
                 return Ok(Resp::Bulk(None));
             }
+            // A session record is a few hundred bytes; refuse an absurd
+            // claimed length before allocating for it.
+            if len > MAX_REDIS_BULK {
+                return Err(());
+            }
             let mut buf = vec![0u8; len as usize + 2];
             reader.read_exact(&mut buf).await.map_err(|_| ())?;
             buf.truncate(len as usize);
@@ -378,6 +392,16 @@ mod tests {
             r#"{"userId":"u1"}"#,
             r#"{"sid":"s1"}"#,
             r#"{"userId":0,"sid":"s1"}"#,
+        ] {
+            let tok = make_token(r#"{"alg":"HS256"}"#, payload, secret);
+            assert!(verify_token(&tok, &test_secret()).is_none(), "{payload}");
+        }
+        // Present-but-non-numeric exp/nbf (null counts as present).
+        for payload in [
+            r#"{"userId":"u1","sid":"s1","exp":"0"}"#,
+            r#"{"userId":"u1","sid":"s1","exp":null}"#,
+            r#"{"userId":"u1","sid":"s1","nbf":"0"}"#,
+            r#"{"userId":"u1","sid":"s1","nbf":true}"#,
         ] {
             let tok = make_token(r#"{"alg":"HS256"}"#, payload, secret);
             assert!(verify_token(&tok, &test_secret()).is_none(), "{payload}");

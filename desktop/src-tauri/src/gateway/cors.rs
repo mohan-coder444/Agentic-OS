@@ -1,11 +1,14 @@
-// CORS exactly as RC3's `cors` middleware behaves with an origin
-// allowlist function and `credentials: true` (backend/gateway/index.js):
-// every request gets `Vary: Origin` and
-// `Access-Control-Allow-Credentials: true`; an allowed origin is echoed
-// in `Access-Control-Allow-Origin`; anything else — including a missing
-// Origin — simply omits that header and the request proceeds. OPTIONS
-// preflights are answered here with 204 and never reach the session
-// check or the proxy.
+// CORS exactly as RC3's `cors` middleware (2.8) behaves with an origin
+// allowlist function and `credentials: true` (backend/gateway/index.js),
+// verified against RC3's own cors package: an allowed Origin is echoed
+// with credentials and `Vary: Origin`; a missing (or empty) Origin is
+// treated as allowed-with-nothing-to-echo, so credentials and Vary are
+// set but no ACAO; a *disallowed* Origin makes the callback return
+// false and cors calls `next()` applying **no headers at all** — no
+// ACAO, no credentials, no Vary — and the request simply proceeds.
+// OPTIONS preflights are answered here with 204 and never reach the
+// session check or the proxy (for a disallowed Origin that bare 204 is
+// a deliberate deviation: RC3 forwarded it unauthenticated).
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
@@ -30,10 +33,38 @@ pub fn allowed_echo(origin: Option<&str>, allowed: &[String]) -> Option<String> 
         .then(|| origin.to_string())
 }
 
-/// The simple-request CORS headers, in insertion order.
+/// How this request's Origin classifies against the allowlist. An empty
+/// Origin value counts as absent: in RC3's callback `!origin` is true
+/// for the empty string, just like a missing header.
+pub enum OriginDecision {
+    /// No (or empty) Origin: credentials + Vary, nothing to echo.
+    Absent,
+    /// Allowlisted: echo this spelling in ACAO.
+    Allowed(String),
+    /// Present but not allowlisted: cors applies no headers at all.
+    Disallowed,
+}
+
+pub fn classify_origin(origin: Option<&str>, allowed: &[String]) -> OriginDecision {
+    match origin {
+        None | Some("") => OriginDecision::Absent,
+        Some(value) => match allowed_echo(Some(value), allowed) {
+            Some(echo) => OriginDecision::Allowed(echo),
+            None => OriginDecision::Disallowed,
+        },
+    }
+}
+
+/// The simple-request CORS headers, in insertion order. Empty for a
+/// disallowed Origin — that emptiness is RC3's behaviour, not an omission.
 pub fn simple_headers(origin: Option<&str>, allowed: &[String]) -> Vec<(HeaderName, HeaderValue)> {
+    let echo = match classify_origin(origin, allowed) {
+        OriginDecision::Disallowed => return Vec::new(),
+        OriginDecision::Absent => None,
+        OriginDecision::Allowed(echo) => Some(echo),
+    };
     let mut headers = Vec::with_capacity(3);
-    if let Some(echo) = allowed_echo(origin, allowed)
+    if let Some(echo) = echo
         && let Ok(value) = HeaderValue::try_from(echo)
     {
         headers.push((header::ACCESS_CONTROL_ALLOW_ORIGIN, value));
@@ -93,6 +124,15 @@ pub fn preflight(
     request_headers: Option<&str>,
     allowed: &[String],
 ) -> Response {
+    // Deliberate deviation from RC3: with a disallowed Origin, cors calls
+    // next() with no headers and RC3's stack forwarded this OPTIONS,
+    // unauthenticated, to a service. Here it is answered bare — 204,
+    // empty body, no CORS headers — and never forwarded.
+    if matches!(classify_origin(origin, allowed), OriginDecision::Disallowed) {
+        let mut bare = Response::new(Body::empty());
+        *bare.status_mut() = StatusCode::NO_CONTENT;
+        return bare;
+    }
     let mut response = Response::new(Body::empty());
     *response.status_mut() = StatusCode::NO_CONTENT;
     let headers = response.headers_mut();

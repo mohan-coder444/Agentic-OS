@@ -73,6 +73,86 @@ impl Resp {
     }
 }
 
+async fn read_response(mut reader: BufReader<TcpStream>, method: &str) -> Resp {
+    let mut status_line = String::new();
+    reader
+        .read_line(&mut status_line)
+        .await
+        .expect("read status");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or_else(|| panic!("bad status line: {status_line:?}"))
+        .parse()
+        .expect("status code");
+    let mut hdrs: Vec<(String, String)> = Vec::new();
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await.expect("read header");
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        let line = line.trim_end_matches(['\r', '\n']);
+        if let Some((k, v)) = line.split_once(':') {
+            hdrs.push((k.trim().to_lowercase(), v.trim().to_string()));
+        }
+    }
+    let resp = Resp {
+        status,
+        headers: hdrs,
+        body: Vec::new(),
+    };
+    if method == "HEAD" || status == 204 || status == 304 || (100..200).contains(&status) {
+        return resp;
+    }
+    let body_bytes = if resp
+        .all("transfer-encoding")
+        .iter()
+        .any(|v| v.contains("chunked"))
+    {
+        let mut out = Vec::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("chunk size");
+            let size_str = line.trim().split(';').next().unwrap_or("0");
+            let size = usize::from_str_radix(size_str, 16).unwrap_or(0);
+            if size == 0 {
+                // trailers until empty line
+                loop {
+                    let mut t = String::new();
+                    let n = reader.read_line(&mut t).await.expect("trailer");
+                    if n == 0 || t == "\r\n" || t == "\n" {
+                        break;
+                    }
+                }
+                break;
+            }
+            let start = out.len();
+            out.resize(start + size, 0);
+            reader.read_exact(&mut out[start..]).await.expect("chunk");
+            let mut crlf = [0u8; 2];
+            reader.read_exact(&mut crlf).await.expect("chunk crlf");
+        }
+        out
+    } else if let Some(len) = resp
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        let mut out = vec![0u8; len];
+        reader.read_exact(&mut out).await.expect("body");
+        out
+    } else {
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).await.expect("body to eof");
+        out
+    };
+    Resp {
+        status: resp.status,
+        headers: resp.headers,
+        body: body_bytes,
+    }
+}
+
 async fn http(
     addr: SocketAddr,
     method: &str,
@@ -80,97 +160,63 @@ async fn http(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> Resp {
-    async move {
-        let mut stream = TcpStream::connect(addr).await.expect("connect to gateway");
-        let mut req = format!("{method} {target} HTTP/1.1\r\nhost: {addr}\r\n");
-        for (name, value) in headers {
-            req.push_str(&format!("{name}: {value}\r\n"));
-        }
-        req.push_str(&format!("content-length: {}\r\n\r\n", body.len()));
-        stream.write_all(req.as_bytes()).await.expect("write head");
-        if !body.is_empty() {
-            stream.write_all(body).await.expect("write body");
-        }
-        let mut reader = BufReader::new(stream);
-        let mut status_line = String::new();
-        reader
-            .read_line(&mut status_line)
-            .await
-            .expect("read status");
-        let status: u16 = status_line
-            .split_whitespace()
-            .nth(1)
-            .unwrap_or_else(|| panic!("bad status line: {status_line:?}"))
-            .parse()
-            .expect("status code");
-        let mut hdrs: Vec<(String, String)> = Vec::new();
-        loop {
-            let mut line = String::new();
-            let n = reader.read_line(&mut line).await.expect("read header");
-            if n == 0 || line == "\r\n" || line == "\n" {
-                break;
-            }
-            let line = line.trim_end_matches(['\r', '\n']);
-            if let Some((k, v)) = line.split_once(':') {
-                hdrs.push((k.trim().to_lowercase(), v.trim().to_string()));
-            }
-        }
-        let resp = Resp {
-            status,
-            headers: hdrs,
-            body: Vec::new(),
-        };
-        if method == "HEAD" || status == 204 || status == 304 || (100..200).contains(&status) {
-            return resp;
-        }
-        let body_bytes = if resp
-            .all("transfer-encoding")
-            .iter()
-            .any(|v| v.contains("chunked"))
-        {
-            let mut out = Vec::new();
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).await.expect("chunk size");
-                let size_str = line.trim().split(';').next().unwrap_or("0");
-                let size = usize::from_str_radix(size_str, 16).unwrap_or(0);
-                if size == 0 {
-                    // trailers until empty line
-                    loop {
-                        let mut t = String::new();
-                        let n = reader.read_line(&mut t).await.expect("trailer");
-                        if n == 0 || t == "\r\n" || t == "\n" {
-                            break;
-                        }
-                    }
-                    break;
-                }
-                let start = out.len();
-                out.resize(start + size, 0);
-                reader.read_exact(&mut out[start..]).await.expect("chunk");
-                let mut crlf = [0u8; 2];
-                reader.read_exact(&mut crlf).await.expect("chunk crlf");
-            }
-            out
-        } else if let Some(len) = resp
-            .get("content-length")
-            .and_then(|v| v.parse::<usize>().ok())
-        {
-            let mut out = vec![0u8; len];
-            reader.read_exact(&mut out).await.expect("body");
-            out
-        } else {
-            let mut out = Vec::new();
-            reader.read_to_end(&mut out).await.expect("body to eof");
-            out
-        };
-        Resp {
-            status: resp.status,
-            headers: resp.headers,
-            body: body_bytes,
-        }
+    let mut stream = TcpStream::connect(addr).await.expect("connect to gateway");
+    let mut req = format!("{method} {target} HTTP/1.1\r\nhost: {addr}\r\n");
+    for (name, value) in headers {
+        req.push_str(&format!("{name}: {value}\r\n"));
     }
+    req.push_str(&format!("content-length: {}\r\n\r\n", body.len()));
+    stream.write_all(req.as_bytes()).await.expect("write head");
+    if !body.is_empty() {
+        stream.write_all(body).await.expect("write body");
+    }
+    read_response(BufReader::new(stream), method).await
+}
+
+// A request with a hand-written chunked body and no Content-Length.
+async fn http_chunked(
+    addr: SocketAddr,
+    method: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    chunks: &[&[u8]],
+) -> Resp {
+    let mut stream = TcpStream::connect(addr).await.expect("connect to gateway");
+    let mut req =
+        format!("{method} {target} HTTP/1.1\r\nhost: {addr}\r\ntransfer-encoding: chunked\r\n");
+    for (name, value) in headers {
+        req.push_str(&format!("{name}: {value}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await.expect("write head");
+    for chunk in chunks {
+        stream
+            .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+            .await
+            .expect("write chunk size");
+        stream.write_all(chunk).await.expect("write chunk");
+        stream.write_all(b"\r\n").await.expect("write chunk crlf");
+    }
+    stream
+        .write_all(b"0\r\n\r\n")
+        .await
+        .expect("write final chunk");
+    read_response(BufReader::new(stream), method).await
+}
+
+async fn call_chunked(
+    addr: SocketAddr,
+    method: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    chunks: &[&[u8]],
+) -> Resp {
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        http_chunked(addr, method, target, headers, chunks),
+    )
     .await
+    .expect("gateway answered in time")
 }
 
 async fn call(
@@ -324,6 +370,10 @@ async fn start_stub(
 enum RedisMode {
     Map(Arc<StdMutex<HashMap<String, String>>>),
     Hang,
+    // Answers AUTH with an error, like a wrong password.
+    RejectAuth,
+    // Answers GET with a bulk header claiming 2 MiB, then stalls.
+    Oversized,
 }
 
 async fn read_command<R: tokio::io::AsyncRead + Unpin>(
@@ -355,15 +405,33 @@ fn resp_bulk(value: &str) -> Vec<u8> {
     format!("${}\r\n{}\r\n", value.len(), value).into_bytes()
 }
 
+type CommandLog = Arc<StdMutex<Vec<Vec<Vec<u8>>>>>;
+
 async fn start_redis(mode: RedisMode) -> SocketAddr {
+    start_redis_inner(mode, None).await.0
+}
+
+// Like start_redis, but records every parsed command for assertions.
+async fn start_redis_logged(mode: RedisMode) -> (SocketAddr, CommandLog) {
+    let log: CommandLog = Arc::new(StdMutex::new(Vec::new()));
+    let addr = start_redis_inner(mode, Some(log.clone())).await.0;
+    (addr, log)
+}
+
+async fn start_redis_inner(
+    mode: RedisMode,
+    log: Option<CommandLog>,
+) -> (SocketAddr, Option<CommandLog>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind redis");
     let addr = listener.local_addr().expect("redis addr");
+    let task_log = log.clone();
     tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 break;
             };
             let mode = mode.clone();
+            let log = task_log.clone();
             tokio::spawn(async move {
                 let (read_half, mut write_half) = stream.into_split();
                 let mut reader = BufReader::new(read_half);
@@ -376,8 +444,40 @@ async fn start_redis(mode: RedisMode) -> SocketAddr {
                             }
                         }
                     }
+                    RedisMode::RejectAuth | RedisMode::Oversized => {
+                        while let Some(parts) = read_command(&mut reader).await {
+                            if let Some(log) = &log {
+                                log.lock().expect("command log").push(parts.clone());
+                            }
+                            let cmd = parts.first().map(|p| p.to_ascii_uppercase());
+                            match (mode.clone(), cmd.as_deref()) {
+                                (RedisMode::RejectAuth, Some(b"AUTH")) => {
+                                    let _ = write_half
+                                        .write_all(b"-WRONGPASS invalid password\r\n")
+                                        .await;
+                                }
+                                (RedisMode::Oversized, Some(b"GET")) => {
+                                    // Claim 2 MiB, send a few bytes, then stall:
+                                    // an uncapped client blocks allocating/reading.
+                                    let _ = write_half.write_all(b"$2097152\r\nabc").await;
+                                    loop {
+                                        if read_command(&mut reader).await.is_none() {
+                                            break;
+                                        }
+                                    }
+                                    break;
+                                }
+                                _ => {
+                                    let _ = write_half.write_all(b"+OK\r\n").await;
+                                }
+                            }
+                        }
+                    }
                     RedisMode::Map(map) => {
                         while let Some(parts) = read_command(&mut reader).await {
+                            if let Some(log) = &log {
+                                log.lock().expect("command log").push(parts.clone());
+                            }
                             let cmd = parts.first().map(|p| p.to_ascii_uppercase());
                             let reply: Vec<u8> = match cmd.as_deref() {
                                 Some(b"AUTH") => b"+OK\r\n".to_vec(),
@@ -399,7 +499,7 @@ async fn start_redis(mode: RedisMode) -> SocketAddr {
             });
         }
     });
-    addr
+    (addr, log)
 }
 
 fn session_map(entries: &[(&str, &str)]) -> Arc<StdMutex<HashMap<String, String>>> {
@@ -861,7 +961,9 @@ async fn cors_allowed_unknown_and_absent_origins() {
     );
     assert_eq!(resp.get("access-control-allow-credentials"), Some("true"));
     assert_eq!(resp.get("vary"), Some("Origin"));
-    // Unknown origin: no ACAO, request still proceeds.
+    // Disallowed origin: cors 2.8 calls next() applying NO headers at
+    // all (verified against RC3's cors package) — no ACAO, no
+    // credentials, no Vary from the gateway — and the request proceeds.
     let resp = call(
         h.addr,
         "GET",
@@ -870,6 +972,13 @@ async fn cors_allowed_unknown_and_absent_origins() {
         &[],
     )
     .await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.text(), BODY_API);
+    assert!(!resp.has("access-control-allow-origin"));
+    assert!(!resp.has("access-control-allow-credentials"));
+    assert!(!resp.has("vary"));
+    // An empty Origin value counts as no Origin (JS `!origin`).
+    let resp = call(h.addr, "GET", "/api", &[("origin", "")], &[]).await;
     assert_eq!(resp.status, 200);
     assert!(!resp.has("access-control-allow-origin"));
     assert_eq!(resp.get("access-control-allow-credentials"), Some("true"));
@@ -935,6 +1044,252 @@ async fn cors_preflight_exact() {
     assert_eq!(resp.status, 204);
     assert!(!resp.has("access-control-allow-headers"));
     h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn cors_preflight_disallowed_origin_bare_204() {
+    let (h, _redis) = default_harness().await;
+    // Controller ruling (deviation): RC3's cors calls next() here and the
+    // request reached the proxy unauthenticated; the Rust gateway answers
+    // a bare 204 with no CORS headers and forwards nothing.
+    let resp = call(
+        h.addr,
+        "OPTIONS",
+        "/chat/conversations",
+        &[
+            ("origin", "http://evil.example"),
+            ("access-control-request-method", "POST"),
+            ("access-control-request-headers", "content-type"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(resp.status, 204);
+    assert!(resp.body.is_empty());
+    for name in [
+        "access-control-allow-origin",
+        "access-control-allow-credentials",
+        "access-control-allow-methods",
+        "access-control-allow-headers",
+        "vary",
+    ] {
+        assert!(!resp.has(name), "disallowed preflight sent {name}");
+    }
+    assert_eq!(count(&h.chat), 0, "nothing was forwarded upstream");
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn non_numeric_exp_nbf_rejected() {
+    let (h, _redis) = default_harness().await;
+    let now = now_secs();
+    let cases: Vec<(String, serde_json::Value)> = vec![
+        (
+            "exp-string".into(),
+            serde_json::json!({"userId": "user-1", "sid": "sid-1", "exp": "0"}),
+        ),
+        (
+            "exp-null".into(),
+            serde_json::json!({"userId": "user-1", "sid": "sid-1", "exp": null}),
+        ),
+        (
+            "nbf-string".into(),
+            serde_json::json!({"userId": "user-1", "sid": "sid-1", "nbf": "0"}),
+        ),
+        (
+            "nbf-true".into(),
+            serde_json::json!({"userId": "user-1", "sid": "sid-1", "nbf": true}),
+        ),
+        (
+            "exp-past".into(),
+            serde_json::json!({"userId": "user-1", "sid": "sid-1", "exp": now - 10}),
+        ),
+        (
+            "nbf-future".into(),
+            serde_json::json!({"userId": "user-1", "sid": "sid-1", "nbf": now + 3600}),
+        ),
+    ];
+    for (name, payload) in &cases {
+        let ck = cookie(&token(payload.clone()));
+        let resp = call(
+            h.addr,
+            "GET",
+            "/chat/conversations",
+            &[("cookie", ck.as_str())],
+            &[],
+        )
+        .await;
+        assert_eq!(resp.status, 401, "{name}");
+        assert_eq!(resp.text(), BODY_401, "{name}");
+    }
+    // A numeric exp comfortably in the future is accepted.
+    let tok = token(serde_json::json!({"userId": "user-1", "sid": "sid-1", "exp": now + 60}));
+    let ck = cookie(&tok);
+    let resp = call(
+        h.addr,
+        "GET",
+        "/chat/conversations",
+        &[("cookie", ck.as_str())],
+        &[],
+    )
+    .await;
+    assert_eq!(resp.status, 200, "exp = now + 60 accepted");
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn signed_out_lookalike_paths_401() {
+    let (h, _redis) = default_harness().await;
+    for path in ["/Auth/api", "/auth/%61pi", "//auth/api", "/auth/api/"] {
+        let resp = call(h.addr, "GET", path, &[], &[]).await;
+        assert_eq!(resp.status, 401, "{path}");
+        assert_eq!(resp.text(), BODY_401, "{path}");
+    }
+    assert_eq!(count(&h.auth), 0, "nothing reached the auth upstream");
+    assert_eq!(count(&h.chat), 0);
+    assert_eq!(count(&h.agent), 0);
+    assert_eq!(count(&h.cookbook), 0);
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn chunked_request_body_forwarded() {
+    let (h, _redis) = default_harness().await;
+    let ck = cookie(&valid_token());
+    let resp = call_chunked(
+        h.addr,
+        "POST",
+        "/chat/echo",
+        &[("cookie", ck.as_str())],
+        &[b"hel", b"lo"],
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    let rec = last(&h.chat);
+    assert_eq!(rec.body, b"hello".to_vec(), "chunked body dechunked intact");
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn sid_with_crlf_is_one_redis_command() {
+    let (redis, log) = start_redis_logged(RedisMode::Map(session_map(&[]))).await;
+    let h = harness(redis, vec!["http://localhost:5173".into()]).await;
+    let sid = "a\r\nGET session:victim";
+    let tok = token(serde_json::json!({"userId": "user-1", "sid": sid}));
+    let ck = cookie(&tok);
+    let resp = call(
+        h.addr,
+        "GET",
+        "/chat/conversations",
+        &[("cookie", ck.as_str())],
+        &[],
+    )
+    .await;
+    assert_eq!(resp.status, 401, "record for that sid does not exist");
+    let commands = log.lock().expect("command log").clone();
+    let gets: Vec<&Vec<Vec<u8>>> = commands
+        .iter()
+        .filter(|parts| parts.first().is_some_and(|p| p == b"GET"))
+        .collect();
+    assert_eq!(gets.len(), 1, "exactly one GET reached Redis: {commands:?}");
+    assert_eq!(gets[0].len(), 2, "single argument, no injected command");
+    let want = format!("session:{sid}");
+    assert_eq!(gets[0][1].as_slice(), want.as_bytes());
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn redis_auth_rejected_is_503() {
+    let redis = start_redis(RedisMode::RejectAuth).await;
+    let h = harness(redis, vec!["http://localhost:5173".into()]).await;
+    let ck = cookie(&valid_token());
+    let resp = call(
+        h.addr,
+        "GET",
+        "/chat/conversations",
+        &[("cookie", ck.as_str())],
+        &[],
+    )
+    .await;
+    assert_eq!(resp.status, 503);
+    assert_eq!(resp.text(), BODY_503_SESSION);
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn redis_oversized_bulk_is_503_quickly() {
+    let redis = start_redis(RedisMode::Oversized).await;
+    let h = harness(redis, vec!["http://localhost:5173".into()]).await;
+    let ck = cookie(&valid_token());
+    let start = Instant::now();
+    let resp = call(
+        h.addr,
+        "GET",
+        "/chat/conversations",
+        &[("cookie", ck.as_str())],
+        &[],
+    )
+    .await;
+    assert_eq!(resp.status, 503);
+    assert_eq!(resp.text(), BODY_503_SESSION);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "oversized bulk rejected without reading it, took {:?}",
+        start.elapsed()
+    );
+    h.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn configure_refuses_empty_secrets() {
+    let redis = start_redis(RedisMode::Map(session_map(&[(
+        "session:sid-1",
+        r#"{"userId":"user-1"}"#,
+    )])))
+    .await;
+    let (auth_addr, _a) = start_stub(200, vec![], b"a".to_vec()).await;
+    let (chat_addr, _c) = start_stub(200, vec![], b"c".to_vec()).await;
+    let (agent_addr, _g) = start_stub(200, vec![], b"g".to_vec()).await;
+    let (cook_addr, _k) = start_stub(200, vec![], b"k".to_vec()).await;
+    let make_cfg = |jwt: &str, key: &str| GatewayConfig {
+        jwt_secret: Secret::new(jwt),
+        redis: RedisTarget {
+            host: "127.0.0.1".into(),
+            port: redis.port(),
+            password: None,
+        },
+        service_key: Secret::new(key),
+        upstreams: Upstreams {
+            auth: uri_for(auth_addr),
+            chat: uri_for(chat_addr),
+            agent: uri_for(agent_addr),
+            cookbook: uri_for(cook_addr),
+        },
+        allowed_origins: vec!["http://localhost:5173".into()],
+    };
+    let gateway = Gateway::new();
+    // Empty JWT secret: refused, gateway stays unconfigured.
+    gateway.configure(make_cfg("", SERVICE_KEY));
+    assert!(!gateway.is_configured(), "empty jwt_secret refused");
+    // Empty service key: refused too.
+    gateway.configure(make_cfg(JWT_SECRET, ""));
+    assert!(!gateway.is_configured(), "empty service_key refused");
+    // A valid config installs.
+    gateway.configure(make_cfg(JWT_SECRET, SERVICE_KEY));
+    assert!(gateway.is_configured());
+    let server = serve_gateway(gateway.clone(), 0).await.expect("serve");
+    let addr = SocketAddr::from(([127, 0, 0, 1], server.port()));
+    let resp = call(addr, "GET", "/chat/x", &[], &[]).await;
+    assert_eq!(resp.status, 401, "valid config: session check runs");
+    // A later empty-secret configure is a no-op: previous config retained.
+    gateway.configure(make_cfg("", ""));
+    assert!(gateway.is_configured(), "previous valid config retained");
+    let resp = call(addr, "GET", "/chat/x", &[], &[]).await;
+    assert_eq!(
+        resp.status, 401,
+        "still the previous config, not unconfigured"
+    );
+    server.shutdown().await;
 }
 
 #[tokio::test]

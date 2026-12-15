@@ -16,6 +16,7 @@ import { createServer as createNetServer } from "node:net";
 import { rm } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
+import { HOSTED_KEY_ENV_VARS, PREVIEW_NO_HOSTED_KEYS_ENV } from "./workspace-preview-env.mjs";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -155,9 +156,20 @@ const dataDir = fileURLToPath(new URL(`../../.superpowers/sdd/workspace-preview-
 let previewHandle = null;
 function startPreview() {
   // Random ports are set BEFORE launch, in the child's environment only.
+  // No-egress is enforced, not assumed: every hosted key is blanked before
+  // spawn (values are never read or printed) and the preview is told not to
+  // load keys from the agent .env, so the child cannot reach — or spend —
+  // any hosted provider even if this parent process carries keys.
+  const childEnv = {
+    ...process.env,
+    PREVIEW_PORT: String(previewPort),
+    PREVIEW_OLLAMA_PORT: String(mockPort),
+    [PREVIEW_NO_HOSTED_KEYS_ENV]: "1",
+  };
+  for (const name of HOSTED_KEY_ENV_VARS) childEnv[name] = "";
   const child = spawn(process.execPath, [previewScript], {
     cwd: frontendRoot,
-    env: { ...process.env, PREVIEW_PORT: String(previewPort), PREVIEW_OLLAMA_PORT: String(mockPort) },
+    env: childEnv,
     windowsHide: true,
     stdio: ["ignore", "pipe", "pipe"],
   });

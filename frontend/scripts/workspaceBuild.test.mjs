@@ -17,6 +17,10 @@ import {
   classifyEditModel,
   createBuildAttempt,
   destroyedSelectionFor,
+  draftCandidateRows,
+  draftFilesEqual,
+  findAdoptableDraft,
+  headCheckFailureState,
   headVersionOf,
   hostedTransferNotice,
   isAmbiguousEditFailure,
@@ -464,6 +468,111 @@ test("a plain restore refusal neither requires a reload nor rewrites the message
   const tooLarge = { status: 413, code: "PAYLOAD_TOO_LARGE", text: "too large to save another version" };
   assert.equal(restoreNeedsReload(tooLarge), false);
   assert.equal(restoreFailureText(tooLarge), tooLarge.text);
+});
+
+test("the hosted-transfer notice names the attached document as well as the source", () => {
+  const c = classifyEditModel("muse-ember-free", { models: MODELS, chatModels: CHAT_MODELS });
+  const notice = hostedTransferNotice(c);
+  assert.match(notice, /website source and any attached document/);
+  assert.match(notice, /Muse Ember 1\.1 \(free\)/);
+});
+
+// ---------- draft-save adoption (lost responses must not duplicate v1) ----------
+
+const DRAFT_FILES = [
+  { name: "index.html", content: "<html><body>Draft</body></html>" },
+  { name: "style.css", content: "body { color: brass; }" },
+];
+const draftOf = (over = {}) => ({
+  title: "Hero site",
+  prompt: "make a hero",
+  modelUsed: "auto",
+  files: DRAFT_FILES,
+  ...over,
+});
+
+test("draft files compare exactly by name+content, order-insensitive", () => {
+  assert.equal(draftFilesEqual(DRAFT_FILES, [...DRAFT_FILES].reverse()), true);
+  assert.equal(draftFilesEqual(DRAFT_FILES, DRAFT_FILES), true);
+  assert.equal(
+    draftFilesEqual(DRAFT_FILES, [{ name: "index.html", content: "<html><body>Other</body></html>" }, DRAFT_FILES[1]]),
+    false,
+  );
+  assert.equal(draftFilesEqual(DRAFT_FILES, [DRAFT_FILES[0]]), false);
+  assert.equal(draftFilesEqual(DRAFT_FILES, [{ name: "main.css", content: DRAFT_FILES[1].content }, DRAFT_FILES[0]]), false);
+  const duplicated = [DRAFT_FILES[0], DRAFT_FILES[0]];
+  assert.equal(draftFilesEqual(duplicated, [DRAFT_FILES[0], DRAFT_FILES[1]]), false);
+});
+
+test("candidate rows are picked by exact title and prompt match", () => {
+  const rows = [
+    { _id: ID_A, title: "Hero site", prompt: "make a hero", version: 1 },
+    { _id: ID_B, title: "Hero site", prompt: "make something else", version: 1 },
+    { _id: "c".repeat(24), title: "Other site", prompt: "make a hero", version: 1 },
+  ];
+  assert.deepEqual(draftCandidateRows(draftOf(), rows).map((r) => r._id), [ID_A]);
+  assert.deepEqual(draftCandidateRows(draftOf(), []), []);
+  assert.deepEqual(draftCandidateRows(draftOf(), null), []);
+});
+
+test("a lost-response first save is adopted by its original id on retry (no second POST)", () => {
+  const draft = draftOf();
+  const rows = [{ _id: ID_A, title: "Hero site", prompt: "make a hero", version: 1 }];
+  const candidates = draftCandidateRows(draft, rows);
+  assert.equal(candidates.length, 1);
+  // Detail fetched for the candidate: same files, reversed order, version 1.
+  const fetched = detail({ version: 1, title: "Hero site", prompt: "make a hero", files: [...DRAFT_FILES].reverse() });
+  assert.equal(fetched._id, ID_A);
+  const adopted = findAdoptableDraft(draft, [fetched]);
+  assert.equal(adopted?._id, ID_A);
+});
+
+test("no matching v1 detail means nothing is adopted and the caller posts", () => {
+  const draft = draftOf();
+  assert.equal(findAdoptableDraft(draft, []), null);
+  assert.equal(findAdoptableDraft(draft, [null, undefined]), null);
+  // Differing files: a same-title/prompt site with other content is not the draft.
+  const different = detail({ version: 1, files: files("different") });
+  assert.equal(findAdoptableDraft(draft, [different]), null);
+});
+
+test("non-v1 or title/prompt-mismatched details are never adopted", () => {
+  const draft = draftOf();
+  const v2 = detail({ version: 2, files: DRAFT_FILES });
+  assert.equal(findAdoptableDraft(draft, [v2]), null);
+  const wrongTitle = detail({ version: 1, title: "Other", files: DRAFT_FILES });
+  assert.equal(findAdoptableDraft(draft, [wrongTitle]), null);
+  const wrongPrompt = detail({ version: 1, prompt: "do something else", files: DRAFT_FILES });
+  assert.equal(findAdoptableDraft(draft, [wrongPrompt]), null);
+  // A matching v1 later in the list is still found past non-matching details.
+  const matching = detail({ version: 1, files: DRAFT_FILES });
+  assert.equal(findAdoptableDraft(draft, [v2, matching])?._id, ID_A);
+});
+
+// ---------- head re-check failure (404 must not re-arm forever) ----------
+
+test("a 404 while re-reading the head before retry is terminal, like the main catch", () => {
+  const attempt = createBuildAttempt({
+    kind: "edit", buildId: ID_A, expectedVersion: 2, prompt: "change it", checkHeadBeforeRetry: true,
+  });
+  const gone = headCheckFailureState({ status: 404, code: "NOT_FOUND", text: "Build session not found" }, attempt);
+  assert.equal(gone.needsReload, true);
+  assert.equal(gone.retryable, false);
+  assert.equal(gone.attempt, null);
+  assert.equal(gone.text, "Build session not found");
+  assert.equal(gone.status, 404);
+});
+
+test("other head-check failures stay retryable and keep checking first", () => {
+  const attempt = createBuildAttempt({
+    kind: "edit", buildId: ID_A, expectedVersion: 2, prompt: "change it", checkHeadBeforeRetry: true,
+  });
+  const state = headCheckFailureState({ status: 503, code: "SERVICE_UNAVAILABLE", text: "unavailable" }, attempt);
+  assert.equal(state.retryable, true);
+  assert.equal(state.needsReload, undefined);
+  assert.equal(state.attempt.checkHeadBeforeRetry, true);
+  assert.equal(state.attempt.expectedVersion, 2);
+  assert.match(state.text, /Couldn't verify the latest version before retrying/);
 });
 
 test("the activation load skips only a cache that already matches the row head", () => {

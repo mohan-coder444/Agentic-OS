@@ -43,7 +43,10 @@ import {
   buildAgentRequestBody,
   classifyEditModel,
   createBuildAttempt,
+  draftCandidateRows,
   draftSaveBody,
+  findAdoptableDraft,
+  headCheckFailureState,
   headVersionOf,
   hostedTransferNotice,
   isAmbiguousEditFailure,
@@ -377,13 +380,9 @@ export default function BuildView() {
         } catch (e) {
           if (!isCurrentAttempt(attempt)) return;
           const info = describeAgentError(e);
-          setBuildError({
-            text: `Couldn't verify the latest version before retrying, so nothing was replayed. Retry will check the version again first. (${info.text})`,
-            retryable: true,
-            code: info.code,
-            status: info.status,
-            attempt: { ...attempt, checkHeadBeforeRetry: true },
-          });
+          // A 404 here is the main catch's gone case (needsReload, not
+          // retryable); anything else stays armed to re-check first.
+          setBuildError(headCheckFailureState(info, attempt));
           toast.error("Couldn't check the latest version", info.text);
           return;
         }
@@ -581,17 +580,62 @@ export default function BuildView() {
   const handleSaveDraft = async () => {
     if (!draftActive || sending) return;
     const attempt = captureAttempt("create", activeBuildId);
+    const draft = draftSaveBody({
+      prompt: artifact.prompt,
+      files: artifact.files,
+      modelUsed: artifact.modelUsed,
+      title: artifact.title,
+    });
     setSending(true);
     try {
-      const res = await api.post(
-        "/chat/builds",
-        draftSaveBody({
-          prompt: artifact.prompt,
-          files: artifact.files,
-          modelUsed: artifact.modelUsed,
-          title: artifact.title,
-        })
-      );
+      // Adoption lookup BEFORE every POST: a previous save may have landed
+      // while its response was lost (the agent's initial save, or an earlier
+      // attempt of this very save), and posting again would create a second
+      // identical v1. Candidates are the title/prompt-matching list rows;
+      // the adoptable one is a fetched v1 detail whose files exactly equal
+      // the draft's. If the lookup itself fails, keep the draft and show a
+      // retryable error rather than posting blindly — the retry re-checks.
+      let adoptable = null;
+      try {
+        const listRes = await api.get("/chat/builds");
+        if (!isCurrentAttempt(attempt)) return;
+        const details = [];
+        for (const row of draftCandidateRows(draft, listRes.data.builds || [])) {
+          try {
+            const r = await api.get(`/chat/builds/${row._id}`);
+            details.push(r.data.build);
+          } catch (e) {
+            // Vanished between the list and the detail fetch: not adoptable,
+            // but the other candidates can still be checked.
+            if (e?.response?.status === 404) continue;
+            throw e;
+          }
+          if (!isCurrentAttempt(attempt)) return;
+        }
+        adoptable = findAdoptableDraft(draft, details);
+      } catch (e) {
+        if (!isCurrentAttempt(attempt)) return;
+        const info = describeAgentError(e);
+        setBuildError({
+          text: `Couldn't check whether this site was already saved, so nothing was posted again. Retry will check again first. (${info.text})`,
+          retryable: true,
+          code: info.code,
+          status: info.status,
+          draftAction: true,
+          attempt: null,
+        });
+        toast.error("Couldn't check for an existing save", info.text);
+        return;
+      }
+      if (adoptable) {
+        dispatch(removeBuild(activeBuildId));
+        dispatch(addBuild(adoptable));
+        resetToLatestPreview();
+        setBuildError(null);
+        toast.success("Site saved", "Found the copy saved by your earlier attempt — no duplicate was created.");
+        return;
+      }
+      const res = await api.post("/chat/builds", draft);
       if (!isCurrentAttempt(attempt)) return;
       const saved = res.data.build;
       if (!saved?._id || !saved?.files) {

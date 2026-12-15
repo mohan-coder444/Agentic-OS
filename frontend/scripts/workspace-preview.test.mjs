@@ -1,6 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applyPreviewModelKeys, previewDataDirName, previewPort, scrubPreviewEnv } from "./workspace-preview-env.mjs";
+import {
+  HOSTED_KEY_ENV_VARS,
+  PREVIEW_NO_HOSTED_KEYS_ENV,
+  applyPreviewModelKeys,
+  hostedKeysDisabled,
+  previewDataDirName,
+  previewPort,
+  scrubPreviewEnv,
+} from "./workspace-preview-env.mjs";
 
 test("preview port defaults to 5174 and honours a valid PREVIEW_PORT override", () => {
   assert.equal(previewPort({}), 5174);
@@ -59,6 +67,31 @@ test("preview loads only the dedicated OpenRouter chat key from the agent env fi
   assert.equal(env.NEXUS_OPENROUTER_CHAT_KEY, "dedicated-secret");
   assert.equal(env.OPENROUTER_API_KEY, undefined, "legacy paid key must never be loaded into the preview");
   assert.equal(env.MISTRAL_API_KEY, undefined, "preview passes Mistral as the menu-only key");
+});
+
+test("the no-hosted-keys flag is opt-in only, so normal previews still load keys", () => {
+  assert.equal(hostedKeysDisabled({}), false);
+  assert.equal(hostedKeysDisabled({ [PREVIEW_NO_HOSTED_KEYS_ENV]: "0" }), false);
+  assert.equal(hostedKeysDisabled({ [PREVIEW_NO_HOSTED_KEYS_ENV]: "false" }), false);
+  assert.equal(hostedKeysDisabled({ [PREVIEW_NO_HOSTED_KEYS_ENV]: "1" }), true);
+  assert.equal(hostedKeysDisabled({ [PREVIEW_NO_HOSTED_KEYS_ENV]: "true" }), true);
+  assert.equal(hostedKeysDisabled({ [PREVIEW_NO_HOSTED_KEYS_ENV]: " TRUE " }), true);
+});
+
+test("the hosted key list covers every provider key a child preview must not inherit", () => {
+  for (const name of [
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "MISTRAL_API_KEY",
+    "NEXUS_MISTRAL_CHAT_KEY",
+    "OPENROUTER_API_KEY",
+    "NEXUS_OPENROUTER_CHAT_KEY",
+    "GROQ_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+  ]) {
+    assert.ok(HOSTED_KEY_ENV_VARS.includes(name), name);
+  }
 });
 
 test("preview does not resurrect a blank dedicated key or the legacy key", () => {

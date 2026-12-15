@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { existsSync, readFileSync } from "node:fs";
 import { parseEnv } from "node:util";
 import { startExampleServer } from "../../backend/services/agent/mcp/example-server.js";
-import { applyPreviewModelKeys, previewDataDirName, previewPort, scrubPreviewEnv } from "./workspace-preview-env.mjs";
+import { applyPreviewModelKeys, hostedKeysDisabled, previewDataDirName, previewPort, scrubPreviewEnv } from "./workspace-preview-env.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const host = "127.0.0.1";
@@ -18,9 +18,11 @@ scrubPreviewEnv();
 // old fallback chain and the PDF, slide and image agents never see it and an
 // explicit pick can't switch providers. OpenRouter loads only
 // NEXUS_OPENROUTER_CHAT_KEY; the legacy paid key is never loaded (see
-// workspace-preview-env.mjs).
+// workspace-preview-env.mjs). NEXUS_PREVIEW_NO_HOSTED_KEYS=1 skips the load
+// entirely (the website smoke uses it, so its child can never reach a
+// hosted provider or spend a key); normal previews are unchanged.
 const agentEnv = fileURLToPath(new URL("../../backend/services/agent/.env", import.meta.url));
-if (existsSync(agentEnv)) {
+if (existsSync(agentEnv) && !hostedKeysDisabled()) {
   try {
     applyPreviewModelKeys(parseEnv(readFileSync(agentEnv, "utf8")));
   } catch (error) {

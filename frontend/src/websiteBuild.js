@@ -172,7 +172,7 @@ export function classifyEditModel(modelId, { models, chatModels, hasWorkspaceCon
 
 export function hostedTransferNotice(classification) {
   if (!classification?.sendsSource) return null;
-  return `Explicit hosted edit — your website source will be sent to ${classification.label} to make this update. Choose Auto or a local model to keep the source on this machine.`;
+  return `Explicit hosted edit — your website source and any attached document will be sent to ${classification.label} to make this update. Choose Auto or a local model to keep the source on this machine.`;
 }
 
 export function unsupportedEditNotice(classification, ctx = {}) {
@@ -275,6 +275,32 @@ export function retryNeedsHeadCheck(attempt) {
   return Boolean(attempt && attempt.kind === "edit" && attempt.checkHeadBeforeRetry);
 }
 
+// The error state after the pre-retry head re-read itself fails. A 404 is
+// terminal, exactly like the main catch's gone case: the site no longer
+// exists for this account, so re-arming "Retry update" would loop forever
+// against the same missing id — offer a reload instead. Any other failure
+// (offline, gateway fault) keeps the attempt armed; the retry re-checks
+// the head first either way.
+export function headCheckFailureState(info = {}, attempt) {
+  if (info.status === 404) {
+    return {
+      text: info.text || "That item no longer exists.",
+      retryable: false,
+      code: info.code ?? null,
+      status: info.status,
+      attempt: null,
+      needsReload: true,
+    };
+  }
+  return {
+    text: `Couldn't verify the latest version before retrying, so nothing was replayed. Retry will check the version again first. (${info.text || "The service didn't answer."})`,
+    retryable: true,
+    code: info.code ?? null,
+    status: info.status ?? 0,
+    attempt: attempt ? { ...attempt, checkHeadBeforeRetry: true } : attempt,
+  };
+}
+
 export function assessRefreshedHead({ expectedVersion, fetchedVersion }) {
   const fetched = asVersion(fetchedVersion);
   const expected = asVersion(expectedVersion);
@@ -321,4 +347,56 @@ export function shouldFetchHeadDetail(cachedDetail, row) {
 
 export function draftSaveBody({ prompt, files, modelUsed, title }) {
   return { prompt, files, modelUsed: modelUsed || "auto", title: title || (prompt || "").slice(0, 60) };
+}
+
+function draftTitleOf(draft) {
+  return draft?.title || (draft?.prompt || "").slice(0, 60);
+}
+
+// Exact file-set equality by name+content, order-insensitive. Duplicates
+// count: the same file listed twice is a different set from two distinct
+// files. Anything malformed simply does not match.
+export function draftFilesEqual(aFiles, bFiles) {
+  if (!Array.isArray(aFiles) || !Array.isArray(bFiles)) return false;
+  if (aFiles.length !== bFiles.length) return false;
+  const counts = new Map();
+  const keyOf = (f) =>
+    f && typeof f.name === "string" && typeof f.content === "string" ? `${f.name}\0${f.content}` : null;
+  for (const f of aFiles) {
+    const k = keyOf(f);
+    if (k === null) return false;
+    counts.set(k, (counts.get(k) || 0) + 1);
+  }
+  for (const f of bFiles) {
+    const k = keyOf(f);
+    if (k === null) return false;
+    const remaining = counts.get(k) || 0;
+    if (remaining === 0) return false;
+    counts.set(k, remaining - 1);
+  }
+  return true;
+}
+
+// List rows that could be the draft's earlier landed save: exact title and
+// prompt match. Callers fetch each candidate's detail before deciding.
+export function draftCandidateRows(draft, rows) {
+  if (!draft || !Array.isArray(rows)) return [];
+  const title = draftTitleOf(draft);
+  return rows.filter((r) => r && r.title === title && r.prompt === draft.prompt);
+}
+
+// The adoptable earlier save, if any: a fetched detail at version 1 whose
+// title/prompt match the draft and whose latest files are exactly the
+// draft's files. Only a first save can be adopted this way — anything
+// newer, or with different files, is a different site and the caller must
+// post the draft as its own v1 instead.
+export function findAdoptableDraft(draft, details) {
+  if (!draft?.files?.length || !Array.isArray(details)) return null;
+  const title = draftTitleOf(draft);
+  for (const d of details) {
+    if (!d || asVersion(d.version) !== 1) continue;
+    if (d.title !== title || d.prompt !== draft.prompt) continue;
+    if (draftFilesEqual(d.files, draft.files)) return d;
+  }
+  return null;
 }

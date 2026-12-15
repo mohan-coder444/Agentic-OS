@@ -267,7 +267,9 @@ fn revokes_only_on_main_renderer_loss() {
     const UNKNOWN_PROCESS_EXITED: i32 = 9;
 
     assert!(revokes_on_process_failure(RENDER_PROCESS_EXITED));
-    assert!(revokes_on_process_failure(RENDER_PROCESS_UNRESPONSIVE));
+    // An unresponsive renderer is not killed and nothing reloads it, so the
+    // live document keeps its bridge (RC3 cancelled only on renderer gone).
+    assert!(!revokes_on_process_failure(RENDER_PROCESS_UNRESPONSIVE));
 
     for kind in [
         BROWSER_PROCESS_EXITED,

@@ -831,8 +831,8 @@ async fn promotion_guard_runs_while_the_owner_lock_is_held() {
 
 #[test]
 fn attendance_root_is_the_user_data_attendance_directory() {
-    // Pure path joining; default_root()'s env selection is not exercised here
-    // so tests never depend on (or touch) the real profile.
+    // Pure path joining; no env-based root selection is exercised here, so
+    // tests never depend on (or touch) the real profile.
     assert_eq!(
         attendance_root("some-user-data"),
         Path::new("some-user-data").join("attendance")

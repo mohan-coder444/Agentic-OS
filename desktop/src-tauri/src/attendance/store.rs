@@ -38,24 +38,6 @@ pub fn attendance_root(user_data: impl Into<PathBuf>) -> PathBuf {
     user_data.into().join("attendance")
 }
 
-/// The store root for this machine's profile: `$NEXUS_USER_DATA/attendance`
-/// when that variable is set (tests), otherwise
-/// `%APPDATA%/nexus-ai-desktop/attendance`. Computing the path touches
-/// nothing on disk; no command is wired to it yet.
-pub fn default_root() -> PathBuf {
-    if let Ok(root) = std::env::var("NEXUS_USER_DATA")
-        && !root.is_empty()
-    {
-        return attendance_root(root);
-    }
-    if let Ok(appdata) = std::env::var("APPDATA")
-        && !appdata.is_empty()
-    {
-        return attendance_root(PathBuf::from(appdata).join(RC3_PROFILE));
-    }
-    attendance_root(RC3_PROFILE)
-}
-
 /// One attendance row. Exactly these two keys are accepted when parsing, and
 /// both values are constrained to the reviewed schema.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

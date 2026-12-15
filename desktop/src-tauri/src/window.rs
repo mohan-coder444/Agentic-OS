@@ -535,6 +535,9 @@ async fn session_cookie(window: &tauri::WebviewWindow) -> Option<String> {
             // thread that owns the WebView2 controller.
             let core = unsafe { controller.CoreWebView2() }.map_err(|error| error.to_string())?;
             let core2: ICoreWebView2_2 = core.cast().map_err(|error| error.to_string())?;
+            // SAFETY: `core2` is a live COM reference on the UI thread that
+            // owns the controller; the returned manager is an owned COM
+            // reference, used only within this closure.
             let manager = unsafe { core2.CookieManager() }.map_err(|error| error.to_string())?;
             let handler = GetCookiesCompletedHandler::create(Box::new(move |error, list| {
                 let value = session_cookie_from_list(error, list);

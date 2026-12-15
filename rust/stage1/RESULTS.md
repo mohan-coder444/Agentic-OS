@@ -4,7 +4,7 @@
 
 Starting point: `c94768e`, Windows x64, WebView2 `158.0.4370.61`, Rust `1.100.1` MSVC, VS 2022 C++ tools, Node `22.21.0`. The RC3 portable executable matched its release SHA-256 manifest. Seven `1cortexai` containers were already running and remained running. No idle reading was taken.
 
-Ran `pwsh rust/stage0/measure.ps1 -Phase running -App D:\NexusAI-Share\Nexus.AI.1.0.1.exe -Gateway http://127.0.0.1:8005` with private temporary TEMP, TMP and APPDATA directories. Confirmed the executable exited and port 4321 was free before removing the disposable profile.
+Ran `pwsh rust/stage0/measure.ps1 -Phase running -App D:\NexusAI-Share\Nexus.AI.1.0.1.exe -Gateway http://127.0.0.1:8005` with private temporary TEMP/TMP for the portable unpack; the Chromium user data was the existing real profile (APPDATA redirection does not isolate Electron; see the disclosure paragraph below). The temporary folder was removed after confirming the app exited and port 4321 was free.
 
 ```json
 {
@@ -92,7 +92,15 @@ Future measurements: `APPDATA` redirection does not isolate Electron, because El
 
 ### What Stage 1 does and does not change
 
-Stage 1 replaces only the desktop shell. The seven backend containers, Docker Desktop, Redis, the gateway and Ollama are unchanged, and Docker/WSL (~1.5–1.7 GB in these readings) plus the model remain. Against the design estimate (RAM excluding Ollama ~3.9 GB after Stage C, from ~4.1 GB today), Stage 1's measured app-only change is small (−17 MB working-set sum, −93,548,672 exe bytes, ~9× faster to window): most of the remaining footprint is Docker and the model, which later stages address. No HTTP backend was ported in Stage 1, so Stage 0 replays alone cannot prove desktop parity — the 29-step proof above is the parity evidence.
+Stage 1 replaces only the desktop shell. The seven backend containers, Docker Desktop, Redis, the gateway and Ollama are unchanged, and Docker/WSL (~1.5–1.7 GB in these readings) plus the model remain. Against the design estimate (RAM excluding Ollama ~3.9 GB after Stage C, from ~4.1 GB today), Stage 1's measured app-only change is small (−17 MB working-set sum, −93,548,672 exe bytes, ~9× faster to window): most of the remaining footprint is Docker and the model, which later stages address. No HTTP backend was ported in Stage 1, so Stage 0 replays alone cannot prove desktop parity — the 29-step proof above is the parity evidence. RC3 and Tauri exclude each other only because both bind port 4321 exclusively; if either ever moves off that port, the shared attendance store needs a real file lock.
+
+### Not yet exercised (manual checks before testers)
+
+These need a human and were not run by automation:
+
+- (a) a launch on the real default profile (no `NEXUS_USER_DATA`), shared with RC3, after backing up `%APPDATA%\nexus-ai-desktop\attendance`;
+- (b) a real Google sign-in through Chrome, including the no-Chrome default-browser fallback;
+- (c) one Save As download from the Build view (the Save As dialog runs inside WebView2's DownloadStarting handler; if it misbehaves, move to a deferral design).
 
 ### Deviations
 
@@ -104,5 +112,5 @@ Stage 1 replaces only the desktop shell. The seven backend containers, Docker De
 
 - `cargo build --release --locked`: pass (exe 18,152,448 bytes). `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`: pass. `cargo test --locked`: 152 passed, 1 ignored (real-Docker verifier; run separately with `--include-ignored`: pass).
 - `npm --prefix desktop test`: pass (45/45 + 8 + 9 + 11 of 12 with 1 skipped + 20).
-- `node --test "rust/stage0/*.test.mjs"`: 28/28. `node --test frontend/scripts/tauri-proof.test.mjs`: 4/4. `pwsh rust/stage1/measure.test.ps1`: ALL PASS.
+- `node --test "rust/stage0/*.test.mjs"`: 28/28. `node --test frontend/scripts/tauri-proof.test.mjs`: 5/5. `pwsh rust/stage1/measure.test.ps1`: ALL PASS.
 - `node frontend/scripts/smoke-tauri.mjs`: 53/53 (one post-reboot flake at the fake-Chrome launch preceded it, while Docker was down).

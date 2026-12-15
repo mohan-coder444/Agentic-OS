@@ -242,14 +242,33 @@ pub fn open_sign_in_browser(
 /// external-link handling, which is synchronous here too.
 #[cfg(windows)]
 pub fn open_external(url: &str) -> Result<(), LaunchError> {
+    use windows_sys::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    };
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    // ShellExecute documents COM initialization as a precondition. This runs
+    // on tokio workers (sign-in fallback) as well as the UI thread, where
+    // WebView2 has already initialized COM.
+    // SAFETY: a null reserved pointer is documented for CoInitializeEx.
+    // S_OK (0) or S_FALSE (1) mean this call initialized COM here, so it is
+    // uninitialized below; RPC_E_CHANGED_MODE (0x80010106) means COM was
+    // already initialized in another mode on this thread, so proceed without
+    // uninitializing.
+    let com_init = unsafe {
+        CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        )
+    };
+    let com_owned_here = com_init == 0 || com_init == 1;
     let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
     let verb = wide("open");
     let file = wide(url);
-    // SAFETY: both strings are NUL-terminated UTF-16 buffers that live until
-    // the call returns; the other pointers are documented as optional. A
-    // return value above 32 means the shell accepted the request.
+    // SAFETY: COM is initialized on this thread (above, or by WebView2);
+    // both strings are NUL-terminated UTF-16 buffers that live until the
+    // call returns; the other pointers are documented as optional. A return
+    // value above 32 means the shell accepted the request.
     let result = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
@@ -260,6 +279,11 @@ pub fn open_external(url: &str) -> Result<(), LaunchError> {
             SW_SHOWNORMAL,
         )
     };
+    // SAFETY: only uninitializes when this call's CoInitializeEx succeeded
+    // (S_OK/S_FALSE), balancing that initialization.
+    if com_owned_here {
+        unsafe { CoUninitialize() };
+    }
     if result as isize > 32 {
         Ok(())
     } else {

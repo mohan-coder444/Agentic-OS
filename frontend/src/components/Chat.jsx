@@ -24,6 +24,15 @@ import {
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { setBuilds, removeBuild, setActiveBuildId } from "../slices/builderSlice";
+import {
+  destroyedSelectionFor,
+  isEphemeralBuildId,
+  planRefreshRestore,
+  readBuildFocus,
+  readSelectedBuildId,
+  writeBuildFocus,
+  writeSelectedBuildId,
+} from "../websiteBuild";
 import CodePreview from "./CodePreview";
 import ArtifactPanel from "./ArtifactPanel";
 import LoadingAnimation from "./LoadingAnimation";
@@ -76,6 +85,23 @@ function shortModel(name) {
   return (name || "").replace(/^local:/, "");
 }
 
+function browserStorage(kind) {
+  try {
+    if (typeof window === "undefined") return null;
+    return kind === "session" ? window.sessionStorage : window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+function browserOrigin() {
+  try {
+    return typeof window === "undefined" ? "" : window.location.origin;
+  } catch {
+    return "";
+  }
+}
+
 // Agents throw instead of returning an empty answer, so a 200 without text is
 // a contract violation. Surface it as a failure rather than printing a stand-in
 // into an assistant bubble (spec §3.5 removed the "No response" fallback).
@@ -100,8 +126,9 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
   const toast = useToast();
   const confirm = useConfirm();
   const { conversations, activeId, messages, view, errors } = useSelector((s) => s.chat);
-  const { builds, activeBuildId } = useSelector((s) => s.builder);
+  const { builds, buildsById, activeBuildId } = useSelector((s) => s.builder);
   const user = useSelector((s) => s.user.userData);
+  const ownerId = user?._id || null;
 
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
@@ -120,6 +147,11 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
   const textareaRef = useRef(null);
   const threadRef = useRef(null);
   const modelMenuRef = useRef(null);
+  // Until the builds list has loaded and the refresh-restore plan has run,
+  // the persistence effects below must not overwrite the remembered
+  // selection/focus they are about to read. State (not a ref) so the
+  // effects re-run once it settles even if nothing else changed.
+  const [restoreSettled, setRestoreSettled] = useState(false);
 
   const activeMessages = messages[activeId] || [];
   const activeConversation = conversations.find((c) => c._id === activeId);
@@ -205,13 +237,51 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
     loadConversations();
   }, [dispatch]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Load build sessions on mount — same pattern as conversations.
+  // Load build sessions on mount — same pattern as conversations. Once the
+  // list lands, restore this account's last selected website from storage
+  // (id only); the Build view itself reopens only when this tab was on it.
   useEffect(() => {
+    setRestoreSettled(false);
+    const ownerAtLoad = ownerId;
+    const origin = browserOrigin();
     api
       .get("/chat/builds")
-      .then((r) => dispatch(setBuilds(r.data.builds || [])))
-      .catch((e) => console.warn("builds failed to load:", e?.response?.status || e?.message));
-  }, [dispatch]);
+      .then((r) => {
+        const builds = r.data.builds || [];
+        dispatch(setBuilds(builds));
+        if (ownerAtLoad) {
+          const storedId = readSelectedBuildId(browserStorage("local"), ownerAtLoad, origin);
+          const plan = planRefreshRestore({
+            builds,
+            storedId,
+            hadBuildFocus: readBuildFocus(browserStorage("session"), ownerAtLoad, origin),
+          });
+          if (plan.buildId) dispatch(setActiveBuildId(plan.buildId));
+          else if (storedId) writeSelectedBuildId(browserStorage("local"), ownerAtLoad, null, origin);
+          if (plan.view) dispatch(setView(plan.view));
+        }
+        setRestoreSettled(true);
+      })
+      .catch((e) => {
+        setRestoreSettled(true);
+        console.warn("builds failed to load:", e?.response?.status || e?.message);
+      });
+  }, [dispatch, ownerId]);
+
+  // Persist only the selected website's id, per account and origin. Clearing
+  // follows the selection (New build, deletion, an unsaved draft), so a
+  // deleted or abandoned site is never reopened on the next refresh.
+  useEffect(() => {
+    if (!restoreSettled || !ownerId) return;
+    writeSelectedBuildId(browserStorage("local"), ownerId, activeBuildId, browserOrigin());
+  }, [activeBuildId, ownerId, restoreSettled]);
+
+  // Tab-specific focus: remember that this tab was on Build so a refresh
+  // reopens it there instead of hijacking a tab that was in Chats.
+  useEffect(() => {
+    if (!restoreSettled || !ownerId) return;
+    writeBuildFocus(browserStorage("session"), ownerId, view === "build", browserOrigin());
+  }, [view, ownerId, restoreSettled]);
 
   // Load messages when active changes.
   useEffect(() => {
@@ -264,6 +334,37 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
     }
   };
 
+  // Clicking a website always lands in Build — including from Chats, where
+  // the sidebar lists builds below the conversations.
+  const activateBuild = (build) => {
+    dispatch(setActiveBuildId(build._id));
+    dispatch(setView("build"));
+    onSidebarOpenChange?.(false);
+  };
+
+  // New build always starts a separate website. An unsaved generated draft
+  // is never discarded silently: its removal is asked for out loud, because
+  // refresh or account switching would lose it without asking.
+  const handleNewBuild = async () => {
+    const active = activeBuildId ? buildsById[activeBuildId] : null;
+    if (active?._ephemeral || isEphemeralBuildId(activeBuildId)) {
+      const label = active?.title || "this unsaved site";
+      const ok = await confirm({
+        title: "Discard unsaved site?",
+        body: `“${label}” was generated but never saved. Starting a new build discards this unsaved copy permanently — download it first if you need it.`,
+        confirmLabel: "Discard unsaved site",
+        tone: "danger",
+      });
+      if (!ok) return;
+      dispatch(removeBuild(activeBuildId));
+    } else {
+      // Dispatching even when already null bumps the selection epoch, which
+      // invalidates any in-flight generation started from the blank state.
+      dispatch(setActiveBuildId(null));
+    }
+    onSidebarOpenChange?.(false);
+  };
+
   // Optimistic delete: drop from Redux first so the row disappears instantly,
   // then restore by refetching if the server rejects it.
   const handleDeleteConversation = async (event, conversation) => {
@@ -297,19 +398,44 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
   const handleDeleteBuild = async (event, build) => {
     event.stopPropagation();
     event.preventDefault();
-    const label = build.title || "this build";
-    const ok = await confirm({
-      title: "Delete build?",
-      body: `“${label}” and its generated files will be removed permanently.`,
-      confirmLabel: "Delete",
-      tone: "danger",
-    });
+    const label = build.title || "this website";
+    const ephemeral = Boolean(build._ephemeral || buildsById[build._id]?._ephemeral || isEphemeralBuildId(build._id));
+    const ok = await confirm(
+      ephemeral
+        ? {
+            title: "Discard unsaved site?",
+            body: `“${label}” was generated but never saved to your account. Discarding it removes this unsaved copy permanently.`,
+            confirmLabel: "Discard unsaved site",
+            tone: "danger",
+          }
+        : {
+            title: "Delete website?",
+            body: `“${label}” and every version of this website will be removed permanently.`,
+            confirmLabel: "Delete website",
+            tone: "danger",
+          }
+    );
     if (!ok) return;
 
     dispatch(removeBuild(build._id));
+    if (ephemeral) {
+      // Never saved server-side, so there is nothing to DELETE — local
+      // removal is the whole operation.
+      toast.info("Unsaved site discarded", "It was never saved to your account.");
+      return;
+    }
     try {
       await api.delete(`/chat/builds/${build._id}`);
-      toast.success("Build deleted");
+      toast.success("Website deleted");
+      const destroyed = destroyedSelectionFor(build._id);
+      const origin = browserOrigin();
+      if (
+        ownerId &&
+        destroyed &&
+        readSelectedBuildId(browserStorage("local"), ownerId, origin) === destroyed
+      ) {
+        writeSelectedBuildId(browserStorage("local"), ownerId, null, origin);
+      }
     } catch (err) {
       console.error("delete build failed:", err.response?.data || err.message);
       toast.error("Delete failed", err.response?.data?.message || err.message);
@@ -581,10 +707,7 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
           ) : (
             <button
               type="button"
-              onClick={() => {
-                dispatch(setActiveBuildId(null));
-                onSidebarOpenChange?.(false);
-              }}
+              onClick={handleNewBuild}
               className="flex h-[38px] items-center justify-center gap-2 rounded-[10px] bg-brass text-[13px] font-semibold text-brass-ink shadow-[0_1px_0_rgba(255,255,255,.18)_inset,0_8px_18px_-12px_var(--accent)] transition-colors hover:bg-brass-hover active:translate-y-px"
             >
               <HiOutlinePlus className="h-4 w-4" aria-hidden="true" />
@@ -672,12 +795,9 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
                       icon={HiOutlineCodeBracketSquare}
                       title={b.title || "Untitled build"}
                       active={activeBuildId === b._id}
-                      onActivate={() => {
-                        dispatch(setActiveBuildId(b._id));
-                        onSidebarOpenChange?.(false);
-                      }}
+                      onActivate={() => activateBuild(b)}
                       onDelete={(event) => handleDeleteBuild(event, b)}
-                      deleteLabel={`Delete build: ${b.title || "Untitled"}`}
+                      deleteLabel={`${b._ephemeral ? "Discard unsaved site" : "Delete website"}: ${b.title || "Untitled"}`}
                     />
                   ))}
                 </>
@@ -697,12 +817,9 @@ export default function Chat({ sidebarOpen, onSidebarOpenChange, onLogout }) {
                     icon={HiOutlineCodeBracketSquare}
                     title={b.title || "Untitled build"}
                     active={activeBuildId === b._id}
-                    onActivate={() => {
-                      dispatch(setActiveBuildId(b._id));
-                      onSidebarOpenChange?.(false);
-                    }}
+                    onActivate={() => activateBuild(b)}
                     onDelete={(event) => handleDeleteBuild(event, b)}
-                    deleteLabel={`Delete build: ${b.title || "Untitled"}`}
+                    deleteLabel={`${b._ephemeral ? "Discard unsaved site" : "Delete website"}: ${b.title || "Untitled"}`}
                   />
                 ))
               )}

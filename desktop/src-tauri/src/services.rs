@@ -1,6 +1,7 @@
-// Service controls: the project folder setting, the gateway health probe and
-// docker compose. They reproduce RC3's desktop/settings.js, health.js and
-// docker.js, including every code and message the services gate shows.
+// Service controls: the project folder setting, the four-service health
+// probe, the gateway config loader, the service key and docker compose.
+// They reproduce RC3's desktop/settings.js, health.js and docker.js,
+// including every code and message the services gate shows.
 
 use std::ffi::OsString;
 use std::io;
@@ -14,11 +15,22 @@ use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use crate::gateway::{
+    ConfigError, DEFAULT_ORIGINS, Gateway, GatewayConfig, Upstreams, upstream_uri,
+};
+use crate::policy::base64url;
+
 const SETTINGS_FILE: &str = "settings.json";
 const COMPOSE_TIMEOUT: Duration = Duration::from_secs(300);
-const GATEWAY_PORT: u16 = 8005;
+/// The port the in-app gateway listens on.
+pub const GATEWAY_PORT: u16 = 8005;
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
 const HEALTH_TTL: Duration = Duration::from_secs(5);
+
+/// The four services the gate waits for, in the order it names a failure.
+pub const SERVICE_NAMES: [&str; 4] = ["auth", "chat", "agent", "cookbook"];
+const SERVICE_PORTS: [u16; 4] = [8001, 8002, 8003, 8004];
+const REDIS_PORT: u16 = 6379;
 
 /// The result of a service action, as RC3 returned it to the renderer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -99,35 +111,67 @@ pub struct Status {
     pub detail: String,
 }
 
-/// `GET /api` on the gateway, cached briefly so a renderer that asks on
-/// every render does not hammer it.
+/// How the in-app gateway's own listener stands. Until it is listening the
+/// services gate cannot be reachable, whatever the four services say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatewayState {
+    Listening,
+    PortBusy { by_docker_gateway: bool },
+    Failed,
+}
+
+impl GatewayState {
+    /// The gate detail for a gateway that is not listening, or `None` when
+    /// it is: the exact texts the start screen shows.
+    pub fn unavailable_detail(&self) -> Option<String> {
+        match self {
+            GatewayState::Listening => None,
+            GatewayState::PortBusy {
+                by_docker_gateway: true,
+            } => Some(
+                "The old Docker gateway is still running on port 8005. \
+                 Click Start services to replace it."
+                    .into(),
+            ),
+            GatewayState::PortBusy {
+                by_docker_gateway: false,
+            } => Some("Another program is using port 8005.".into()),
+            GatewayState::Failed => Some("The gateway could not start.".into()),
+        }
+    }
+}
+
+/// `GET /api` on each of the four services, cached briefly so a renderer
+/// that asks on every render does not hammer them. The gate is reachable
+/// only when all four answer 200.
 pub struct Health {
-    addr: SocketAddr,
+    addrs: [SocketAddr; 4],
     timeout: Duration,
     ttl: Duration,
     cache: Mutex<Option<(Instant, Status)>>,
 }
 
 impl Health {
-    pub fn gateway() -> Self {
-        Self::new(
-            SocketAddr::from((Ipv4Addr::LOCALHOST, GATEWAY_PORT)),
+    /// The real services: auth, chat, agent and cookbook on loopback.
+    pub fn services() -> Self {
+        Self::new_services(
+            SERVICE_PORTS.map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port))),
             HEALTH_TIMEOUT,
             HEALTH_TTL,
         )
     }
 
-    pub fn new(addr: SocketAddr, timeout: Duration, ttl: Duration) -> Self {
+    pub fn new_services(addrs: [SocketAddr; 4], timeout: Duration, ttl: Duration) -> Self {
         Self {
-            addr,
+            addrs,
             timeout,
             ttl,
             cache: Mutex::new(None),
         }
     }
 
-    pub fn addr(&self) -> SocketAddr {
-        self.addr
+    pub fn addrs(&self) -> [SocketAddr; 4] {
+        self.addrs
     }
 
     pub fn timeout(&self) -> Duration {
@@ -143,32 +187,50 @@ impl Health {
         *self.lock() = None;
     }
 
+    /// The four-service answer, without the gateway-listener state.
     pub async fn status(&self) -> Status {
         if let Some((at, status)) = self.lock().as_ref()
             && at.elapsed() < self.ttl
         {
             return status.clone();
         }
-        let status = match tokio::time::timeout(self.timeout, probe(self.addr)).await {
-            Err(_) => Status {
-                reachable: false,
-                detail: "The gateway did not respond in time.".into(),
-            },
-            Ok(Ok(200)) => Status {
+        let answers = futures_util::future::join_all(self.addrs.iter().map(|addr| async move {
+            matches!(
+                tokio::time::timeout(self.timeout, probe(*addr)).await,
+                Ok(Ok(200))
+            )
+        }))
+        .await;
+        let status = match SERVICE_NAMES
+            .iter()
+            .zip(answers.iter())
+            .find(|(_, up)| !**up)
+            .map(|(name, _)| *name)
+        {
+            None => Status {
                 reachable: true,
                 detail: "Gateway is running.".into(),
             },
-            Ok(Ok(code)) => Status {
+            Some(name) => Status {
                 reachable: false,
-                detail: format!("The gateway answered with HTTP {code}."),
-            },
-            Ok(Err(error)) => Status {
-                reachable: false,
-                detail: format!("The gateway is not reachable ({}).", error_code(&error)),
+                detail: format!("The {name} service is not running."),
             },
         };
         *self.lock() = Some((Instant::now(), status.clone()));
         status
+    }
+
+    /// The gate answer when the in-app gateway's own listener state is
+    /// known: a gateway that is not listening takes priority over the
+    /// services and is not probed at all.
+    pub async fn status_with_gateway_state(&self, state: GatewayState) -> Status {
+        if let Some(detail) = state.unavailable_detail() {
+            return Status {
+                reachable: false,
+                detail,
+            };
+        }
+        self.status().await
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<(Instant, Status)>> {
@@ -208,21 +270,8 @@ async fn probe(addr: SocketAddr) -> io::Result<u16> {
     }
 }
 
-// Node's error.code for the faults a loopback probe meets; the message
-// otherwise, as RC3's `error.code || error.message` gave it.
-fn error_code(error: &io::Error) -> String {
-    let code = match error.kind() {
-        io::ErrorKind::ConnectionRefused => "ECONNREFUSED",
-        io::ErrorKind::ConnectionReset => "ECONNRESET",
-        io::ErrorKind::ConnectionAborted => "ECONNABORTED",
-        io::ErrorKind::AddrNotAvailable => "EADDRNOTAVAIL",
-        io::ErrorKind::HostUnreachable => "EHOSTUNREACH",
-        io::ErrorKind::NetworkUnreachable => "ENETUNREACH",
-        io::ErrorKind::TimedOut => "ETIMEDOUT",
-        _ => return error.to_string(),
-    };
-    code.into()
-}
+// (The single-gateway probe's Node-style error codes are gone with it: the
+// four-service gate names the first service that is not running instead.)
 
 // --- Docker --------------------------------------------------------------
 
@@ -283,23 +332,57 @@ impl Compose {
         match tokio::time::timeout(self.timeout, child.wait_with_output()).await {
             Err(_) => Run::Finished {
                 success: false,
+                stdout: String::new(),
                 stderr: "docker compose timed out after 5 minutes.".into(),
             },
             Ok(Err(error)) => Run::Finished {
                 success: false,
+                stdout: String::new(),
                 stderr: error.to_string(),
             },
             Ok(Ok(output)) => Run::Finished {
                 success: output.status.success(),
+                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
                 stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
             },
         }
+    }
+
+    /// Whether the old Docker gateway container currently holds port 8005.
+    /// Asked once per gateway bind-retry cycle, never on the UI thread:
+    /// `docker ps` is global, so the working folder only has to exist.
+    pub async fn docker_gateway_holds_port(&self) -> bool {
+        let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        matches!(
+            self.run(
+                &here,
+                &[
+                    "ps",
+                    "--filter",
+                    "label=com.docker.compose.service=gateway",
+                    "--filter",
+                    "publish=8005",
+                    "--format",
+                    "{{.Names}}",
+                ],
+            )
+            .await,
+            Run::Finished {
+                success: true,
+                stdout,
+                ..
+            } if !stdout.trim().is_empty()
+        )
     }
 }
 
 enum Run {
     SpawnFailed(io::Error),
-    Finished { success: bool, stderr: String },
+    Finished {
+        success: bool,
+        stdout: String,
+        stderr: String,
+    },
 }
 
 fn classify(run: Run) -> Option<Outcome> {
@@ -354,15 +437,254 @@ fn existing(folder: &Path) -> bool {
     std::fs::metadata(folder).is_ok_and(|m| m.is_dir())
 }
 
-pub async fn start_services(compose: &Compose, folder: Option<&Path>) -> Outcome {
+/// Loads the gateway config from a project folder: `JWT_SECRET` from
+/// `backend/gateway/.env`, the service key (and Redis password) from the
+/// root `.env`, Redis on loopback and the four services at 8001–8004.
+/// Errors name the file and the variable, never a value.
+pub fn load_gateway_config(project_folder: &Path) -> Result<GatewayConfig, ConfigError> {
+    GatewayConfig::from_env_files(
+        &project_folder.join("backend").join("gateway").join(".env"),
+        &project_folder.join(".env"),
+        ("127.0.0.1", REDIS_PORT),
+        Upstreams {
+            auth: upstream_uri("127.0.0.1", 8001),
+            chat: upstream_uri("127.0.0.1", 8002),
+            agent: upstream_uri("127.0.0.1", 8003),
+            cookbook: upstream_uri("127.0.0.1", 8004),
+        },
+        DEFAULT_ORIGINS.iter().map(|s| s.to_string()).collect(),
+    )
+}
+
+/// Whether the gateway key/loader work should be (re)tried now: a failed
+/// config load is cached for the health TTL (per folder) so the renderer
+/// polling `status()` does not hammer the disk.
+pub struct GatewayConfigurer {
+    ttl: Duration,
+    last_attempt: Mutex<Option<(Instant, PathBuf)>>,
+}
+
+impl GatewayConfigurer {
+    pub fn new() -> Self {
+        Self::with_ttl(HEALTH_TTL)
+    }
+
+    pub fn with_ttl(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            last_attempt: Mutex::new(None),
+        }
+    }
+
+    /// When a folder is set and the gateway is unconfigured, load its
+    /// config — at most once per TTL per folder, successful or not.
+    pub fn try_configure(&self, gateway: &Gateway, folder: Option<&Path>) {
+        let Some(folder) = folder else { return };
+        if gateway.is_configured() {
+            return;
+        }
+        {
+            let mut last = self
+                .last_attempt
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((at, path)) = last.as_ref()
+                && path == folder
+                && at.elapsed() < self.ttl
+            {
+                return;
+            }
+            *last = Some((Instant::now(), folder.to_path_buf()));
+        }
+        if let Ok(config) = load_gateway_config(folder) {
+            gateway.configure(config);
+        }
+    }
+
+    /// Forget the cached attempt: the next `status()` may retry at once.
+    pub fn invalidate(&self) {
+        *self
+            .last_attempt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
+impl Default for GatewayConfigurer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// What `ensure_service_key` did. The key value itself is never returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyOutcome {
+    Created,
+    Present,
+}
+
+fn new_service_key() -> io::Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)
+        .map_err(|_| io::Error::other("the random source is unavailable"))?;
+    Ok(base64url(&bytes))
+}
+
+/// Writes `bytes` to `path` atomically: a temp file in the same folder,
+/// renamed over the target, so a crash cannot leave a half-written `.env`.
+fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
+
+    let dir = path.parent().unwrap_or_else(|| Path::new(""));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| ".env".to_string());
+    let mut last_error = None;
+    for _ in 0..4 {
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random)
+            .map_err(|_| io::Error::other("the random source is unavailable"))?;
+        let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let tmp = dir.join(format!(".{name}.tmp-{}-{suffix}", std::process::id()));
+        let written = (|| -> io::Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            file.write_all(bytes)?;
+            file.flush()
+        })();
+        match written {
+            Ok(()) => match std::fs::rename(&tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(error);
+                }
+            },
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                last_error = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| io::Error::other("could not create a temporary file")))
+}
+
+/// Makes sure the root `.env` carries a non-empty `NEXUS_SERVICE_KEY`
+/// (32 random bytes, base64url without padding), with the same rules as
+/// `scripts/ensure-service-key.mjs`: a present line is left alone, an empty
+/// one is filled in place, a missing one is appended on its own line with
+/// the file's line ending, and a missing file is created. Every other byte
+/// is unchanged. The value is never logged or returned.
+pub fn ensure_service_key(root_env: &Path) -> io::Result<KeyOutcome> {
+    const PREFIX: &[u8] = b"NEXUS_SERVICE_KEY=";
+    let content = match std::fs::read(root_env) {
+        Ok(content) => content,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    let eol: &[u8] = if content.windows(2).any(|w| w == b"\r\n") {
+        b"\r\n"
+    } else {
+        b"\n"
+    };
+
+    let mut start = 0usize;
+    loop {
+        let newline = content[start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|offset| start + offset);
+        let mut end = newline.unwrap_or(content.len());
+        if newline.is_some() && end > start && content[end - 1] == b'\r' {
+            end -= 1; // the CR of a CRLF terminator stays with the terminator
+        }
+        if let Some(value) = content[start..end].strip_prefix(PREFIX) {
+            if value.iter().any(|b| !b.is_ascii_whitespace()) {
+                return Ok(KeyOutcome::Present);
+            }
+            let mut out = Vec::with_capacity(content.len() + 48);
+            out.extend_from_slice(&content[..start]);
+            out.extend_from_slice(PREFIX);
+            out.extend_from_slice(new_service_key()?.as_bytes());
+            out.extend_from_slice(&content[end..]);
+            write_atomically(root_env, &out)?;
+            return Ok(KeyOutcome::Created);
+        }
+        match newline {
+            Some(at) => start = at + 1,
+            None => break,
+        }
+    }
+
+    let mut out = content;
+    if !out.is_empty() && !out.ends_with(b"\n") {
+        out.extend_from_slice(eol);
+    }
+    out.extend_from_slice(PREFIX);
+    out.extend_from_slice(new_service_key()?.as_bytes());
+    out.extend_from_slice(eol);
+    write_atomically(root_env, &out)?;
+    Ok(KeyOutcome::Created)
+}
+
+// `compose rm -sf gateway` may fail simply because no such service or
+// container exists (nothing to retire); only that failure is ignored.
+fn is_no_such_service(run: &Run) -> bool {
+    let Run::Finished {
+        success: false,
+        stderr,
+        ..
+    } = run
+    else {
+        return false;
+    };
+    let lower = stderr.to_lowercase();
+    lower.contains("no such service")
+        || lower.contains("no such container")
+        || (lower.contains("does not exist")
+            && (lower.contains("service") || lower.contains("container")))
+        || (lower.contains("doesn't exist")
+            && (lower.contains("service") || lower.contains("container")))
+}
+
+pub async fn start_services(
+    compose: &Compose,
+    folder: Option<&Path>,
+    gateway: &Gateway,
+) -> Outcome {
     let Some(folder) = folder else {
         return start_without_folder();
     };
     if !existing(folder) {
         return folder_missing();
     }
-    classify(compose.run(folder, &["compose", "up", "-d"]).await)
-        .unwrap_or_else(|| Outcome::succeeded("started", "Nexus AI services are starting."))
+    // The services refuse every keyed route without this key, so it must
+    // exist before compose reads the folder's `.env`.
+    if ensure_service_key(&folder.join(".env")).is_err() {
+        return Outcome::failed(
+            "compose-failed",
+            "Could not prepare the service key in the project's .env file.",
+        );
+    }
+    // Retire the old Node gateway container: the app now serves 8005 itself.
+    let retire = compose
+        .run(folder, &["compose", "rm", "-sf", "gateway"])
+        .await;
+    let ignored = is_no_such_service(&retire);
+    if !ignored && let Some(outcome) = classify(retire) {
+        return outcome;
+    }
+    if let Some(outcome) = classify(compose.run(folder, &["compose", "up", "-d"]).await) {
+        return outcome;
+    }
+    match load_gateway_config(folder) {
+        Ok(config) => gateway.configure(config),
+        Err(error) => return Outcome::failed("compose-failed", error.to_string()),
+    }
+    Outcome::succeeded("started", "Nexus AI services are starting.")
 }
 
 pub async fn stop_services(compose: &Compose, folder: Option<&Path>) -> Outcome {

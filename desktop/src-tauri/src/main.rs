@@ -1,10 +1,14 @@
 // Nexus AI desktop: the Tauri shell.
 //
-// Both loopback listeners are bound before any window exists, so a failed
-// bind never shows a window that could load another program's page.
+// The UI server is bound before any window exists, so a failed bind never
+// shows a window that could load another program's page. The gateway on
+// port 8005 is bound later, in the background (window.rs): the old Docker
+// gateway may still hold that port, and the window must still open — the
+// listener retries until Start services retires that container.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use nexus_desktop::gateway::Gateway;
 use nexus_desktop::server::{Assets, Callback, DEFAULT_PORT, serve};
 use nexus_desktop::signin::SignIn;
 
@@ -28,5 +32,8 @@ fn main() {
             window::fail(&format!("{cause}\n\n{error}"));
         }
     };
-    window::run(tauri::generate_context!(), server, sign_in);
+    // Unconfigured at first: `/api` answers and everything else is 503
+    // until a project folder's config is loaded (start/status).
+    let gateway = Gateway::new();
+    window::run(tauri::generate_context!(), server, sign_in, gateway);
 }

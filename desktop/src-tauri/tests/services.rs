@@ -1,16 +1,19 @@
-// Service controls: settings, gateway health and docker compose.
+// Service controls: settings, the four-service health probe, the service
+// key, the gateway config loader and docker compose.
 //
 // Docker is never run here. Each case points the runner at a fake docker
 // (tests/fake_docker.rs, built as an example) that records its arguments and
 // working folder and then behaves as the case asks, or at a path that does
-// not exist.
+// not exist. Health probes run against stub loopback services.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use nexus_desktop::gateway::Gateway;
 use nexus_desktop::services::{
-    Compose, Health, Outcome, Settings, start_services, start_without_folder, stop_services,
+    Compose, GatewayConfigurer, GatewayState, Health, KeyOutcome, Outcome, Settings,
+    ensure_service_key, load_gateway_config, start_services, start_without_folder, stop_services,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -47,18 +50,35 @@ struct Fake {
 }
 
 fn fake(name: &str, behavior: &str, timeout: Duration) -> Fake {
-    let dir = temp_dir(&format!("fake-{name}"));
-    let log = dir.join("calls.log");
-    Fake {
-        compose: Compose::with_binary(fake_docker(), timeout)
-            .env("NEXUS_FAKE_DOCKER", behavior)
-            .env("NEXUS_FAKE_DOCKER_LOG", &log),
-        log,
-    }
+    fake_with_env(name, behavior, timeout, &[])
 }
 
-fn calls(log: &Path) -> String {
-    std::fs::read_to_string(log).unwrap_or_default()
+fn fake_with_env(name: &str, behavior: &str, timeout: Duration, extra: &[(&str, &str)]) -> Fake {
+    let dir = temp_dir(&format!("fake-{name}"));
+    let log = dir.join("calls.log");
+    let mut compose = Compose::with_binary(fake_docker(), timeout)
+        .env("NEXUS_FAKE_DOCKER", behavior)
+        .env("NEXUS_FAKE_DOCKER_LOG", &log);
+    for (key, value) in extra {
+        compose = compose.env(*key, *value);
+    }
+    Fake { compose, log }
+}
+
+fn calls(log: &Path) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(ToString::to_string)
+        .collect()
+}
+
+// A project folder whose gateway env file carries a synthetic JWT secret, so
+// loading the gateway config after a successful start can succeed.
+fn write_gateway_env(project: &Path) {
+    let gateway_dir = project.join("backend").join("gateway");
+    std::fs::create_dir_all(&gateway_dir).unwrap();
+    std::fs::write(gateway_dir.join(".env"), "JWT_SECRET=test-jwt-secret\n").unwrap();
 }
 
 const LONG: Duration = Duration::from_secs(30);
@@ -79,7 +99,8 @@ fn compose_timeout_is_five_minutes_by_default() {
 #[tokio::test]
 async fn no_folder_never_spawns() {
     let f = fake("none", "ok", LONG);
-    let start = start_services(&f.compose, None).await;
+    let gateway = Gateway::new();
+    let start = start_services(&f.compose, None, &gateway).await;
     assert_eq!(
         start,
         Outcome::failed(
@@ -92,15 +113,16 @@ async fn no_folder_never_spawns() {
         stop,
         Outcome::failed("no-project-folder", "No project folder is configured.")
     );
-    assert_eq!(calls(&f.log), "");
+    assert_eq!(calls(&f.log), Vec::<String>::new());
 }
 
 #[tokio::test]
 async fn a_missing_folder_is_not_a_missing_binary() {
     let f = fake("gone", "ok", LONG);
+    let gateway = Gateway::new();
     let gone = temp_dir("gone").join("moved away");
     for outcome in [
-        start_services(&f.compose, Some(&gone)).await,
+        start_services(&f.compose, Some(&gone), &gateway).await,
         stop_services(&f.compose, Some(&gone)).await,
     ] {
         assert_eq!(
@@ -115,18 +137,19 @@ async fn a_missing_folder_is_not_a_missing_binary() {
     let file = temp_dir("file").join("docker-compose.yml");
     std::fs::write(&file, "services: {}\n").unwrap();
     assert_eq!(
-        start_services(&f.compose, Some(&file)).await.code,
+        start_services(&f.compose, Some(&file), &gateway).await.code,
         "project-folder-missing"
     );
-    assert_eq!(calls(&f.log), "");
+    assert_eq!(calls(&f.log), Vec::<String>::new());
 }
 
 #[tokio::test]
 async fn a_missing_binary_is_reported() {
     let compose = Compose::with_binary(temp_dir("nobin").join("docker.exe"), LONG);
     let project = temp_dir("nobin-project");
+    let gateway = Gateway::new();
     assert_eq!(
-        start_services(&compose, Some(&project)).await,
+        start_services(&compose, Some(&project), &gateway).await,
         Outcome::failed(
             "docker-missing",
             "Docker Desktop is not installed on this machine."
@@ -139,20 +162,25 @@ async fn success_runs_the_fixed_commands_in_the_folder() {
     let f = fake("ok", "ok", LONG);
     let project = temp_dir("with spaces").join("Nexus AI project");
     std::fs::create_dir_all(&project).unwrap();
+    write_gateway_env(&project);
+    let gateway = Gateway::new();
 
     assert_eq!(
-        start_services(&f.compose, Some(&project)).await,
+        start_services(&f.compose, Some(&project), &gateway).await,
         Outcome::succeeded("started", "Nexus AI services are starting.")
     );
+    assert!(gateway.is_configured(), "start loads the gateway config");
     assert_eq!(
         stop_services(&f.compose, Some(&project)).await,
         Outcome::succeeded("stopped", "Nexus AI services stopped.")
     );
     let canonical = std::fs::canonicalize(&project).unwrap();
     let log = calls(&f.log);
-    let lines: Vec<&str> = log.lines().collect();
-    assert_eq!(lines.len(), 2, "{log}");
-    for (line, args) in lines.iter().zip(["compose|up|-d", "compose|stop"]) {
+    assert_eq!(log.len(), 3, "{log:?}");
+    for (line, args) in log
+        .iter()
+        .zip(["compose|rm|-sf|gateway", "compose|up|-d", "compose|stop"])
+    {
         let (cwd, got) = line.split_once('\t').unwrap();
         assert_eq!(got, args);
         assert_eq!(
@@ -164,16 +192,20 @@ async fn success_runs_the_fixed_commands_in_the_folder() {
 }
 
 #[tokio::test]
-async fn a_stopped_daemon_is_reported() {
+async fn a_stopped_daemon_is_reported_and_up_never_runs() {
     let f = fake("daemon", "daemon-down", LONG);
     let project = temp_dir("daemon-project");
+    let gateway = Gateway::new();
     assert_eq!(
-        start_services(&f.compose, Some(&project)).await,
+        start_services(&f.compose, Some(&project), &gateway).await,
         Outcome::failed(
             "docker-not-running",
             "Docker Desktop is not running. Start it and try again."
         )
     );
+    let log = calls(&f.log);
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].ends_with("compose|rm|-sf|gateway"), "{log:?}");
 }
 
 #[tokio::test]
@@ -188,8 +220,9 @@ async fn compose_failure_carries_trimmed_stderr() {
         )
     );
     let f = fake("silent", "fail-silent", LONG);
+    let gateway = Gateway::new();
     assert_eq!(
-        start_services(&f.compose, Some(&project)).await,
+        start_services(&f.compose, Some(&project), &gateway).await,
         Outcome::failed("compose-failed", "docker compose failed.")
     );
 }
@@ -198,8 +231,9 @@ async fn compose_failure_carries_trimmed_stderr() {
 async fn a_hung_compose_times_out_and_is_killed() {
     let f = fake("hang", "hang", Duration::from_millis(700));
     let project = temp_dir("hang-project");
+    let gateway = Gateway::new();
     let started = std::time::Instant::now();
-    let outcome = start_services(&f.compose, Some(&project)).await;
+    let outcome = start_services(&f.compose, Some(&project), &gateway).await;
     assert!(started.elapsed() < Duration::from_secs(10));
     assert_eq!(
         outcome,
@@ -210,7 +244,116 @@ async fn a_hung_compose_times_out_and_is_killed() {
     );
     // The fake writes "done" if it is left to finish its sleep.
     tokio::time::sleep(Duration::from_secs(3)).await;
-    assert!(!calls(&f.log).contains("done"), "the child was killed");
+    assert!(
+        !calls(&f.log).iter().any(|line| line == "done"),
+        "the child was killed"
+    );
+}
+
+#[tokio::test]
+async fn start_services_retires_the_gateway_and_ensures_the_key() {
+    let f = fake("ensure", "ok", LONG);
+    let project = temp_dir("ensure-project");
+    write_gateway_env(&project);
+    let original = "REDIS_PASSWORD=x\n";
+    std::fs::write(project.join(".env"), original).unwrap();
+    let gateway = Gateway::new();
+
+    assert_eq!(
+        start_services(&f.compose, Some(&project), &gateway).await,
+        Outcome::succeeded("started", "Nexus AI services are starting.")
+    );
+    assert!(gateway.is_configured());
+    let log = calls(&f.log);
+    assert_eq!(log.len(), 2, "{log:?}");
+    assert!(log[0].ends_with("compose|rm|-sf|gateway"), "{log:?}");
+    assert!(log[1].ends_with("compose|up|-d"), "{log:?}");
+
+    let after_first = std::fs::read(project.join(".env")).unwrap();
+    let text = String::from_utf8_lossy(&after_first).into_owned();
+    assert!(
+        text.starts_with(original),
+        "the original bytes are unchanged before the key: {text:?}"
+    );
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.starts_with("NEXUS_SERVICE_KEY="))
+            .count(),
+        1,
+        "{text:?}"
+    );
+    assert_valid_key(key_value(&text).expect("a generated key"));
+
+    // A second start finds the key present and leaves the file byte-identical.
+    assert_eq!(
+        start_services(&f.compose, Some(&project), &gateway).await,
+        Outcome::succeeded("started", "Nexus AI services are starting.")
+    );
+    assert_eq!(std::fs::read(project.join(".env")).unwrap(), after_first);
+}
+
+#[tokio::test]
+async fn start_services_ignores_a_missing_gateway_service() {
+    let f = fake("nosuch", "rm-no-service", LONG);
+    let project = temp_dir("nosuch-project");
+    write_gateway_env(&project);
+    let gateway = Gateway::new();
+    assert_eq!(
+        start_services(&f.compose, Some(&project), &gateway).await,
+        Outcome::succeeded("started", "Nexus AI services are starting.")
+    );
+    let log = calls(&f.log);
+    assert_eq!(log.len(), 2, "{log:?}");
+    assert!(log[0].ends_with("compose|rm|-sf|gateway"), "{log:?}");
+    assert!(log[1].ends_with("compose|up|-d"), "{log:?}");
+}
+
+#[tokio::test]
+async fn start_services_does_not_ignore_other_rm_failures() {
+    let f = fake("rmfail", "fail", LONG);
+    let project = temp_dir("rmfail-project");
+    write_gateway_env(&project);
+    let gateway = Gateway::new();
+    assert_eq!(
+        start_services(&f.compose, Some(&project), &gateway).await,
+        Outcome::failed(
+            "compose-failed",
+            "no configuration file provided: not found"
+        )
+    );
+    let log = calls(&f.log);
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].ends_with("compose|rm|-sf|gateway"), "{log:?}");
+}
+
+#[tokio::test]
+async fn start_services_reports_a_key_failure_without_spawning() {
+    let f = fake("keyfail", "ok", LONG);
+    // `.env` is a directory: the key cannot be prepared there.
+    let project = temp_dir("keyfail-project");
+    std::fs::create_dir_all(project.join(".env")).unwrap();
+    let gateway = Gateway::new();
+    assert_eq!(
+        start_services(&f.compose, Some(&project), &gateway).await,
+        Outcome::failed(
+            "compose-failed",
+            "Could not prepare the service key in the project's .env file."
+        )
+    );
+    assert_eq!(calls(&f.log), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn the_docker_gateway_holding_8005_is_detected_through_compose() {
+    let held = fake_with_env(
+        "psheld",
+        "ok",
+        LONG,
+        &[("NEXUS_FAKE_DOCKER_PS", "nexus-gateway-1")],
+    );
+    assert!(held.compose.docker_gateway_holds_port().await);
+    let free = fake_with_env("psfree", "ok", LONG, &[("NEXUS_FAKE_DOCKER_PS", "")]);
+    assert!(!free.compose.docker_gateway_holds_port().await);
 }
 
 // --- Settings ------------------------------------------------------------
@@ -256,17 +399,202 @@ fn settings_write_the_rc3_shape() {
         text,
         "{\n  \"projectFolder\": \"C:\\\\Users\\\\me\\\\Nexus AI\"\n}"
     );
-    assert_eq!(
-        settings.project_folder(),
-        Some(PathBuf::from("C:\\Users\\me\\Nexus AI"))
+}
+
+// --- Service key ---------------------------------------------------------
+
+fn key_value(content: &str) -> Option<&str> {
+    content
+        .lines()
+        .find_map(|line| line.strip_prefix("NEXUS_SERVICE_KEY="))
+}
+
+fn assert_valid_key(value: &str) {
+    assert_eq!(value.len(), 43, "32 bytes base64url without padding");
+    assert!(
+        value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "base64url alphabet: {value}"
     );
+}
+
+#[test]
+fn ensure_key_creates_a_missing_file() {
+    let file = temp_dir("key-missing").join(".env");
+    assert_eq!(ensure_service_key(&file).unwrap(), KeyOutcome::Created);
+    let content = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(
+        content.lines().count(),
+        1,
+        "one line, nothing else: {content:?}"
+    );
+    assert_valid_key(key_value(&content).expect("a generated key"));
+    assert!(content.ends_with('\n'));
+}
+
+#[test]
+fn ensure_key_reports_present_and_leaves_the_file_unchanged() {
+    let file = temp_dir("key-present").join(".env");
+    std::fs::write(&file, "REDIS_PASSWORD=x\n").unwrap();
+    assert_eq!(ensure_service_key(&file).unwrap(), KeyOutcome::Created);
+    let after_first = std::fs::read(&file).unwrap();
+    assert_eq!(ensure_service_key(&file).unwrap(), KeyOutcome::Present);
+    assert_eq!(std::fs::read(&file).unwrap(), after_first);
+}
+
+#[test]
+fn ensure_key_keeps_an_existing_key() {
+    let content = format!("OTHER=1\nNEXUS_SERVICE_KEY={}\n", "A".repeat(43));
+    let file = temp_dir("key-kept").join(".env");
+    std::fs::write(&file, &content).unwrap();
+    assert_eq!(ensure_service_key(&file).unwrap(), KeyOutcome::Present);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), content);
+}
+
+#[test]
+fn ensure_key_fills_an_empty_line_in_place() {
+    let file = temp_dir("key-empty").join(".env");
+    std::fs::write(&file, "OTHER=1\nNEXUS_SERVICE_KEY=\nTAIL=2\n").unwrap();
+    assert_eq!(ensure_service_key(&file).unwrap(), KeyOutcome::Created);
+    let content = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(
+        content
+            .lines()
+            .filter(|line| line.starts_with("NEXUS_SERVICE_KEY="))
+            .count(),
+        1
+    );
+    assert_valid_key(key_value(&content).expect("a generated key"));
+    assert!(content.contains("OTHER=1"));
+    assert!(content.contains("TAIL=2"));
+}
+
+#[test]
+fn ensure_key_preserves_crlf_and_lf() {
+    let crlf = temp_dir("key-crlf").join(".env");
+    std::fs::write(&crlf, "A=1\r\nB=2\r\n").unwrap();
+    assert_eq!(ensure_service_key(&crlf).unwrap(), KeyOutcome::Created);
+    let content = std::fs::read_to_string(&crlf).unwrap();
+    assert_valid_key(key_value(&content).expect("a generated key"));
+    assert!(content.contains("\r\n"));
+    assert!(
+        !content.replace("\r\n", "").contains('\n'),
+        "bare LF introduced: {content:?}"
+    );
+
+    let lf = temp_dir("key-lf").join(".env");
+    std::fs::write(&lf, "A=1\n").unwrap();
+    assert_eq!(ensure_service_key(&lf).unwrap(), KeyOutcome::Created);
+    let content = std::fs::read_to_string(&lf).unwrap();
+    assert_valid_key(key_value(&content).expect("a generated key"));
+    assert!(!content.contains('\r'), "CR introduced: {content:?}");
+}
+
+#[test]
+fn ensure_key_adds_own_line_without_a_trailing_newline() {
+    let file = temp_dir("key-notrail").join(".env");
+    std::fs::write(&file, "A=1").unwrap();
+    assert_eq!(ensure_service_key(&file).unwrap(), KeyOutcome::Created);
+    let content = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        content.starts_with("A=1\n"),
+        "key on its own line: {content:?}"
+    );
+    assert_valid_key(key_value(&content).expect("a generated key"));
+}
+
+// --- Gateway config loader ----------------------------------------------
+
+#[test]
+fn load_gateway_config_reads_both_env_files() {
+    let project = temp_dir("cfg-ok");
+    write_gateway_env(&project);
+    std::fs::write(
+        project.join(".env"),
+        "REDIS_PASSWORD=redis-test-value\nNEXUS_SERVICE_KEY=key-test-value\n",
+    )
+    .unwrap();
+    let config = load_gateway_config(&project).unwrap();
+    assert_eq!(config.jwt_secret.as_str(), "test-jwt-secret");
+    assert_eq!(config.service_key.as_str(), "key-test-value");
+    assert_eq!(config.redis.host, "127.0.0.1");
+    assert_eq!(config.redis.port, 6379);
+    assert_eq!(
+        config.redis.password.as_ref().map(|p| p.as_str()),
+        Some("redis-test-value")
+    );
+    assert_eq!(config.upstreams.auth.to_string(), "http://127.0.0.1:8001/");
+    assert_eq!(config.upstreams.chat.to_string(), "http://127.0.0.1:8002/");
+    assert_eq!(config.upstreams.agent.to_string(), "http://127.0.0.1:8003/");
+    assert_eq!(
+        config.upstreams.cookbook.to_string(),
+        "http://127.0.0.1:8004/"
+    );
+    assert_eq!(
+        config.allowed_origins,
+        ["http://localhost:5173", "http://localhost:4321"]
+    );
+}
+
+#[test]
+fn load_gateway_config_names_a_missing_gateway_file() {
+    let project = temp_dir("cfg-nogateway");
+    std::fs::write(project.join(".env"), "NEXUS_SERVICE_KEY=key-test-value\n").unwrap();
+    let error = load_gateway_config(&project).unwrap_err();
+    let message = error.to_string();
+    let expected = project
+        .join("backend")
+        .join("gateway")
+        .join(".env")
+        .display()
+        .to_string();
+    assert!(message.contains(&expected), "names the file: {message}");
+    assert!(
+        !message.contains("key-test-value"),
+        "never a value: {message}"
+    );
+}
+
+#[test]
+fn load_gateway_config_names_a_missing_service_key() {
+    let project = temp_dir("cfg-nokey");
+    write_gateway_env(&project);
+    std::fs::write(project.join(".env"), "REDIS_PASSWORD=redis-test-value\n").unwrap();
+    let error = load_gateway_config(&project).unwrap_err();
+    let message = error.to_string();
+    assert!(message.contains("NEXUS_SERVICE_KEY"), "{message}");
+    let root = project.join(".env").display().to_string();
+    assert!(message.contains(&root), "names the file: {message}");
+    assert!(
+        !message.contains("test-jwt-secret"),
+        "never a value: {message}"
+    );
+}
+
+#[test]
+fn the_configurer_caches_a_failed_attempt_for_its_ttl() {
+    let project = temp_dir("cfg-throttle");
+    let loader = GatewayConfigurer::with_ttl(Duration::from_secs(60));
+    let gateway = Gateway::new();
+    loader.try_configure(&gateway, Some(&project));
+    assert!(!gateway.is_configured());
+
+    write_gateway_env(&project);
+    std::fs::write(project.join(".env"), "NEXUS_SERVICE_KEY=key-test-value\n").unwrap();
+    loader.try_configure(&gateway, Some(&project));
+    assert!(!gateway.is_configured(), "the failed attempt is cached");
+
+    loader.invalidate();
+    loader.try_configure(&gateway, Some(&project));
+    assert!(gateway.is_configured());
 }
 
 // --- Health --------------------------------------------------------------
 
 // A one-route HTTP server that answers every request with `status` and
 // counts the requests it saw.
-async fn gateway(
+async fn stub_service(
     status: u16,
     delay: Duration,
 ) -> (SocketAddr, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
@@ -297,63 +625,136 @@ async fn gateway(
     (addr, hits)
 }
 
+async fn four_services() -> (
+    [SocketAddr; 4],
+    [std::sync::Arc<std::sync::atomic::AtomicUsize>; 4],
+) {
+    let mut addrs = Vec::new();
+    let mut hits = Vec::new();
+    for _ in 0..4 {
+        let (addr, counter) = stub_service(200, Duration::ZERO).await;
+        addrs.push(addr);
+        hits.push(counter);
+    }
+    (addrs.try_into().unwrap(), hits.try_into().unwrap())
+}
+
+// An address nobody is listening on (bound to learn a free port, then closed).
+fn closed_port() -> SocketAddr {
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.local_addr().unwrap()
+}
+
+fn hit_counts(hits: &[std::sync::Arc<std::sync::atomic::AtomicUsize>; 4]) -> Vec<usize> {
+    hits.iter()
+        .map(|h| h.load(std::sync::atomic::Ordering::SeqCst))
+        .collect()
+}
+
 #[tokio::test]
-async fn health_reports_the_gateway() {
-    let (addr, hits) = gateway(200, Duration::ZERO).await;
-    let health = Health::new(addr, Duration::from_secs(3), Duration::from_secs(5));
+async fn health_reports_running_only_when_all_four_answer() {
+    let (addrs, hits) = four_services().await;
+    let health = Health::new_services(addrs, Duration::from_secs(3), Duration::from_secs(5));
     let status = health.status().await;
     assert!(status.reachable);
     assert_eq!(status.detail, "Gateway is running.");
-    // Cached for five seconds.
+    // Cached for five seconds: the second call probes nothing.
     let _ = health.status().await;
-    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(hit_counts(&hits), [1, 1, 1, 1]);
     // Invalidated after a successful service change.
     health.invalidate();
     let _ = health.status().await;
-    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(hit_counts(&hits), [2, 2, 2, 2]);
 }
 
 #[tokio::test]
-async fn health_reports_a_bad_status() {
-    let (addr, _) = gateway(503, Duration::ZERO).await;
-    let health = Health::new(addr, Duration::from_secs(3), Duration::from_secs(5));
+async fn health_names_chat_when_chat_is_down() {
+    let (mut addrs, _) = four_services().await;
+    addrs[1] = closed_port();
+    let health = Health::new_services(addrs, Duration::from_secs(3), Duration::from_secs(5));
     let status = health.status().await;
     assert!(!status.reachable);
-    assert_eq!(status.detail, "The gateway answered with HTTP 503.");
+    assert_eq!(status.detail, "The chat service is not running.");
 }
 
 #[tokio::test]
-async fn health_times_out() {
-    let (addr, _) = gateway(200, Duration::from_secs(5)).await;
-    let health = Health::new(addr, Duration::from_millis(300), Duration::from_secs(5));
+async fn health_names_auth_first_when_auth_and_cookbook_are_down() {
+    let (mut addrs, _) = four_services().await;
+    addrs[0] = closed_port();
+    addrs[3] = closed_port();
+    let health = Health::new_services(addrs, Duration::from_secs(3), Duration::from_secs(5));
     let status = health.status().await;
     assert!(!status.reachable);
-    assert_eq!(status.detail, "The gateway did not respond in time.");
+    assert_eq!(status.detail, "The auth service is not running.");
 }
 
 #[tokio::test]
-async fn health_reports_a_refused_connection() {
-    let port = {
-        let l = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        l.local_addr().unwrap().port()
-    };
-    let health = Health::new(
-        SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
-        Duration::from_secs(3),
-        Duration::from_secs(5),
-    );
+async fn health_names_a_service_answering_non_200() {
+    let (mut addrs, _) = four_services().await;
+    let (bad, _) = stub_service(503, Duration::ZERO).await;
+    addrs[3] = bad;
+    let health = Health::new_services(addrs, Duration::from_secs(3), Duration::from_secs(5));
     let status = health.status().await;
+    assert!(!status.reachable);
+    assert_eq!(status.detail, "The cookbook service is not running.");
+}
+
+#[tokio::test]
+async fn health_times_out_naming_the_slow_service() {
+    let (mut addrs, _) = four_services().await;
+    let (slow, _) = stub_service(200, Duration::from_secs(5)).await;
+    addrs[2] = slow;
+    let health = Health::new_services(addrs, Duration::from_millis(300), Duration::from_secs(5));
+    let status = health.status().await;
+    assert!(!status.reachable);
+    assert_eq!(status.detail, "The agent service is not running.");
+}
+
+#[tokio::test]
+async fn gateway_state_takes_priority_over_the_services() {
+    let (addrs, hits) = four_services().await;
+    let health = Health::new_services(addrs, Duration::from_secs(3), Duration::from_secs(5));
+    let status = health
+        .status_with_gateway_state(GatewayState::PortBusy {
+            by_docker_gateway: true,
+        })
+        .await;
     assert!(!status.reachable);
     assert_eq!(
         status.detail,
-        "The gateway is not reachable (ECONNREFUSED)."
+        "The old Docker gateway is still running on port 8005. Click Start services to replace it."
     );
+    assert_eq!(hit_counts(&hits), [0, 0, 0, 0], "not even probed");
+}
+
+#[tokio::test]
+async fn gateway_state_messages_cover_busy_and_failed() {
+    let addrs = [closed_port(), closed_port(), closed_port(), closed_port()];
+    let health = Health::new_services(addrs, Duration::from_secs(3), Duration::from_secs(5));
+    let busy = health
+        .status_with_gateway_state(GatewayState::PortBusy {
+            by_docker_gateway: false,
+        })
+        .await;
+    assert!(!busy.reachable);
+    assert_eq!(busy.detail, "Another program is using port 8005.");
+    let failed = health.status_with_gateway_state(GatewayState::Failed).await;
+    assert!(!failed.reachable);
+    assert_eq!(failed.detail, "The gateway could not start.");
 }
 
 #[test]
 fn health_defaults_match_rc3() {
-    let health = Health::gateway();
-    assert_eq!(health.addr(), SocketAddr::from((Ipv4Addr::LOCALHOST, 8005)));
+    let health = Health::services();
+    assert_eq!(
+        health.addrs(),
+        [
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 8001)),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 8002)),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 8003)),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 8004)),
+        ]
+    );
     assert_eq!(health.timeout(), Duration::from_secs(3));
     assert_eq!(health.ttl(), Duration::from_secs(5));
 }

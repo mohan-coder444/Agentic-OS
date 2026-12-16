@@ -35,7 +35,23 @@ fn main() {
         }
     }
 
+    // `docker ps` (the gateway port-holder check): prints the container name
+    // NEXUS_FAKE_DOCKER_PS carries, or nothing when it is unset or empty.
+    if args.first().map(String::as_str) == Some("ps") {
+        if let Ok(name) = std::env::var("NEXUS_FAKE_DOCKER_PS")
+            && !name.trim().is_empty()
+        {
+            println!("{name}");
+        }
+        return;
+    }
+
     match std::env::var("NEXUS_FAKE_DOCKER").as_deref() {
+        Ok("rm-no-service") if args.iter().any(|arg| arg == "rm") => {
+            eprintln!("no such service: gateway");
+            std::process::exit(1);
+        }
+        Ok("rm-no-service") => println!("Container nexus-gateway  Started"),
         Ok("ok") => println!("Container nexus-gateway  Started"),
         Ok("daemon-down") => {
             eprintln!(

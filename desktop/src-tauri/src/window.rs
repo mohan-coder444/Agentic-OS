@@ -8,6 +8,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,12 +22,16 @@ use nexus_desktop::attendance::edit::{
 };
 use nexus_desktop::attendance::store::{Store, attendance_root};
 use nexus_desktop::attendance::worker::{BoxFut, PinnedWorker};
+use nexus_desktop::gateway::{Gateway, serve_gateway};
 use nexus_desktop::policy::{
     APP_DOCUMENT, APP_ORIGIN, Leases, MAIN, WindowLease, WindowOpen, is_allowed_navigation,
     resolve_window_open, revokes_on_process_failure,
 };
 use nexus_desktop::server::Server;
-use nexus_desktop::services::{Compose, Health, Outcome, Settings, start_services, stop_services};
+use nexus_desktop::services::{
+    Compose, GATEWAY_PORT, GatewayConfigurer, GatewayState, Health, Outcome, Settings,
+    start_services, stop_services,
+};
 use nexus_desktop::signin::SignIn;
 
 const DENIED: &str = "The desktop bridge is not available in this window.";
@@ -39,6 +44,11 @@ pub struct Shell {
     settings: Settings,
     health: Health,
     compose: Compose,
+    gateway: Gateway,
+    gateway_server: Arc<Mutex<Option<Server>>>,
+    gateway_state: Arc<Mutex<GatewayState>>,
+    gateway_stop: Arc<AtomicBool>,
+    gateway_loader: GatewayConfigurer,
     sign_in: SignIn,
     attendance_store: Store,
     attendance_in_flight: Arc<Mutex<HashSet<String>>>,
@@ -66,7 +76,16 @@ async fn nexus_status(
 ) -> Result<Value, String> {
     check(&webview, &shell, &lease)?;
     let folder = shell.settings.project_folder();
-    let health = shell.health.status().await;
+    // A folder set since launch (or fixed since the last attempt) loads the
+    // gateway config here; failed attempts are cached for the health TTL.
+    shell
+        .gateway_loader
+        .try_configure(&shell.gateway, folder.as_deref());
+    let state = *shell
+        .gateway_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let health = shell.health.status_with_gateway_state(state).await;
     Ok(json!({
         "reachable": health.reachable,
         "detail": health.detail,
@@ -82,7 +101,9 @@ async fn nexus_start_services(
 ) -> Result<Outcome, String> {
     check(&webview, &shell, &lease)?;
     let folder = shell.settings.project_folder();
-    let outcome = start_services(&shell.compose, folder.as_deref()).await;
+    let outcome = start_services(&shell.compose, folder.as_deref(), &shell.gateway).await;
+    // Whatever the outcome, the next status() may retry loading the config.
+    shell.gateway_loader.invalidate();
     if outcome.ok {
         shell.health.invalidate();
     }
@@ -286,9 +307,18 @@ fn nexus_sign_in_cancel(
     Ok(json!({ "ok": shell.sign_in.cancel(&held) }))
 }
 
-/// Runs the app until its window closes, then stops the server.
-pub fn run(context: tauri::Context, server: Server, sign_in: SignIn) {
+/// Runs the app until its window closes, then stops both servers. The
+/// gateway (port 8005) is bound in the background by `setup`: a held port
+/// must never stop the window from opening.
+pub fn run(context: tauri::Context, server: Server, sign_in: SignIn, gateway: Gateway) {
     let mut server = Some(server);
+    let gateway_state = Arc::new(Mutex::new(GatewayState::Failed));
+    let gateway_server = Arc::new(Mutex::new(None::<Server>));
+    let gateway_stop = Arc::new(AtomicBool::new(false));
+    let listener_gateway = gateway.clone();
+    let listener_state = gateway_state.clone();
+    let listener_server = gateway_server.clone();
+    let listener_stop = gateway_stop.clone();
     let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             nexus_claim,
@@ -316,11 +346,23 @@ pub fn run(context: tauri::Context, server: Server, sign_in: SignIn) {
                     root
                 }
             };
+            spawn_gateway_listener(
+                listener_gateway,
+                Compose::docker(),
+                listener_state.clone(),
+                listener_server.clone(),
+                listener_stop.clone(),
+            );
             app.manage(Shell {
                 leases: leases.clone(),
                 settings: Settings::new(&profile.settings),
-                health: Health::gateway(),
+                health: Health::services(),
                 compose: Compose::docker(),
+                gateway,
+                gateway_server: listener_server,
+                gateway_state: listener_state,
+                gateway_stop: listener_stop,
+                gateway_loader: GatewayConfigurer::new(),
                 sign_in: sign_in.clone(),
                 attendance_store: Store::new(attendance_root_path),
                 attendance_in_flight: Arc::new(Mutex::new(HashSet::new())),
@@ -338,11 +380,75 @@ pub fn run(context: tauri::Context, server: Server, sign_in: SignIn) {
             fail(&format!("Nexus AI failed to start.\n\n{error}"));
         }
     };
-    app.run(move |_, event| {
-        if let RunEvent::Exit = event
-            && let Some(server) = server.take()
-        {
-            stop(server);
+    app.run(move |app, event| {
+        if let RunEvent::Exit = event {
+            // Stop the bind-retry loop first: left running it would keep
+            // spawning `docker ps` (and hold the runtime) past exit.
+            if let Some(shell) = app.try_state::<Shell>() {
+                shell.gateway_stop.store(true, Ordering::SeqCst);
+            }
+            if let Some(server) = server.take() {
+                stop(server);
+            }
+            if let Some(shell) = app.try_state::<Shell>() {
+                let gateway_server = shell
+                    .gateway_server
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(gateway_server) = gateway_server {
+                    stop(gateway_server);
+                }
+            }
+        }
+    });
+}
+
+/// Binds the gateway on 8005 in the background, retrying every 2 s until it
+/// binds. A port held by the old Docker gateway is not a launch failure:
+/// the state records who holds it (one `docker ps` per retry cycle, off the
+/// UI thread) and `status()` shows the matching detail until Start services
+/// retires that container and a retry binds.
+fn spawn_gateway_listener(
+    gateway: Gateway,
+    compose: Compose,
+    state: Arc<Mutex<GatewayState>>,
+    server_slot: Arc<Mutex<Option<Server>>>,
+    stop: Arc<AtomicBool>,
+) {
+    tauri::async_runtime::spawn(async move {
+        while !stop.load(Ordering::SeqCst) {
+            match serve_gateway(gateway.clone(), GATEWAY_PORT).await {
+                Ok(server) => {
+                    *state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        GatewayState::Listening;
+                    *server_slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(server);
+                    return;
+                }
+                Err(error) => {
+                    let next = if error.kind() == std::io::ErrorKind::AddrInUse {
+                        GatewayState::PortBusy {
+                            by_docker_gateway: compose.docker_gateway_holds_port().await,
+                        }
+                    } else {
+                        GatewayState::Failed
+                    };
+                    *state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+                    // Retry every 2 s, in slices so Exit stops promptly.
+                    for _ in 0..20 {
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            }
         }
     });
 }

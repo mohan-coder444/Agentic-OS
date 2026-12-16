@@ -38,6 +38,10 @@ fn main() {
     // `docker ps` (the gateway port-holder check): prints the container name
     // NEXUS_FAKE_DOCKER_PS carries, or nothing when it is unset or empty.
     if args.first().map(String::as_str) == Some("ps") {
+        // `ps-hang` sleeps, so a caller-side timeout has something to cut.
+        if std::env::var("NEXUS_FAKE_DOCKER").as_deref() == Ok("ps-hang") {
+            std::thread::sleep(Duration::from_secs(5));
+        }
         if let Ok(name) = std::env::var("NEXUS_FAKE_DOCKER_PS")
             && !name.trim().is_empty()
         {

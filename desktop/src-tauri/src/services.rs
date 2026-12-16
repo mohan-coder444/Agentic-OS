@@ -26,6 +26,9 @@ const COMPOSE_TIMEOUT: Duration = Duration::from_secs(300);
 pub const GATEWAY_PORT: u16 = 8005;
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
 const HEALTH_TTL: Duration = Duration::from_secs(5);
+/// Bound for the old-gateway `docker ps` check: long enough for a healthy
+/// daemon to answer, short enough to never stall the bind-retry loop.
+const GATEWAY_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The four services the gate waits for, in the order it names a failure.
 pub const SERVICE_NAMES: [&str; 4] = ["auth", "chat", "agent", "cookbook"];
@@ -115,8 +118,14 @@ pub struct Status {
 /// services gate cannot be reachable, whatever the four services say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GatewayState {
+    /// No bind attempt has finished yet. Transient by construction: the
+    /// first attempt settles it within milliseconds, and it must never be
+    /// reported as a failure merely because it has not run yet.
+    Starting,
     Listening,
-    PortBusy { by_docker_gateway: bool },
+    PortBusy {
+        by_docker_gateway: bool,
+    },
     Failed,
 }
 
@@ -125,6 +134,7 @@ impl GatewayState {
     /// it is: the exact texts the start screen shows.
     pub fn unavailable_detail(&self) -> Option<String> {
         match self {
+            GatewayState::Starting => Some("The gateway is starting.".into()),
             GatewayState::Listening => None,
             GatewayState::PortBusy {
                 by_docker_gateway: true,
@@ -349,13 +359,27 @@ impl Compose {
     }
 
     /// Whether the old Docker gateway container currently holds port 8005.
-    /// Asked once per gateway bind-retry cycle, never on the UI thread:
-    /// `docker ps` is global, so the working folder only has to exist.
+    /// Asked once per gateway bind-retry cycle, never on the UI thread.
     pub async fn docker_gateway_holds_port(&self) -> bool {
-        let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        self.docker_gateway_holds_port_with_timeout(GATEWAY_CHECK_TIMEOUT)
+            .await
+    }
+
+    /// `docker_gateway_holds_port` with an explicit bound, for tests. The
+    /// check gets its own short timeout — never the 300 s compose timeout,
+    /// so a hung docker cannot stall the bind-retry loop — and runs in the
+    /// temp dir, a folder that always exists (`docker ps` with global
+    /// filters does not depend on the working folder). A timeout or any
+    /// error reports not-held.
+    pub async fn docker_gateway_holds_port_with_timeout(&self, timeout: Duration) -> bool {
+        let bounded = Compose {
+            timeout,
+            ..self.clone()
+        };
         matches!(
-            self.run(
-                &here,
+            bounded
+                .run(
+                &std::env::temp_dir(),
                 &[
                     "ps",
                     "--filter",
@@ -535,6 +559,20 @@ fn new_service_key() -> io::Result<String> {
 fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write as _;
 
+    write_atomically_with(path, |file| {
+        file.write_all(bytes)?;
+        file.flush()
+    })
+}
+
+/// `write_atomically` with the writer step injectable, so tests can fail
+/// the write after the temp file exists. Any failure after the temp file
+/// was created must remove it again: it holds a (partial) copy of the
+/// target — secrets included — and must never be left in the folder.
+fn write_atomically_with<F>(path: &Path, write: F) -> io::Result<()>
+where
+    F: FnOnce(&mut std::fs::File) -> io::Result<()>,
+{
     let dir = path.parent().unwrap_or_else(|| Path::new(""));
     let name = path
         .file_name()
@@ -547,26 +585,33 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
             .map_err(|_| io::Error::other("the random source is unavailable"))?;
         let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
         let tmp = dir.join(format!(".{name}.tmp-{}-{suffix}", std::process::id()));
-        let written = (|| -> io::Result<()> {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)?;
-            file.write_all(bytes)?;
-            file.flush()
-        })();
-        match written {
-            Ok(()) => match std::fs::rename(&tmp, path) {
-                Ok(()) => return Ok(()),
-                Err(error) => {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(error);
-                }
-            },
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                // Name collision: we created nothing, so nothing to remove.
                 last_error = Some(error);
+                continue;
             }
             Err(error) => return Err(error),
+        };
+        let written = write(&mut file);
+        drop(file);
+        if let Err(error) = written {
+            // The temp file holds a (partial) copy of the target, secrets
+            // included: it must never outlive a failed write.
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error);
+        }
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(error);
+            }
         }
     }
     Err(last_error.unwrap_or_else(|| io::Error::other("could not create a temporary file")))
@@ -696,4 +741,70 @@ pub async fn stop_services(compose: &Compose, folder: Option<&Path>) -> Outcome 
     }
     classify(compose.run(folder, &["compose", "stop"]).await)
         .unwrap_or_else(|| Outcome::succeeded("stopped", "Nexus AI services stopped."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nexus-fix1-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn temp_leftovers(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp-"))
+            .collect()
+    }
+
+    #[test]
+    fn a_failed_write_removes_the_temp_file_and_keeps_the_target() {
+        let dir = scratch_dir("write-fails");
+        let target = dir.join(".env");
+        let original = b"ORIGINAL=1\nNEXUS_SERVICE_KEY=existing-test-value\n".to_vec();
+        std::fs::write(&target, &original).unwrap();
+
+        let result = write_atomically_with(&target, |file| {
+            file.write_all(b"PARTIAL")?;
+            Err(io::Error::other("injected write failure"))
+        });
+
+        assert!(result.is_err(), "the injected failure is returned");
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            original,
+            "the target stays byte-identical"
+        );
+        assert_eq!(
+            temp_leftovers(&dir),
+            Vec::<String>::new(),
+            "no temp copy of the .env is left behind"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_rename_removes_the_temp_file() {
+        let dir = scratch_dir("rename-fails");
+        // The target is a directory: renaming the temp file over it fails.
+        let target = dir.join("a-directory");
+        std::fs::create_dir_all(&target).unwrap();
+
+        let result = write_atomically_with(&target, |file| {
+            file.write_all(b"contents")?;
+            file.flush()
+        });
+
+        assert!(result.is_err(), "renaming over a directory fails");
+        assert!(target.is_dir(), "the target is untouched");
+        assert_eq!(temp_leftovers(&dir), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

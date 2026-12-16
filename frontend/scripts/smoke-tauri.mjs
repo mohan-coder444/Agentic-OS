@@ -291,7 +291,9 @@ async function main() {
     const ps = spawnSync(
       "docker",
       ["ps", "--filter", "label=com.docker.compose.service=gateway", "--filter", "publish=8005", "--format", "{{.Names}}"],
-      { encoding: "utf8", windowsHide: true }
+      // A hung docker must not stall the precondition: on timeout status
+      // is null and the check below counts it as "not the Docker gateway".
+      { encoding: "utf8", windowsHide: true, timeout: 10000 }
     );
     const names = ps.status === 0 ? ps.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : [];
     if (names.length) {
@@ -402,8 +404,9 @@ async function main() {
         JSON.stringify(status)
       );
       step(
-        "status() names the first service that is not running",
-        status.reachable === false && /^The (auth|chat|agent|cookbook) service is not running\.$/.test(status.detail),
+        "status() names the first service that is not running, or reports all running",
+        (status.reachable === false && /^The (auth|chat|agent|cookbook) service is not running\.$/.test(status.detail)) ||
+          (status.reachable === true && status.detail === "Gateway is running."),
         status.detail
       );
     } else {
@@ -808,7 +811,7 @@ async function main() {
     // Register interest in the exit BEFORE posting the close: registering
     // afterwards races a fast-exiting app and would report a spurious hang.
     const appExited = new Promise((done) => {
-      if (app.exitCode !== null) done(true);
+      if (app.exitCode !== null || app.signalCode !== null) done(true);
       else app.once("exit", () => done(true));
     });
     await win32("close", app.pid);

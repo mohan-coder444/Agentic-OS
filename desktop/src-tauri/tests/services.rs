@@ -758,3 +758,37 @@ fn health_defaults_match_rc3() {
     assert_eq!(health.timeout(), Duration::from_secs(3));
     assert_eq!(health.ttl(), Duration::from_secs(5));
 }
+
+#[tokio::test]
+async fn starting_gateway_state_reports_starting() {
+    let addrs = [closed_port(), closed_port(), closed_port(), closed_port()];
+    let health = Health::new_services(addrs, Duration::from_secs(3), Duration::from_secs(5));
+    let status = health
+        .status_with_gateway_state(GatewayState::Starting)
+        .await;
+    assert!(!status.reachable);
+    assert_eq!(status.detail, "The gateway is starting.");
+}
+
+#[tokio::test]
+async fn the_old_gateway_check_honours_an_injected_short_timeout() {
+    // The fake docker sleeps 5 s on `ps` for this behavior; a 1 s injected
+    // timeout must cut it short and report not-held, well inside 5 s.
+    let slow = fake_with_env(
+        "pshang",
+        "ps-hang",
+        LONG,
+        &[("NEXUS_FAKE_DOCKER_PS", "sim-gateway-1")],
+    );
+    let started = std::time::Instant::now();
+    let held = slow
+        .compose
+        .docker_gateway_holds_port_with_timeout(Duration::from_secs(1))
+        .await;
+    assert!(!held, "a timed-out check reports not held");
+    assert!(
+        started.elapsed() < Duration::from_millis(2500),
+        "returned on the injected timeout, took {:?}",
+        started.elapsed()
+    );
+}

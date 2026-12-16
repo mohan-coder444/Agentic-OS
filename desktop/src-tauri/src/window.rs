@@ -312,7 +312,7 @@ fn nexus_sign_in_cancel(
 /// must never stop the window from opening.
 pub fn run(context: tauri::Context, server: Server, sign_in: SignIn, gateway: Gateway) {
     let mut server = Some(server);
-    let gateway_state = Arc::new(Mutex::new(GatewayState::Failed));
+    let gateway_state = Arc::new(Mutex::new(GatewayState::Starting));
     let gateway_server = Arc::new(Mutex::new(None::<Server>));
     let gateway_stop = Arc::new(AtomicBool::new(false));
     let listener_gateway = gateway.clone();
@@ -404,6 +404,12 @@ pub fn run(context: tauri::Context, server: Server, sign_in: SignIn, gateway: Ga
     });
 }
 
+fn set_gateway_state(state: &Arc<Mutex<GatewayState>>, next: GatewayState) {
+    *state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+}
+
 /// Binds the gateway on 8005 in the background, retrying every 2 s until it
 /// binds. A port held by the old Docker gateway is not a launch failure:
 /// the state records who holds it (one `docker ps` per retry cycle, off the
@@ -430,16 +436,27 @@ fn spawn_gateway_listener(
                     return;
                 }
                 Err(error) => {
-                    let next = if error.kind() == std::io::ErrorKind::AddrInUse {
-                        GatewayState::PortBusy {
-                            by_docker_gateway: compose.docker_gateway_holds_port().await,
+                    if error.kind() == std::io::ErrorKind::AddrInUse {
+                        // Say so at once; the docker check below refines who
+                        // holds it, and status() must not wait on `docker ps`
+                        // (or keep showing the previous state) until it does.
+                        set_gateway_state(
+                            &state,
+                            GatewayState::PortBusy {
+                                by_docker_gateway: false,
+                            },
+                        );
+                        if compose.docker_gateway_holds_port().await {
+                            set_gateway_state(
+                                &state,
+                                GatewayState::PortBusy {
+                                    by_docker_gateway: true,
+                                },
+                            );
                         }
                     } else {
-                        GatewayState::Failed
-                    };
-                    *state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+                        set_gateway_state(&state, GatewayState::Failed);
+                    }
                     // Retry every 2 s, in slices so Exit stops promptly.
                     for _ in 0..20 {
                         if stop.load(Ordering::SeqCst) {

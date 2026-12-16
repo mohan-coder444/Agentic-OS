@@ -42,7 +42,9 @@ the only failure), as it should be.
 Each replay was followed by `node rust/stage0/reset-test-db.mjs`.
 
 The original-gateway result confirms the service key changes no RC3
-behavior: every case except the hardware-bound 103 matched byte-for-byte.
+behavior: every case except the hardware-bound 103 matched under the replay
+comparison (recorded `[..]` wildcards stand in for volatile values; for
+example every gateway response's ETag).
 Attempts 2 and 3 through the Rust gateway are identical in outcome: all
 97 non-103 cases match exactly, twice.
 
@@ -81,7 +83,8 @@ latin1 charset). Attempts 2 and 3 above ran the rebuilt binary and pass.
 
 - Secret scan (`node rust/stage0/secret-scan.mjs`, existing `KEY` pattern
   already covering `NEXUS_SERVICE_KEY`, so no scan change was needed):
-  `19 secrets checked, 0 matches in 298 files`.
+  `19 secrets checked, 0 matches in 298 files`. The scan covers the recorded
+  fixtures under `rust/app-cases` only, not the whole repository.
 - Leftovers after the final reset: no `nexus-record` containers, no
   `nexus-gateway` process, ports 18005/18006 free, and the real
   `1cortexai` stack untouched (7 containers).
@@ -212,9 +215,60 @@ was approved with four Minor items not fixed: the settings seed runs outside
 the main `try`, only 127.0.0.1 is probed for 8005, the 30 s poll can overshoot
 by one 3 s attempt, and the test doubles for `fetch` are thin.
 
+## Whole-branch review and the final build
+
+An independent review of the whole branch (`24c2a88..443c74d`) found no
+Critical issue and four Important ones, each confirmed against the code:
+
+1. the `.env` key writer would have replaced a symbolic link with a regular
+   copy (the Stage 2 runtime folder links its `.env` files to the originals;
+   the key was already present, so nothing was written);
+2. choosing a different project folder left the previous folder's gateway
+   secrets active until Start services or a restart;
+3. the Rust gateway added a 300 s wait limit for upstream headers that RC3
+   never had, which could race the agent's own 300 s local-model limit;
+4. Stop services failed with a Compose error when the service key was not yet
+   in `.env`.
+
+All four were fixed in `ca0c8f1` and re-reviewed with no remaining findings:
+the writer follows the link to the real file; a new folder reloads the
+gateway, or clears it when that folder cannot load; the limit is removed; and
+Stop passes a placeholder key to the Compose child process only when the
+folder has none (Compose gives the process environment priority over `.env`,
+and `stop` never recreates containers, so the placeholder cannot reach a
+container). `cargo test --locked`: 223 passed, 1 ignored (the real-Docker
+verifier); `cargo fmt --check` and `cargo clippy -D warnings` clean.
+
+The proof and the measurements above were taken on the `645fa1f` build.
+Because the fixes touch the gateway, folder handling and Stop, both were
+repeated on the `ca0c8f1` build (18,981,888 bytes):
+
+- Desktop proof: 29 PASS / 0 FAIL / 0 BLOCKED, step names and order identical
+  to the Stage 1 proof, same warm model.
+- One measurement: app working set 409.3 MB (7 processes), time to window
+  1.09 s (1,844 s after the previous launch, so `coldStart` reads true),
+  gateway median 0.2 ms / p90 0.3 ms, containers 277.8 MB (six), free RAM
+  2,235 MB. The Docker VM reading rose to 1,363 MB (earlier 1,221-1,224 MB),
+  the machine having run longer and the model being resident; the container
+  figure rose by about 10 MB over the earlier readings. This is within the
+  drift seen between any two readings, and the claim stays as written above:
+  fewer containers and a smaller container total than Stage 1, with no claim
+  about total RAM.
+
+Findings noted but not fixed (Minor): an `OPTIONS` request that is not a real
+preflight also gets a bare 204; `FRONTEND_URLS` from the environment files is
+not read (the Rust gateway allows only `localhost:5173` and `localhost:4321`;
+the owner's root `.env` lists a third origin, which only matters for a
+deployed web frontend, now archived); health probes go to the services
+directly, not through the gateway; the JWT and Redis protocol code is
+hand-written rather than using the `jsonwebtoken` and `redis` crates named in
+the plan; the case-103 checker compares nested arrays only up to the shorter
+length; the cookbook key test is a script, not a pytest test; the Tauri smoke
+now reports the two live-session steps as skipped.
+
 ## Still open
 
-- Whole-branch review and local integration into `rust/migration-design`.
+- Local integration into `rust/migration-design`.
 - Owner confirmation that Google sign-in works on the Stage 2 folder.
 - A stopped container from an unrelated project (`nexusocismoke…-gateway-1`)
   exists; it was left alone.

@@ -16,6 +16,18 @@
   PID, and measures the launched process plus all descendants (CreationDate
   checked) including WebView2 children.
 
+  -ProjectFolder <path> with -Shell Tauri selects in-app gateway mode: the
+  Rust gateway then lives inside the app on port 8005, so port 8005 must be
+  free before launch and <ProjectFolder> must exist. The fresh temp profile
+  is seeded with settings.json {"projectFolder": "<path>"} before launch,
+  and the gateway probe is skipped before launch; instead, after the app
+  window, settle sleep and working-set/free-RAM readings, $Gateway/api is
+  polled until it answers 200 (max 30 s) and then measured as usual. Notes
+  gain gatewayMode "in-app" and projectFolderSeeded $true (the folder path
+  itself is never printed). Without -ProjectFolder (or with -Shell
+  Electron), behaviour is unchanged: gatewayMode "external" and the gateway
+  is probed before launch.
+
   -Phase running (default; Docker and all 7 1cortexai containers running) prints:
     dockerRunningMb    vmmemWSL + Docker Desktop + com.docker.* working sets, MB
     vmmemWslMb         vmmemWSL/vmmem working set alone, MB
@@ -45,12 +57,14 @@
 .EXAMPLE
   pwsh rust/stage0/measure.ps1 -Phase idle
   pwsh rust/stage0/measure.ps1 -App D:\NexusAI-Share\Nexus.AI.1.0.1.exe -Gateway http://127.0.0.1:8005
+  pwsh rust/stage0/measure.ps1 -Phase running -Shell Tauri -App <tauri-exe> -Gateway http://127.0.0.1:8005 -ProjectFolder "D:\path with spaces\project"
 #>
 param(
   [ValidateSet("idle", "running")][string]$Phase = "running",
   [ValidateSet("Electron", "Tauri")][string]$Shell = "Electron",
   [string]$App,
   [string]$Gateway,
+  [AllowNull()][AllowEmptyString()][string]$ProjectFolder,
   [string]$Project = "1cortexai",
   [int]$ExpectedContainers = 7,
   [string]$Ollama = "http://127.0.0.1:11434",
@@ -198,6 +212,86 @@ function Get-MeasuredProcessCounts {
   return $counts
 }
 
+function Get-GatewayMode {
+  param([string]$Shell, [AllowNull()][AllowEmptyString()][string]$ProjectFolder)
+  # In-app gateway mode only when Tauri is launched with a project folder.
+  # Anything else (Electron, or Tauri without the folder) is external, which
+  # keeps the pre-existing probe-before-launch behaviour exactly as before.
+  if ($Shell -eq "Tauri" -and -not [string]::IsNullOrWhiteSpace($ProjectFolder)) { return "in-app" }
+  return "external"
+}
+
+function New-TauriSettingsJson {
+  param([Parameter(Mandatory = $true)][string]$ProjectFolder)
+  return ([ordered]@{ projectFolder = $ProjectFolder } | ConvertTo-Json -Depth 2)
+}
+
+function Test-GatewayPortBusy {
+  param(
+    [int]$Port = 8005,
+    [string[]]$Addresses = @("127.0.0.1", "::1"),
+    [scriptblock]$IsListening
+  )
+  foreach ($addr in $Addresses) {
+    $listening = $false
+    if ($IsListening) {
+      $listening = [bool](& $IsListening $addr $Port)
+    } else {
+      try {
+        $endpoints = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
+        $listening = @($endpoints | Where-Object { $_.Port -eq $Port -and @($addr, "0.0.0.0", "::") -contains $_.Address.ToString() }).Count -gt 0
+      } catch { $listening = $false }
+    }
+    if ($listening) { return $true }
+  }
+  return $false
+}
+
+function Wait-GatewayReady {
+  param(
+    [Parameter(Mandatory = $true)][string]$Url,
+    [scriptblock]$Fetch,
+    [double]$TimeoutSeconds = 30,
+    [int]$IntervalMs = 250
+  )
+  $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+  $lastError = "no attempt made"
+  $attempts = 0
+  while ($true) {
+    $attempts++
+    try {
+      if ($Fetch) {
+        $result = & $Fetch $Url
+      } else {
+        $probeClient = [System.Net.Http.HttpClient]::new()
+        try {
+          $probeClient.Timeout = [TimeSpan]::FromSeconds(5)
+          $result = [int]$probeClient.GetAsync($Url).GetAwaiter().GetResult().StatusCode
+        } finally { $probeClient.Dispose() }
+      }
+      $status = $null
+      if ($null -eq $result) {
+        $lastError = "empty response"
+      } elseif ($result.PSObject.Properties["StatusCode"]) {
+        $status = [int]$result.StatusCode
+        $lastError = "HTTP $status"
+      } else {
+        $status = [int]$result
+        $lastError = "HTTP $status"
+      }
+      if ($status -eq 200) { return $true }
+    } catch {
+      $lastError = $_.Exception.Message
+      if ([string]::IsNullOrWhiteSpace($lastError)) { $lastError = "$_" }
+    }
+    $remainingMs = [int][math]::Ceiling(($deadline - (Get-Date)).TotalMilliseconds)
+    if ($remainingMs -le 0) {
+      throw "Gateway $Url did not return 200 within $TimeoutSeconds s after $attempts attempt(s); last error: $lastError"
+    }
+    Start-Sleep -Milliseconds ([math]::Min($IntervalMs, [math]::Max(1, $remainingMs)))
+  }
+}
+
 # Main body. Skipped when dot-sourced (rust/stage1/measure.test.ps1 uses
 # only the pure helpers above).
 if ($MyInvocation.InvocationName -ne '.') {
@@ -222,9 +316,16 @@ if ($Phase -eq "idle") {
 
 if (-not $App -or -not $Gateway) { throw "Phase running needs -App and -Gateway" }
 if (-not (Test-Path -LiteralPath $App)) { throw "App not found: $App" }
+$gatewayMode = Get-GatewayMode -Shell $Shell -ProjectFolder $ProjectFolder
+$inAppGateway = $gatewayMode -eq "in-app"
+if ($inAppGateway) {
+  if (-not (Test-Path -LiteralPath $ProjectFolder -PathType Container)) { throw "Project folder does not exist (or is not a folder): $ProjectFolder" }
+  if (Test-GatewayPortBusy -Port 8005) { throw "Something already listens on 127.0.0.1:8005 or [::1]:8005; the in-app gateway launched with the app must own port 8005 - close whatever is using it first" }
+}
 $exeBytes = (Get-Item -LiteralPath $App).Length
 $profileLabel = if ($Shell -eq "Tauri") { "fresh temp" } else { "existing app user data" }
 $tauriProfile = $null
+$projectFolderSeeded = $false
 $tauriProfileRemoved = $null
 $launchedPid = $null
 $tauriProcess = $null
@@ -246,23 +347,30 @@ foreach ($line in $stats) { $containersMb += ConvertTo-Mb (($line -split "\|", 2
 $containersMb = [math]::Round($containersMb, 1)
 
 # Gateway latency: 30 anonymous GETs of /api on one keep-alive connection.
-$client = [System.Net.Http.HttpClient]::new()
-try {
-  $client.Timeout = [TimeSpan]::FromSeconds(10)
-  $url = ($Gateway.TrimEnd("/")) + "/api"
-  $null = $client.GetAsync($url).GetAwaiter().GetResult()  # connection warm-up, not counted
-  $times = @()
-  for ($i = 0; $i -lt $Requests; $i++) {
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $resp = $client.GetAsync($url).GetAwaiter().GetResult()
-    $null = $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
-    $sw.Stop()
-    if ([int]$resp.StatusCode -ne 200) { throw "Gateway $url returned $([int]$resp.StatusCode)" }
-    $times += $sw.Elapsed.TotalMilliseconds
-  }
-} finally { $client.Dispose() }
-$gatewayMedianMs = [math]::Round((Get-Percentile $times 50), 1)
-$gatewayP90Ms = [math]::Round((Get-Percentile $times 90), 1)
+# External mode probes here, before launch, as before. In in-app mode the
+# gateway does not exist until the app starts, so the same probe is deferred
+# to after launch (see the Tauri branch below, after the RAM readings).
+$gatewayMedianMs = $null
+$gatewayP90Ms = $null
+if (-not $inAppGateway) {
+  $client = [System.Net.Http.HttpClient]::new()
+  try {
+    $client.Timeout = [TimeSpan]::FromSeconds(10)
+    $url = ($Gateway.TrimEnd("/")) + "/api"
+    $null = $client.GetAsync($url).GetAwaiter().GetResult()  # connection warm-up, not counted
+    $times = @()
+    for ($i = 0; $i -lt $Requests; $i++) {
+      $sw = [System.Diagnostics.Stopwatch]::StartNew()
+      $resp = $client.GetAsync($url).GetAwaiter().GetResult()
+      $null = $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+      $sw.Stop()
+      if ([int]$resp.StatusCode -ne 200) { throw "Gateway $url returned $([int]$resp.StatusCode)" }
+      $times += $sw.Elapsed.TotalMilliseconds
+    }
+  } finally { $client.Dispose() }
+  $gatewayMedianMs = [math]::Round((Get-Percentile $times 50), 1)
+  $gatewayP90Ms = [math]::Round((Get-Percentile $times 90), 1)
+}
 
 # Ollama: one warm-up, then the measured run.
 $body = @{
@@ -301,6 +409,14 @@ if ($Shell -eq "Tauri") {
   $tauriProfile = Join-Path ([System.IO.Path]::GetTempPath()) ("nexus-tauri-measure-" + [guid]::NewGuid().ToString("N"))
   $null = New-Item -ItemType Directory -Force -Path (Join-Path $tauriProfile "appdata")
   $null = New-Item -ItemType Directory -Force -Path (Join-Path $tauriProfile "localappdata")
+  if ($inAppGateway) {
+    # Seed the fresh profile so the in-app gateway is configured with a
+    # project folder. A path is not a secret, but it is never echoed into
+    # the measurement output.
+    $settingsJson = New-TauriSettingsJson -ProjectFolder $ProjectFolder
+    Set-Content -LiteralPath (Join-Path $tauriProfile "settings.json") -Value $settingsJson -Encoding UTF8 -NoNewline
+    $projectFolderSeeded = $true
+  }
 } else {
   $userDataDir = @("nexus-ai-desktop", "Nexus AI") | ForEach-Object { Join-Path $env:APPDATA $_ } |
     Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
@@ -362,6 +478,39 @@ try {
     $appProcs = @(Get-Process -Id $tauriDescIds -ErrorAction SilentlyContinue)
     $appWorkingSetMb = Get-TreeWorkingSetMb -Processes $appProcs -Ids $tauriDescIds
     $freeMbAllRunning = Get-FreeMb
+    if ($inAppGateway) {
+      # In-app gateway: it only exists now that the app is up. Poll until it
+      # answers 200, then run the same warm-up + measured GETs as the
+      # external probe above. This is deliberately after the working-set
+      # and free-RAM readings so the probe load cannot distort them.
+      $url = ($Gateway.TrimEnd("/")) + "/api"
+      $fetchGateway = {
+        param($u)
+        $probeClient = [System.Net.Http.HttpClient]::new()
+        try {
+          $probeClient.Timeout = [TimeSpan]::FromSeconds(5)
+          $probeResp = $probeClient.GetAsync($u).GetAwaiter().GetResult()
+          return [int]$probeResp.StatusCode
+        } finally { $probeClient.Dispose() }
+      }
+      $null = Wait-GatewayReady -Url $url -Fetch $fetchGateway -TimeoutSeconds 30 -IntervalMs 250
+      $client = [System.Net.Http.HttpClient]::new()
+      try {
+        $client.Timeout = [TimeSpan]::FromSeconds(10)
+        $null = $client.GetAsync($url).GetAwaiter().GetResult()  # connection warm-up, not counted
+        $times = @()
+        for ($i = 0; $i -lt $Requests; $i++) {
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          $resp = $client.GetAsync($url).GetAwaiter().GetResult()
+          $null = $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+          $sw.Stop()
+          if ([int]$resp.StatusCode -ne 200) { throw "Gateway $url returned $([int]$resp.StatusCode)" }
+          $times += $sw.Elapsed.TotalMilliseconds
+        }
+      } finally { $client.Dispose() }
+      $gatewayMedianMs = [math]::Round((Get-Percentile $times 50), 1)
+      $gatewayP90Ms = [math]::Round((Get-Percentile $times 90), 1)
+    }
   } else {
     # Electron isolation limit: private TEMP redirects only the portable unpack;
     # user data comes from the real profile (RoamingAppData known folder ignores
@@ -431,6 +580,29 @@ try {
 $measuredProcesses = [ordered]@{}
 if ($appProcs -and $appProcs.Count -gt 0) { $measuredProcesses = Get-MeasuredProcessCounts -Processes $appProcs }
 
+$notes = [ordered]@{
+  measuredAt                  = (Get-Date).ToString("s")
+  containerCount              = $names.Count
+  appProcessCount             = $appProcs.Count
+  coldStart                     = $coldStart
+  uptimeSeconds                 = $uptimeSeconds
+  secondsSinceLastMeasureLaunch = $secondsSinceLastMeasureLaunch
+  secondsSinceAppUserDataWrite  = $secondsSinceAppUserDataWrite
+  staleUnpackDirsBefore         = $staleUnpackDirsBefore
+  gatewayRequests             = $Requests
+  gatewayConnection           = "one keep-alive connection, 1 uncounted warm-up"
+  gatewayMode                 = $gatewayMode
+  ollamaEvalTokens            = $run.eval_count
+  ollamaTokensPerSecond       = if ($run.eval_duration) { [math]::Round($run.eval_count / ($run.eval_duration / 1e9), 1) } else { $null }
+  ollamaLoadSeconds           = [math]::Round($run.load_duration / 1e9, 2)
+  shell                       = $Shell
+  exeBytes                    = $exeBytes
+  measuredProcesses           = $measuredProcesses
+  profile                     = $profileLabel
+  profileRemoved              = $tauriProfileRemoved
+}
+if ($projectFolderSeeded) { $notes["projectFolderSeeded"] = $true }
+
 [ordered]@{
   phase             = "running"
   dockerRunningMb   = $dockerRunningMb
@@ -442,26 +614,7 @@ if ($appProcs -and $appProcs.Count -gt 0) { $measuredProcesses = Get-MeasuredPro
   gatewayP90Ms      = $gatewayP90Ms
   ollamaWarmSeconds = $ollamaWarmSeconds
   freeMbAllRunning  = $freeMbAllRunning
-  notes             = [ordered]@{
-    measuredAt                  = (Get-Date).ToString("s")
-    containerCount              = $names.Count
-    appProcessCount             = $appProcs.Count
-    coldStart                     = $coldStart
-    uptimeSeconds                 = $uptimeSeconds
-    secondsSinceLastMeasureLaunch = $secondsSinceLastMeasureLaunch
-    secondsSinceAppUserDataWrite  = $secondsSinceAppUserDataWrite
-    staleUnpackDirsBefore         = $staleUnpackDirsBefore
-    gatewayRequests             = $Requests
-    gatewayConnection           = "one keep-alive connection, 1 uncounted warm-up"
-    ollamaEvalTokens            = $run.eval_count
-    ollamaTokensPerSecond       = if ($run.eval_duration) { [math]::Round($run.eval_count / ($run.eval_duration / 1e9), 1) } else { $null }
-    ollamaLoadSeconds           = [math]::Round($run.load_duration / 1e9, 2)
-    shell                       = $Shell
-    exeBytes                    = $exeBytes
-    measuredProcesses           = $measuredProcesses
-    profile                     = $profileLabel
-    profileRemoved              = $tauriProfileRemoved
-  }
+  notes             = $notes
 } | ConvertTo-Json -Depth 4
 
 } # end main-body guard ($MyInvocation.InvocationName -ne '.')

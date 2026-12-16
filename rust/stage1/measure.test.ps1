@@ -67,4 +67,56 @@ $counts = Get-MeasuredProcessCounts -Processes @($procs | Where-Object { $ids -c
 Assert-True ($counts["nexus-ai-desktop.exe"] -eq 1) "measured counts: app x1"
 Assert-True ($counts["msedgewebview2.exe"] -eq 2) "measured counts: webview2 x2"
 
+# --- Stage 2 Task 5: in-app gateway mode helpers ---------------------------
+$folderWithSpaces = 'C:\Users\test user\My Projects\Nexus AI\data folder'
+$settingsJson = New-TauriSettingsJson -ProjectFolder $folderWithSpaces
+$settingsParsed = $settingsJson | ConvertFrom-Json
+Assert-True ($settingsParsed.projectFolder -eq $folderWithSpaces) "settings JSON round-trips path with spaces/backslashes exactly"
+Assert-True ((@($settingsParsed.PSObject.Properties.Name) -join ',') -eq 'projectFolder') "settings JSON has only projectFolder"
+
+Assert-True ((Get-GatewayMode -Shell "Tauri" -ProjectFolder $folderWithSpaces) -eq "in-app") "Tauri + ProjectFolder selects in-app gateway mode"
+Assert-True ((Get-GatewayMode -Shell "Electron" -ProjectFolder $folderWithSpaces) -eq "external") "Electron + ProjectFolder stays external (backward compatible)"
+Assert-True ((Get-GatewayMode -Shell "Tauri" -ProjectFolder "") -eq "external") "Tauri + empty ProjectFolder stays external"
+Assert-True ((Get-GatewayMode -Shell "Tauri") -eq "external") "Tauri without ProjectFolder stays external"
+Assert-True ((Get-GatewayMode -Shell "Electron") -eq "external") "Electron default stays external"
+
+Assert-True (Test-GatewayPortBusy -Port 8005 -IsListening { param($addr, $port) $addr -eq "127.0.0.1" -and $port -eq 8005 }) "port busy when 127.0.0.1:8005 listens"
+Assert-True (Test-GatewayPortBusy -Port 8005 -IsListening { param($addr, $port) $addr -eq "::1" }) "port busy when [::1]:8005 listens"
+Assert-True (-not (Test-GatewayPortBusy -Port 8005 -IsListening { param($addr, $port) $false })) "port free when nothing listens"
+Assert-True (-not (Test-GatewayPortBusy -Port 9999 -IsListening { param($addr, $port) $port -eq 8005 })) "port busy check honours requested port"
+
+$pollState = @{ count = 0 }
+$fetchFlaky = {
+  param($u)
+  $pollState.count++
+  if ($pollState.count -lt 3) { throw "refused (attempt $($pollState.count))" }
+  return 200
+}.GetNewClosure()
+Assert-True (Wait-GatewayReady -Url "http://127.0.0.1:8005/api" -Fetch $fetchFlaky -TimeoutSeconds 5 -IntervalMs 10) "poll succeeds after 2 failures"
+Assert-True ($pollState.count -eq 3) "poll attempted exactly 3 times, got $($pollState.count)"
+
+$pollState2 = @{ count = 0 }
+$fetchNon200ThenOk = {
+  param($u)
+  $pollState2.count++
+  if ($pollState2.count -lt 3) { return 503 }
+  return 200
+}.GetNewClosure()
+Assert-True (Wait-GatewayReady -Url "http://127.0.0.1:8005/api" -Fetch $fetchNon200ThenOk -TimeoutSeconds 5 -IntervalMs 10) "poll succeeds after non-200 responses"
+Assert-True ($pollState2.count -eq 3) "non-200 poll attempted exactly 3 times, got $($pollState2.count)"
+
+$timeoutMessage = $null
+try {
+  Wait-GatewayReady -Url "http://127.0.0.1:8005/api" -Fetch { param($u) throw "actively refused" } -TimeoutSeconds 0.3 -IntervalMs 10 | Out-Null
+} catch { $timeoutMessage = $_.Exception.Message }
+Assert-True ($timeoutMessage -match "did not return 200") "poll timeout message says did not return 200: $timeoutMessage"
+Assert-True ($timeoutMessage -match "actively refused") "poll timeout preserves last error: $timeoutMessage"
+Assert-True ($timeoutMessage -match [regex]::Escape("http://127.0.0.1:8005/api")) "poll timeout names the url: $timeoutMessage"
+
+$statusMessage = $null
+try {
+  Wait-GatewayReady -Url "http://127.0.0.1:8005/api" -Fetch { param($u) return 503 } -TimeoutSeconds 0.3 -IntervalMs 10 | Out-Null
+} catch { $statusMessage = $_.Exception.Message }
+Assert-True ($statusMessage -match "503") "poll timeout on non-200 reports the status: $statusMessage"
+
 Write-Host "ALL PASS"

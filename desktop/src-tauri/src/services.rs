@@ -482,10 +482,14 @@ pub fn load_gateway_config(project_folder: &Path) -> Result<GatewayConfig, Confi
 
 /// Whether the gateway key/loader work should be (re)tried now: a failed
 /// config load is cached for the health TTL (per folder) so the renderer
-/// polling `status()` does not hammer the disk.
+/// polling `status()` does not hammer the disk. The configurer also
+/// remembers which folder's configuration is currently loaded, so picking
+/// a different project folder reloads (or clears) instead of silently
+/// keeping the previous folder's secrets.
 pub struct GatewayConfigurer {
     ttl: Duration,
     last_attempt: Mutex<Option<(Instant, PathBuf)>>,
+    loaded_folder: Mutex<Option<PathBuf>>,
 }
 
 impl GatewayConfigurer {
@@ -497,14 +501,36 @@ impl GatewayConfigurer {
         Self {
             ttl,
             last_attempt: Mutex::new(None),
+            loaded_folder: Mutex::new(None),
         }
     }
 
-    /// When a folder is set and the gateway is unconfigured, load its
-    /// config — at most once per TTL per folder, successful or not.
+    /// Records that `folder`'s configuration is the one now loaded (the
+    /// startServices path, which loads through `start_services` itself).
+    pub fn note_loaded(&self, folder: &Path) {
+        *self
+            .loaded_folder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(folder.to_path_buf());
+    }
+
+    /// The folder whose configuration is currently loaded, if any.
+    pub fn loaded_folder(&self) -> Option<PathBuf> {
+        self.loaded_folder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Loads `folder`'s config when the gateway is unconfigured or a
+    /// different folder's config is loaded — at most once per TTL per
+    /// folder, successful or not. A failed load for a different folder
+    /// clears the gateway rather than keeping the old folder's secrets.
     pub fn try_configure(&self, gateway: &Gateway, folder: Option<&Path>) {
         let Some(folder) = folder else { return };
-        if gateway.is_configured() {
+        let loaded = self.loaded_folder();
+        let needs_load = !gateway.is_configured() || loaded.as_deref() != Some(folder);
+        if !needs_load {
             return;
         }
         {
@@ -520,17 +546,44 @@ impl GatewayConfigurer {
             }
             *last = Some((Instant::now(), folder.to_path_buf()));
         }
-        if let Ok(config) = load_gateway_config(folder) {
-            gateway.configure(config);
+        match load_gateway_config(folder) {
+            Ok(config) => {
+                gateway.configure(config);
+                if gateway.is_configured() {
+                    self.note_loaded(folder);
+                } else if loaded.as_deref() != Some(folder) {
+                    // configure() refused (empty secret — load_gateway_config
+                    // already rejects those, so this is belt-and-braces): a
+                    // different folder must not keep the old secrets.
+                    gateway.clear();
+                    self.forget_loaded();
+                }
+            }
+            Err(_) => {
+                if loaded.as_deref() != Some(folder) && gateway.is_configured() {
+                    gateway.clear();
+                    self.forget_loaded();
+                }
+            }
         }
     }
 
-    /// Forget the cached attempt: the next `status()` may retry at once.
+    fn forget_loaded(&self) {
+        *self
+            .loaded_folder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Forget the cached attempt and the loaded folder: the next `status()`
+    /// reloads the settings folder's configuration at once (the
+    /// pick-folder path).
     pub fn invalidate(&self) {
         *self
             .last_attempt
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.forget_loaded();
     }
 }
 
@@ -554,6 +607,18 @@ fn new_service_key() -> io::Result<String> {
     Ok(base64url(&bytes))
 }
 
+/// The path an atomic write should replace: the canonical target when
+/// `path` is a symlink, `path` itself otherwise (including when it does
+/// not exist yet and is about to be created).
+fn write_target(path: &Path) -> io::Result<PathBuf> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => std::fs::canonicalize(path),
+        Ok(_) => Ok(path.to_path_buf()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(path.to_path_buf()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Writes `bytes` to `path` atomically: a temp file in the same folder,
 /// renamed over the target, so a crash cannot leave a half-written `.env`.
 fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -573,8 +638,14 @@ fn write_atomically_with<F>(path: &Path, write: F) -> io::Result<()>
 where
     F: FnOnce(&mut std::fs::File) -> io::Result<()>,
 {
-    let dir = path.parent().unwrap_or_else(|| Path::new(""));
-    let name = path
+    // A symlinked target (the owner's runtime folder links its `.env` files
+    // to the originals) must stay a link: resolving it and renaming over the
+    // real file changes the original and keeps edits propagating, instead
+    // of replacing the link with a regular file. A dangling link is an
+    // error (canonicalize fails) — never create its missing target here.
+    let target = write_target(path)?;
+    let dir = target.parent().unwrap_or_else(|| Path::new(""));
+    let name = target
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| ".env".to_string());
@@ -606,7 +677,7 @@ where
             let _ = std::fs::remove_file(&tmp);
             return Err(error);
         }
-        match std::fs::rename(&tmp, path) {
+        match std::fs::rename(&tmp, &target) {
             Ok(()) => return Ok(()),
             Err(error) => {
                 let _ = std::fs::remove_file(&tmp);
@@ -617,6 +688,40 @@ where
     Err(last_error.unwrap_or_else(|| io::Error::other("could not create a temporary file")))
 }
 
+const SERVICE_KEY_PREFIX: &[u8] = b"NEXUS_SERVICE_KEY=";
+
+/// The first `NEXUS_SERVICE_KEY=` line as (start, end excluding the CR of a
+/// CRLF terminator, value after `=`), mirroring `ensure-service-key.mjs`'s
+/// first-line-startswith rule.
+fn find_service_key_line(content: &[u8]) -> Option<(usize, usize, &[u8])> {
+    let mut start = 0usize;
+    loop {
+        let newline = content[start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|offset| start + offset);
+        let mut end = newline.unwrap_or(content.len());
+        if newline.is_some() && end > start && content[end - 1] == b'\r' {
+            end -= 1; // the CR of a CRLF terminator stays with the terminator
+        }
+        if let Some(value) = content[start..end].strip_prefix(SERVICE_KEY_PREFIX) {
+            return Some((start, end, value));
+        }
+        start = newline? + 1;
+    }
+}
+
+/// Whether the root `.env` already carries a non-empty `NEXUS_SERVICE_KEY`
+/// — the read-only twin of `ensure_service_key`'s Present detection. Never
+/// writes; an unreadable or missing file simply has no key yet.
+pub fn key_present(root_env: &Path) -> bool {
+    let Ok(content) = std::fs::read(root_env) else {
+        return false;
+    };
+    find_service_key_line(&content)
+        .is_some_and(|(_, _, value)| value.iter().any(|b| !b.is_ascii_whitespace()))
+}
+
 /// Makes sure the root `.env` carries a non-empty `NEXUS_SERVICE_KEY`
 /// (32 random bytes, base64url without padding), with the same rules as
 /// `scripts/ensure-service-key.mjs`: a present line is left alone, an empty
@@ -624,7 +729,6 @@ where
 /// the file's line ending, and a missing file is created. Every other byte
 /// is unchanged. The value is never logged or returned.
 pub fn ensure_service_key(root_env: &Path) -> io::Result<KeyOutcome> {
-    const PREFIX: &[u8] = b"NEXUS_SERVICE_KEY=";
     let content = match std::fs::read(root_env) {
         Ok(content) => content,
         Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
@@ -636,39 +740,24 @@ pub fn ensure_service_key(root_env: &Path) -> io::Result<KeyOutcome> {
         b"\n"
     };
 
-    let mut start = 0usize;
-    loop {
-        let newline = content[start..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map(|offset| start + offset);
-        let mut end = newline.unwrap_or(content.len());
-        if newline.is_some() && end > start && content[end - 1] == b'\r' {
-            end -= 1; // the CR of a CRLF terminator stays with the terminator
+    if let Some((start, end, value)) = find_service_key_line(&content) {
+        if value.iter().any(|b| !b.is_ascii_whitespace()) {
+            return Ok(KeyOutcome::Present);
         }
-        if let Some(value) = content[start..end].strip_prefix(PREFIX) {
-            if value.iter().any(|b| !b.is_ascii_whitespace()) {
-                return Ok(KeyOutcome::Present);
-            }
-            let mut out = Vec::with_capacity(content.len() + 48);
-            out.extend_from_slice(&content[..start]);
-            out.extend_from_slice(PREFIX);
-            out.extend_from_slice(new_service_key()?.as_bytes());
-            out.extend_from_slice(&content[end..]);
-            write_atomically(root_env, &out)?;
-            return Ok(KeyOutcome::Created);
-        }
-        match newline {
-            Some(at) => start = at + 1,
-            None => break,
-        }
+        let mut out = Vec::with_capacity(content.len() + 48);
+        out.extend_from_slice(&content[..start]);
+        out.extend_from_slice(SERVICE_KEY_PREFIX);
+        out.extend_from_slice(new_service_key()?.as_bytes());
+        out.extend_from_slice(&content[end..]);
+        write_atomically(root_env, &out)?;
+        return Ok(KeyOutcome::Created);
     }
 
     let mut out = content;
     if !out.is_empty() && !out.ends_with(b"\n") {
         out.extend_from_slice(eol);
     }
-    out.extend_from_slice(PREFIX);
+    out.extend_from_slice(SERVICE_KEY_PREFIX);
     out.extend_from_slice(new_service_key()?.as_bytes());
     out.extend_from_slice(eol);
     write_atomically(root_env, &out)?;
@@ -732,6 +821,13 @@ pub async fn start_services(
     Outcome::succeeded("started", "Nexus AI services are starting.")
 }
 
+/// Placeholder handed to `compose stop` through the child environment when
+/// the folder's `.env` has no key yet: Compose interpolates the whole file
+/// for every command, and `${NEXUS_SERVICE_KEY:?...}` would otherwise fail
+/// the stop. `compose stop` never recreates containers, so this value can
+/// never reach one, and Stop never writes it to `.env`.
+const STOP_PLACEHOLDER: &str = "stop-only-placeholder";
+
 pub async fn stop_services(compose: &Compose, folder: Option<&Path>) -> Outcome {
     let Some(folder) = folder else {
         return Outcome::failed("no-project-folder", "No project folder is configured.");
@@ -739,6 +835,11 @@ pub async fn stop_services(compose: &Compose, folder: Option<&Path>) -> Outcome 
     if !existing(folder) {
         return folder_missing();
     }
+    let compose = if key_present(&folder.join(".env")) {
+        compose.clone()
+    } else {
+        compose.clone().env("NEXUS_SERVICE_KEY", STOP_PLACEHOLDER)
+    };
     classify(compose.run(folder, &["compose", "stop"]).await)
         .unwrap_or_else(|| Outcome::succeeded("stopped", "Nexus AI services stopped."))
 }

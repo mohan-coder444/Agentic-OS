@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,6 +20,7 @@ use nexus_desktop::gateway::{
     Gateway, GatewayConfig, RedisTarget, Secret, Upstreams, serve_gateway,
 };
 use nexus_desktop::server::Server;
+use nexus_desktop::services::GatewayConfigurer;
 use sha2::Sha256;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -308,6 +310,7 @@ struct Stub {
     status: u16,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    delay: Duration,
 }
 
 async fn stub_handler(State(stub): State<Arc<Stub>>, request: Request) -> Response {
@@ -330,6 +333,9 @@ async fn stub_handler(State(stub): State<Arc<Stub>>, request: Request) -> Respon
         headers,
         body: bytes.to_vec(),
     });
+    if !stub.delay.is_zero() {
+        tokio::time::sleep(stub.delay).await;
+    }
     let mut response = Response::new(axum::body::Body::from(stub.body.clone()));
     *response.status_mut() = axum::http::StatusCode::from_u16(stub.status).expect("stub status");
     for (name, value) in &stub.headers {
@@ -348,12 +354,22 @@ async fn start_stub(
     headers: Vec<(String, String)>,
     body: Vec<u8>,
 ) -> (SocketAddr, Arc<StdMutex<Vec<Recorded>>>) {
+    start_stub_delayed(status, headers, body, Duration::ZERO).await
+}
+
+async fn start_stub_delayed(
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    delay: Duration,
+) -> (SocketAddr, Arc<StdMutex<Vec<Recorded>>>) {
     let recorded = Arc::new(StdMutex::new(Vec::new()));
     let stub = Arc::new(Stub {
         recorded: recorded.clone(),
         status,
         headers,
         body,
+        delay,
     });
     let app = Router::new().fallback(stub_handler).with_state(stub);
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind stub");
@@ -1884,4 +1900,182 @@ async fn config_from_env_files_reads_and_redacts() {
     .expect("config loads with empty redis password");
     assert!(cfg.redis.password.is_none());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- branch-fix round: folder reload + slow upstreams -------------------
+
+fn gateway_project(name: &str, jwt_secret: &str, service_key: &str) -> PathBuf {
+    let dir =
+        std::env::temp_dir().join(format!("nexus-gw-branchfix-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let gateway_dir = dir.join("backend").join("gateway");
+    std::fs::create_dir_all(&gateway_dir).expect("project dirs");
+    std::fs::write(
+        gateway_dir.join(".env"),
+        format!("JWT_SECRET={jwt_secret}\n"),
+    )
+    .expect("gateway env");
+    std::fs::write(
+        dir.join(".env"),
+        format!("REDIS_PASSWORD=synthetic-wrong-password\nNEXUS_SERVICE_KEY={service_key}\n"),
+    )
+    .expect("root env");
+    dir
+}
+
+fn signed_token(secret: &str) -> String {
+    sign(
+        secret,
+        r#"{"alg":"HS256","typ":"JWT"}"#,
+        &serde_json::json!({"userId": "user-1", "sid": "sid-1"}).to_string(),
+    )
+}
+
+// Session acceptance is observable without touching any upstream: a token
+// the configured JWT secret verifies proceeds to the session store (503
+// here — the folder's synthetic Redis password never authenticates),
+// while a token from the previous folder's secret is refused at the
+// signature check (401) before any store or upstream is reached.
+#[tokio::test]
+async fn gateway_reloads_config_when_the_project_folder_changes() {
+    let folder_a = gateway_project("a", "jwt-a-synthetic", "key-a-synthetic");
+    let folder_b = gateway_project("b", "jwt-b-synthetic", "key-b-synthetic");
+    let folder_c = gateway_project("c", "jwt-c-synthetic", "key-c-synthetic");
+    std::fs::remove_file(folder_c.join("backend").join("gateway").join(".env"))
+        .expect("break folder c");
+
+    let loader = GatewayConfigurer::with_ttl(Duration::from_secs(60));
+    let gateway = Gateway::new();
+    loader.try_configure(&gateway, Some(&folder_a));
+    assert!(gateway.is_configured());
+    assert_eq!(loader.loaded_folder(), Some(folder_a.clone()));
+
+    let server = serve_gateway(gateway.clone(), 0).await.expect("serve");
+    let addr = SocketAddr::from(([127, 0, 0, 1], server.port()));
+    let token_a = cookie(&signed_token("jwt-a-synthetic"));
+    let token_b = cookie(&signed_token("jwt-b-synthetic"));
+
+    // Configured from A: A's token passes the signature check (503 at the
+    // session store), B's is refused outright (401).
+    let resp = call(addr, "GET", "/chat/x", &[("cookie", token_a.as_str())], &[]).await;
+    assert_eq!(resp.status, 503, "A token reaches the session store");
+    let resp = call(addr, "GET", "/chat/x", &[("cookie", token_b.as_str())], &[]).await;
+    assert_eq!(resp.status, 401, "B token refused under A's secret");
+
+    // Switching folder reloads: B's token now passes, A's is refused.
+    loader.try_configure(&gateway, Some(&folder_b.clone()));
+    assert_eq!(
+        loader.loaded_folder(),
+        Some(folder_b.clone()),
+        "B now loaded"
+    );
+    let resp = call(addr, "GET", "/chat/x", &[("cookie", token_b.as_str())], &[]).await;
+    assert_eq!(resp.status, 503, "B token passes under B's secret");
+    let resp = call(addr, "GET", "/chat/x", &[("cookie", token_a.as_str())], &[]).await;
+    assert_eq!(resp.status, 401, "A token refused under B's secret");
+
+    // Same folder again: no reload, even though the files changed under it.
+    let gateway_dir_b = folder_b.join("backend").join("gateway");
+    std::fs::write(gateway_dir_b.join(".env"), "JWT_SECRET=jwt-b2-synthetic\n")
+        .expect("rewrite B jwt");
+    loader.try_configure(&gateway, Some(&folder_b.clone()));
+    let resp = call(addr, "GET", "/chat/x", &[("cookie", token_b.as_str())], &[]).await;
+    assert_eq!(resp.status, 503, "still B's first secret until a reload");
+    let token_b2 = cookie(&signed_token("jwt-b2-synthetic"));
+    let resp = call(
+        addr,
+        "GET",
+        "/chat/x",
+        &[("cookie", token_b2.as_str())],
+        &[],
+    )
+    .await;
+    assert_eq!(resp.status, 401, "B2 not loaded yet");
+
+    // Invalidation (the pick-folder path) reloads at once: B2's token now
+    // passes and B's first token is refused.
+    loader.invalidate();
+    loader.try_configure(&gateway, Some(&folder_b.clone()));
+    let token_b2 = cookie(&signed_token("jwt-b2-synthetic"));
+    let resp = call(
+        addr,
+        "GET",
+        "/chat/x",
+        &[("cookie", token_b2.as_str())],
+        &[],
+    )
+    .await;
+    assert_eq!(resp.status, 503, "B2 token passes after reload");
+    let resp = call(addr, "GET", "/chat/x", &[("cookie", token_b.as_str())], &[]).await;
+    assert_eq!(resp.status, 401, "B's first token refused after reload");
+
+    // A folder that cannot load clears the gateway instead of silently
+    // keeping the previous folder's secrets: unconfigured 503s, /api ok.
+    loader.invalidate();
+    loader.try_configure(&gateway, Some(&folder_c));
+    assert!(
+        !gateway.is_configured(),
+        "bad new folder clears the gateway"
+    );
+    assert_eq!(loader.loaded_folder(), None);
+    let resp = call(addr, "GET", "/api", &[], &[]).await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.text(), BODY_API);
+    let resp = call(addr, "GET", "/chat/x", &[], &[]).await;
+    assert_eq!(resp.status, 503);
+    assert_eq!(resp.text(), BODY_503_DEFAULT);
+
+    server.shutdown().await;
+    for folder in [&folder_a, &folder_b, &folder_c] {
+        let _ = std::fs::remove_dir_all(folder);
+    }
+}
+
+#[tokio::test]
+async fn slow_upstream_headers_are_not_timed_out_by_the_gateway() {
+    let redis = start_redis(RedisMode::Map(session_map(&[(
+        "session:sid-1",
+        r#"{"userId":"user-1"}"#,
+    )])))
+    .await;
+    let (auth_addr, _a) = start_stub(200, vec![], b"a".to_vec()).await;
+    let (chat_addr, _c) = start_stub_delayed(
+        200,
+        vec![("content-type".into(), "text/plain".into())],
+        b"slow-ok".to_vec(),
+        Duration::from_millis(1200),
+    )
+    .await;
+    let (agent_addr, _g) = start_stub(200, vec![], b"g".to_vec()).await;
+    let (cook_addr, _k) = start_stub(200, vec![], b"k".to_vec()).await;
+    let cfg = GatewayConfig {
+        jwt_secret: Secret::new(JWT_SECRET),
+        redis: RedisTarget {
+            host: "127.0.0.1".into(),
+            port: redis.port(),
+            password: None,
+        },
+        service_key: Secret::new(SERVICE_KEY),
+        upstreams: Upstreams {
+            auth: uri_for(auth_addr),
+            chat: uri_for(chat_addr),
+            agent: uri_for(agent_addr),
+            cookbook: uri_for(cook_addr),
+        },
+        allowed_origins: vec!["http://localhost:5173".into()],
+    };
+    let gateway = Gateway::new();
+    gateway.configure(cfg);
+    let server = serve_gateway(gateway, 0).await.expect("serve");
+    let addr = SocketAddr::from(([127, 0, 0, 1], server.port()));
+    let ck = cookie(&valid_token());
+    let started = Instant::now();
+    let resp = call(addr, "GET", "/chat/x", &[("cookie", ck.as_str())], &[]).await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.text(), "slow-ok");
+    assert!(
+        started.elapsed() >= Duration::from_millis(1100),
+        "the gateway waited for the slow headers"
+    );
+    server.shutdown().await;
 }

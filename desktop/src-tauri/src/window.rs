@@ -103,8 +103,13 @@ async fn nexus_start_services(
     let folder = shell.settings.project_folder();
     let outcome = start_services(&shell.compose, folder.as_deref(), &shell.gateway).await;
     // Whatever the outcome, the next status() may retry loading the config.
+    // On success start_services already loaded this folder's configuration
+    // into the gateway; record that so status() does not reload it.
     shell.gateway_loader.invalidate();
     if outcome.ok {
+        if let Some(folder) = folder.as_deref() {
+            shell.gateway_loader.note_loaded(folder);
+        }
         shell.health.invalidate();
     }
     Ok(outcome)
@@ -152,6 +157,9 @@ async fn nexus_pick_project_folder(
         .settings
         .set_project_folder(&folder)
         .map_err(|error| error.to_string())?;
+    // The next status() reloads the gateway configuration from the new
+    // folder at once (or clears it if that folder cannot load).
+    shell.gateway_loader.invalidate();
     let mut outcome = Outcome::succeeded("project-folder-selected", "Project folder selected.");
     outcome.project_folder = Some(folder.to_string_lossy().into_owned());
     Ok(outcome)

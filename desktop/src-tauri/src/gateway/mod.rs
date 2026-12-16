@@ -91,6 +91,15 @@ impl Gateway {
         *self.runtime.write().expect("gateway lock poisoned") = Some(runtime);
     }
 
+    /// Returns the gateway to the unconfigured state (`/api` answers,
+    /// everything else 503): the loaded folder changed and its replacement
+    /// configuration could not be loaded, so the previous folder's secrets
+    /// must not silently stay in effect. In-flight requests keep the
+    /// snapshot they started with.
+    pub fn clear(&self) {
+        *self.runtime.write().expect("gateway lock poisoned") = None;
+    }
+
     pub fn is_configured(&self) -> bool {
         self.runtime
             .read()

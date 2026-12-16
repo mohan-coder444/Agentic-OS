@@ -17,7 +17,6 @@ use std::error::Error as StdError;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::Request;
@@ -33,10 +32,11 @@ use super::config::GatewayConfig;
 use super::cors;
 use super::errors;
 
-// Agent runs can take a minute or more; RC3 imposes no proxy timeout on
-// the response body. Headers get a generous bound so a wedged service
-// cannot pin the gateway forever.
-const HEADER_TIMEOUT: Duration = Duration::from_secs(300);
+// No timeout on waiting for upstream response headers, exactly as RC3:
+// express-http-proxy sets none, and long agent runs (whose own local-model
+// abort is the services' business, at 300 s) can legitimately take minutes
+// to produce headers. A client disconnect still cancels the upstream
+// request: dropping this future drops the hyper request with it.
 
 type BoxError = Box<dyn StdError + Send + Sync>;
 pub type GatewayClient = Client<HttpConnector, LockedStreamBody>;
@@ -168,8 +168,8 @@ pub async fn forward(
         Ok(request) => request,
         Err(_) => return with_cors(errors::proxy_reset(), cors_headers),
     };
-    match tokio::time::timeout(HEADER_TIMEOUT, client.request(hyper_request)).await {
-        Ok(Ok(upstream_response)) => {
+    match client.request(hyper_request).await {
+        Ok(upstream_response) => {
             let (parts, upstream_body) = upstream_response.into_parts();
             let mut response = Response::new(Body::new(upstream_body));
             *response.status_mut() = parts.status;
@@ -195,9 +195,7 @@ pub async fn forward(
             }
             response
         }
-        Ok(Err(error)) if is_refused(&error) => {
-            with_cors(errors::service_unavailable(), cors_headers)
-        }
+        Err(error) if is_refused(&error) => with_cors(errors::service_unavailable(), cors_headers),
         _ => with_cors(errors::proxy_reset(), cors_headers),
     }
 }

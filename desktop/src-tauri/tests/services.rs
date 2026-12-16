@@ -590,6 +590,203 @@ fn the_configurer_caches_a_failed_attempt_for_its_ttl() {
     assert!(gateway.is_configured());
 }
 
+#[test]
+fn the_configurer_clears_the_gateway_when_a_new_folder_cannot_load() {
+    let loader = GatewayConfigurer::with_ttl(Duration::from_secs(60));
+    let gateway = Gateway::new();
+
+    let folder_a = temp_dir("cfg-reload-a");
+    write_gateway_env(&folder_a);
+    std::fs::write(
+        folder_a.join(".env"),
+        "NEXUS_SERVICE_KEY=key-a-test-value\n",
+    )
+    .unwrap();
+    loader.try_configure(&gateway, Some(&folder_a));
+    assert!(gateway.is_configured());
+    assert_eq!(loader.loaded_folder(), Some(folder_a.clone()));
+
+    // A different folder with no gateway env file: the load fails, and the
+    // previous folder's configuration must not silently stay in effect.
+    let folder_b = temp_dir("cfg-reload-b");
+    loader.invalidate();
+    loader.try_configure(&gateway, Some(&folder_b));
+    assert!(
+        !gateway.is_configured(),
+        "a failed load of the new folder clears the gateway"
+    );
+    assert_eq!(loader.loaded_folder(), None);
+
+    // note_loaded (the startServices path): a manually configured gateway
+    // is recorded as loaded from its folder, so the same folder is not
+    // reloaded-and-cleared by a later status().
+    let gateway = Gateway::new();
+    gateway.configure(load_gateway_config(&folder_a).unwrap());
+    let loader = GatewayConfigurer::with_ttl(Duration::from_secs(60));
+    loader.note_loaded(&folder_a);
+    loader.try_configure(&gateway, Some(&folder_a));
+    assert!(gateway.is_configured());
+    assert_eq!(loader.loaded_folder(), Some(folder_a));
+}
+
+// --- Symlinked .env -------------------------------------------------------
+
+#[cfg(windows)]
+fn dir_file_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[cfg(windows)]
+#[test]
+fn ensure_key_writes_through_a_symlink() {
+    let root = temp_dir("key-symlink");
+    let real_dir = root.join("real");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    let target = real_dir.join("real.env");
+    let original = "REDIS_PASSWORD=x\n";
+    std::fs::write(&target, original).unwrap();
+    let link = root.join(".env");
+    if let Err(error) = std::os::windows::fs::symlink_file(&target, &link) {
+        println!("SKIP symlink test: creating a symlink failed ({error}); developer mode required");
+        return;
+    }
+
+    assert_eq!(ensure_service_key(&link).unwrap(), KeyOutcome::Created);
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "the link stays a link"
+    );
+    let content = std::fs::read_to_string(&target).unwrap();
+    assert!(
+        content.starts_with(original),
+        "the real file keeps every original byte: {content:?}"
+    );
+    assert_eq!(
+        content
+            .lines()
+            .filter(|line| line.starts_with("NEXUS_SERVICE_KEY="))
+            .count(),
+        1
+    );
+    assert_valid_key(key_value(&content).expect("a generated key"));
+    for dir in [&root, &real_dir] {
+        assert!(
+            !dir_file_names(dir)
+                .iter()
+                .any(|name| name.contains(".tmp-")),
+            "no temp file left in {}",
+            dir.display()
+        );
+    }
+
+    // Already present through the link: nothing changes anywhere.
+    let after_first = std::fs::read(&target).unwrap();
+    assert_eq!(ensure_service_key(&link).unwrap(), KeyOutcome::Present);
+    assert_eq!(std::fs::read(&target).unwrap(), after_first);
+}
+
+#[cfg(windows)]
+#[test]
+fn ensure_key_refuses_a_dangling_symlink() {
+    let root = temp_dir("key-dangling");
+    let missing = root.join("missing.env");
+    let link = root.join(".env");
+    if let Err(error) = std::os::windows::fs::symlink_file(&missing, &link) {
+        println!("SKIP symlink test: creating a symlink failed ({error}); developer mode required");
+        return;
+    }
+
+    assert!(
+        ensure_service_key(&link).is_err(),
+        "a dangling link is an error, not a new file"
+    );
+    assert!(!missing.exists(), "no target file was created");
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(
+        !dir_file_names(&root)
+            .iter()
+            .any(|name| name.contains(".tmp-")),
+        "no temp file left behind"
+    );
+}
+
+// --- Stop without a key ---------------------------------------------------
+
+#[tokio::test]
+async fn stop_without_a_key_passes_the_placeholder_and_never_writes_env() {
+    let f = fake_with_env(
+        "stopnokey",
+        "ok",
+        LONG,
+        &[("NEXUS_FAKE_DOCKER_RECORD_ENV", "1")],
+    );
+    let project = temp_dir("stop-nokey-project");
+    let original = "REDIS_PASSWORD=x\n";
+    std::fs::write(project.join(".env"), original).unwrap();
+
+    assert_eq!(
+        stop_services(&f.compose, Some(&project)).await,
+        Outcome::succeeded("stopped", "Nexus AI services stopped.")
+    );
+    let log = calls(&f.log);
+    assert!(
+        log.iter().any(|line| line.ends_with("compose|stop")),
+        "{log:?}"
+    );
+    assert!(
+        log.iter()
+            .any(|line| line == "env\tNEXUS_SERVICE_KEY=stop-only-placeholder"),
+        "the placeholder reaches the compose child only: {log:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join(".env")).unwrap(),
+        original,
+        "Stop never writes .env"
+    );
+}
+
+#[tokio::test]
+async fn stop_with_a_key_does_not_set_the_variable() {
+    let f = fake_with_env(
+        "stopwithkey",
+        "ok",
+        LONG,
+        &[("NEXUS_FAKE_DOCKER_RECORD_ENV", "1")],
+    );
+    let project = temp_dir("stop-withkey-project");
+    let original = "NEXUS_SERVICE_KEY=synthetic-stop-key\n";
+    std::fs::write(project.join(".env"), original).unwrap();
+
+    assert_eq!(
+        stop_services(&f.compose, Some(&project)).await,
+        Outcome::succeeded("stopped", "Nexus AI services stopped.")
+    );
+    let log = calls(&f.log);
+    assert!(
+        log.iter()
+            .any(|line| line == "env\tNEXUS_SERVICE_KEY=unset"),
+        "the folder's own key stays in effect, nothing injected: {log:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join(".env")).unwrap(),
+        original
+    );
+}
+
 // --- Health --------------------------------------------------------------
 
 // A one-route HTTP server that answers every request with `status` and

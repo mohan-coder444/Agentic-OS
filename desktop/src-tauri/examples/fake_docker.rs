@@ -20,6 +20,16 @@ fn main() {
     };
     let cwd = std::env::current_dir().expect("cwd");
     append(&format!("{}\t{}", cwd.display(), args.join("|")));
+    // Opt-in environment recording for the stop-placeholder tests: presence
+    // only (the placeholder literal or "set"), never an arbitrary value.
+    if std::env::var_os("NEXUS_FAKE_DOCKER_RECORD_ENV").is_some() {
+        let recorded = match std::env::var("NEXUS_SERVICE_KEY") {
+            Ok(value) if value == "stop-only-placeholder" => "stop-only-placeholder".to_string(),
+            Ok(_) => "set".to_string(),
+            Err(_) => "unset".to_string(),
+        };
+        append(&format!("env\tNEXUS_SERVICE_KEY={recorded}"));
+    }
 
     // The Tauri smoke points this shim at the real docker for `run` calls
     // only (the attendance verifier's isolated runner), so a live edit can

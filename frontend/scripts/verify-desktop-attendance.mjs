@@ -41,6 +41,12 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createTestSession } from "./test-session.mjs";
 import { closeTauri, launchTauri, realProfileVerdict } from "./tauri-proof.mjs";
+import {
+  resolveProjectFolder,
+  runGatewayPrerequisite,
+  seedProfileSettings,
+  waitForEmbeddedGateway,
+} from "./tauri-proof-gateway.mjs";
 
 const here = fileURLToPath(new URL(".", import.meta.url));
 const frontendDir = resolve(here, "..");
@@ -494,6 +500,16 @@ async function main() {
   const startedAt = new Date().toISOString();
   const profileA = await mkdtemp(join(tmpdir(), "nexus-attendance-a-"));
   const profileB = await mkdtemp(join(tmpdir(), "nexus-attendance-b-"));
+  if (tauriMode) {
+    // A fresh profile has no project folder, so the in-app gateway would
+    // never be configured. Seed settings.json once per profile, right
+    // after the profile dirs exist and before any launch; the helper
+    // leaves an already-correct file untouched on relaunches. The folder
+    // is a path, not a secret.
+    const projectFolder = resolveProjectFolder(process.env, testRoot);
+    await seedProfileSettings(profileA, projectFolder);
+    await seedProfileSettings(profileB, projectFolder);
+  }
   let sessionA = null;
   let sessionB = null;
   let ownerA = "";
@@ -544,13 +560,27 @@ async function main() {
     summary.prerequisites.firebaseWebConfig = true;
     pass("firebase web configuration", "public desktop build values read from the configured root");
 
-    const gatewayUp = await checkGateway();
-    summary.prerequisites.gateway = gatewayUp;
-    if (!gatewayUp) {
-      block("gateway", `${GATEWAY}/auth/me did not answer`);
+    // Tauri mode: nothing listens on 8005 until the app launches (it owns
+    // the embedded gateway), so probe the four services directly and
+    // require 8005 free. Electron mode keeps checkGateway() unchanged.
+    const gatewayResult = await runGatewayPrerequisite({
+      tauriMode,
+      checkElectronGateway: checkGateway,
+    });
+    summary.prerequisites.gateway = gatewayResult.ok;
+    if (!gatewayResult.ok) {
+      block(
+        "gateway",
+        gatewayResult.mode === "tauri"
+          ? gatewayResult.detail
+          : `${GATEWAY}/auth/me did not answer`,
+      );
       throw new Error("blocked-gateway");
     }
-    pass("gateway is reachable", "anonymous /auth/me answered");
+    pass(
+      "gateway is reachable",
+      gatewayResult.mode === "tauri" ? gatewayResult.detail : "anonymous /auth/me answered",
+    );
 
     const worker = await checkWorker();
     summary.prerequisites.worker = worker.ok;
@@ -614,6 +644,19 @@ async function main() {
     let launched = await launchApp(profileA);
     appA = launched.app;
     let page = launched.page;
+    if (tauriMode) {
+      // The app binds its embedded gateway in the background; wait for it
+      // before signing in. Success adds no step; failure aborts like the
+      // entry-missing fatal failure below.
+      const embeddedUp = await waitForEmbeddedGateway();
+      if (!embeddedUp) {
+        fail(
+          "embedded gateway answers",
+          `${GATEWAY}/auth/me did not answer 401 or 200 within 30 s of the first launch`,
+        );
+        throw new Error("embedded-gateway-missing");
+      }
+    }
     await signIn(appA, page, sessionA);
     await openBuild(page);
 
@@ -896,7 +939,7 @@ async function main() {
   } catch (error) {
     if (blockedReason) {
       // Already recorded precisely.
-    } else if (!["entry-missing", "blocked-environment", "blocked-gateway", "blocked-worker", "blocked-image", "blocked-port", "blocked-session", "build-failed", "blocked-flow-a", "blocked-flow-b", "blocked-build", "blocked-data-root"].includes(error.message)) {
+    } else if (!["entry-missing", "embedded-gateway-missing", "blocked-environment", "blocked-gateway", "blocked-worker", "blocked-image", "blocked-port", "blocked-session", "build-failed", "blocked-flow-a", "blocked-flow-b", "blocked-build", "blocked-data-root"].includes(error.message)) {
       unexpected = error;
       fail("verification run completed", describe(error));
     }

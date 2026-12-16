@@ -97,3 +97,124 @@ Note: the first release build in this worktree needed `frontend/dist`
 `node desktop/build-tauri.mjs --frontend-only` using the test root's
 dependencies. `frontend/dist` and `node_modules` are gitignored; nothing
 from that build is committed.
+
+# Stage 2 (Task 5): proof and measurements through the in-app gateway
+
+Date: 2026-12-16. Build: release exe from `645fa1f` (Tasks 1-4), 18,986,496
+bytes. Test scripts: `dc5f6f3` (proof), `774ef88` (measurement).
+
+## Switching the real stack
+
+The owner's first "Start services" used the original checkout as the project
+folder. That folder has the old Compose file: it recreates the Node gateway
+and publishes no host ports for the four services, so the app reported
+"The auth service is not running." (auth answered 200 inside Docker, and the
+Windows probe on 127.0.0.1:8001 was refused). Nothing was lost: the original
+`.env` hash, all volumes and all seven containers were intact. This was an
+instruction error, not an app fault, but it shows the folder must hold the
+Stage 2 Compose file.
+
+Recovery used `D:\AisOS-projects\Nexus-Stage2-Runtime`: the Stage 2
+`docker-compose.yml` copied byte-for-byte, an override that names the project
+`1cortexai`, pins five locally built images `nexus-stage2-local-*:645fa1f`
+(layers identical to the replay images) and mounts the original Firebase key
+read-only, plus symbolic links to the original `.env` files. Docker's dry run
+showed `rm -sf gateway` removing only the old gateway and `up -d` recreating
+only auth, chat, agent and cookbook; redis and chromadb config hashes matched
+the running containers. The owner then chose that folder and clicked Start
+services.
+
+Verified afterwards (controller, not the implementer):
+
+- six `1cortexai` containers, no gateway container; redis (`04d0a9fb3a0e`) and
+  chromadb (`b2e3776f1e4b`) unchanged; agent, auth, chat and cookbook
+  recreated on the Stage 2 images;
+- 8001-8004 published on `127.0.0.1` only; `GET /api` returns 200 on each;
+- unkeyed `GET` on `/auth/me` (8001), `/conversations` (8002),
+  `/agent/health` (8003) and `/hardware` (8004) returns 403;
+- port 8005 held by `nexus-ai-desktop` on `127.0.0.1` and `::1`;
+- original root `.env` hash prefix `94D8456D257DA576` unchanged throughout;
+  no `.env.tmp*` file left in the project folder.
+
+Not confirmed: whether Google sign-in worked after the switch (the owner has
+not reported it).
+
+## Desktop proof: 29 PASS / 0 FAIL / 0 BLOCKED
+
+`NEXUS_TAURI_EXE=<release exe> NEXUS_TEST_ROOT=<original checkout>
+NEXUS_PROJECT_FOLDER=<Nexus-Stage2-Runtime> node
+frontend/scripts/verify-desktop-attendance.mjs`, first attempt, warm
+`qwen2.5-coder:3b`. Step names and order are identical to the Stage 1 proof
+(`rust/stage1/desktop-proof.json`); the 12 shared checks passed. The rejected
+Present edit left the published snapshot byte-identical (244 bytes). The proof
+now seeds each disposable profile's `settings.json` with the project folder
+and requires the four services plus a free port 8005 before launch; the app's
+own gateway answers `/auth/me` before sign-in. The real profile
+(`%APPDATA%\nexus-ai-desktop`) was not changed by the run.
+
+Leftovers: about 22 proof profile folders from 2026-12-16 and roughly 200
+older ones remain in `%TEMP%` (`nexus-attendance-*`); not removed without
+permission.
+
+## Measurements (Tauri, in-app gateway, six containers)
+
+`pwsh rust/stage0/measure.ps1 -Phase running -Shell Tauri -App <exe> -Gateway
+http://127.0.0.1:8005 -ExpectedContainers 6 -ProjectFolder <runtime folder>`.
+Fresh temporary profile per launch, 12 s settle, 30 requests on one
+keep-alive connection after one warm-up. The gateway is timed after the
+memory readings, and only after the listener on 8005 is shown to belong to the
+launched process.
+
+| | Stage 2 run 1 | Stage 2 run 2 | Stage 1 Tauri (run 1 / 2) |
+|---|---|---|---|
+| App RAM, working-set sum (MB) | 413.1 | 411.7 | 420.1 / 416.6 |
+| App processes | 7 | 7 | 7 / 7 |
+| Time to window (s) | 1.90 | 0.60 | 1.63 / 0.55 |
+| Gateway median / p90 (ms) | 0.2 / 0.3 | 0.2 / 0.2 | 1.8 / 3.3, 1.5 / 2.4 |
+| Containers (MB) | 266.5 | 268.1 | 308.3 / 309.4 |
+| Docker running / vmmemWSL (MB) | 1453.0 / 1224.4 | 1446.9 / 1220.6 | 1592.0 / 1162.8, 1510.0 / 1075.3 |
+| Free RAM all running (MB) | 2161 | 2245 | 2848 / 3010 |
+| Containers running | 6 | 6 | 7 |
+
+What this shows:
+
+- Container memory fell about 41 MB (309 to 267 MB) because the Node gateway
+  container is gone. This is the one change Stage 2 should cause, and it
+  appears.
+- The app's working set did not grow although it now contains the gateway
+  (about 412 MB against 418 MB). It is not a saving; the difference is within
+  the Stage 1 run-to-run spread.
+- Gateway `/api` median fell from about 1.6 ms to 0.2 ms. These are different
+  requests than a chat call; it is a small-request figure only.
+- Free RAM and the WSL VM reading are not better than Stage 1 (free RAM 2.2 GB
+  against 2.8-3.0 GB; vmmemWSL 1.22 GB against 1.08-1.16 GB). The VM figure
+  drifts with uptime (about 30 h now, against about 5 h then), the model and
+  other Windows tenants. These readings do not support a claim of lower
+  total RAM, and no such claim is made. Docker and the model remain the bulk
+  of the footprint, as Stage 1 said; Stages 4-5 address them.
+- Run 1 was the first launch since the previous day (89,508 s since the last
+  measured launch, `coldStart: true`), which explains 1.90 s against 0.60 s.
+  Run 2 followed 36 s later.
+- Profiles are not matched with Electron; compare only with Stage 1's Tauri
+  readings, which used the same method.
+
+Disclosure: the first measurement attempt (against the script as it was)
+aborted before launching anything, because it probed port 8005 before the app
+existed. The script was changed and reviewed (two review rounds; the first
+found that a port check failed open and that the script did not confirm the
+responder was the app it launched). Both fixes are in `774ef88`.
+
+## Review notes
+
+Task 4 needed one fix round (the `.env` temporary copy was not removed when
+the write failed; fixed with three smaller items). The proof change (`dc5f6f3`)
+was approved with four Minor items not fixed: the settings seed runs outside
+the main `try`, only 127.0.0.1 is probed for 8005, the 30 s poll can overshoot
+by one 3 s attempt, and the test doubles for `fetch` are thin.
+
+## Still open
+
+- Whole-branch review and local integration into `rust/migration-design`.
+- Owner confirmation that Google sign-in works on the Stage 2 folder.
+- A stopped container from an unrelated project (`nexusocismoke…-gateway-1`)
+  exists; it was left alone.

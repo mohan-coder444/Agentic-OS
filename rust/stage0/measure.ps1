@@ -221,6 +221,19 @@ function Get-GatewayMode {
   return "external"
 }
 
+function Resolve-ProjectFolderPath {
+  param([AllowNull()][AllowEmptyString()][string]$Path)
+  if ([string]::IsNullOrWhiteSpace($Path)) { return $Path }
+  $candidate = $Path
+  if (-not [System.IO.Path]::IsPathRooted($candidate)) {
+    $candidate = Join-Path (Get-Location).Path $candidate
+  }
+  $normalized = [System.IO.Path]::GetFullPath($candidate)
+  $root = [System.IO.Path]::GetPathRoot($normalized)
+  if ($normalized.Length -gt $root.Length) { $normalized = $normalized.TrimEnd('\', '/') }
+  return $normalized
+}
+
 function New-TauriSettingsJson {
   param([Parameter(Mandatory = $true)][string]$ProjectFolder)
   return ([ordered]@{ projectFolder = $ProjectFolder } | ConvertTo-Json -Depth 2)
@@ -230,19 +243,34 @@ function Test-GatewayPortBusy {
   param(
     [int]$Port = 8005,
     [string[]]$Addresses = @("127.0.0.1", "::1"),
-    [scriptblock]$IsListening
+    [scriptblock]$IsListening,
+    [scriptblock]$GetListeners
   )
-  foreach ($addr in $Addresses) {
-    $listening = $false
-    if ($IsListening) {
-      $listening = [bool](& $IsListening $addr $Port)
-    } else {
-      try {
-        $endpoints = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
-        $listening = @($endpoints | Where-Object { $_.Port -eq $Port -and @($addr, "0.0.0.0", "::") -contains $_.Address.ToString() }).Count -gt 0
-      } catch { $listening = $false }
+  if (-not $IsListening) {
+    # Enumeration branch (the default, or an injected -GetListeners seam in
+    # tests). Fail closed: if the listeners cannot be enumerated we cannot
+    # know the port is free, so throw instead of reporting "not busy".
+    try {
+      if ($GetListeners) {
+        $endpoints = @(& $GetListeners $Port)
+      } else {
+        $endpoints = @([System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners())
+      }
+    } catch {
+      $reason = (($_.Exception.Message -split "\r?\n")[0]).Trim()
+      if ([string]::IsNullOrWhiteSpace($reason)) { $reason = "$_" }
+      throw "Cannot determine whether port $Port is free: $reason"
     }
-    if ($listening) { return $true }
+    $wantedAddresses = @($Addresses) + @("0.0.0.0", "::")
+    foreach ($endpoint in $endpoints) {
+      if ($null -eq $endpoint) { continue }
+      if (-not $endpoint.PSObject.Properties["Port"] -or -not $endpoint.PSObject.Properties["Address"]) { continue }
+      if ([int]$endpoint.Port -eq $Port -and ($wantedAddresses -contains [string]$endpoint.Address)) { return $true }
+    }
+    return $false
+  }
+  foreach ($addr in $Addresses) {
+    if ([bool](& $IsListening $addr $Port)) { return $true }
   }
   return $false
 }
@@ -258,14 +286,21 @@ function Wait-GatewayReady {
   $lastError = "no attempt made"
   $attempts = 0
   while ($true) {
+    # Deadline-aware: never start an attempt past the deadline, and cap each
+    # attempt's fetch timeout at min(5 s, remaining time).
+    $remainingSeconds = ($deadline - (Get-Date)).TotalSeconds
+    if ($remainingSeconds -le 0) {
+      throw "Gateway $Url did not return 200 within $TimeoutSeconds s after $attempts attempt(s); last error: $lastError"
+    }
+    $attemptTimeoutSeconds = [math]::Min(5.0, $remainingSeconds)
     $attempts++
     try {
       if ($Fetch) {
-        $result = & $Fetch $Url
+        $result = & $Fetch $Url $attemptTimeoutSeconds
       } else {
         $probeClient = [System.Net.Http.HttpClient]::new()
         try {
-          $probeClient.Timeout = [TimeSpan]::FromSeconds(5)
+          $probeClient.Timeout = [TimeSpan]::FromSeconds($attemptTimeoutSeconds)
           $result = [int]$probeClient.GetAsync($Url).GetAwaiter().GetResult().StatusCode
         } finally { $probeClient.Dispose() }
       }
@@ -290,6 +325,53 @@ function Wait-GatewayReady {
     }
     Start-Sleep -Milliseconds ([math]::Min($IntervalMs, [math]::Max(1, $remainingMs)))
   }
+}
+
+function Assert-GatewayListenerOwned {
+  param(
+    [int]$Port = 8005,
+    [int[]]$Pids = @(),
+    [scriptblock]$GetConnections
+  )
+  # Fail closed: if the listening connections cannot be queried, throw
+  # instead of assuming the in-app gateway is the process answering.
+  try {
+    if ($GetConnections) {
+      $connections = @(& $GetConnections $Port)
+    } else {
+      try {
+        $connections = @(Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction Stop)
+      } catch {
+        # Get-NetTCPConnection throws when nothing matches; that is a plain
+        # "no listener" (handled below), not a query failure.
+        if ($_.Exception.Message -match "No matching") { $connections = @() } else { throw }
+      }
+    }
+  } catch {
+    $reason = (($_.Exception.Message -split "\r?\n")[0]).Trim()
+    if ([string]::IsNullOrWhiteSpace($reason)) { $reason = "$_" }
+    throw "Cannot determine who listens on port ${Port}: $reason"
+  }
+  $matchedOwners = @()
+  foreach ($conn in @($connections)) {
+    if ($null -eq $conn) { continue }
+    $localAddress = $null
+    if ($conn.PSObject.Properties["LocalAddress"]) { $localAddress = [string]$conn.LocalAddress }
+    if ($localAddress -and @("127.0.0.1", "::1") -notcontains $localAddress) { continue }
+    $owner = $null
+    foreach ($prop in @("OwningProcess", "OwningProcessId", "ProcessId", "Id", "Pid")) {
+      if ($conn.PSObject.Properties[$prop] -and $null -ne $conn.$prop) {
+        try { $owner = [int]$conn.$prop } catch { $owner = $null }
+        break
+      }
+    }
+    if ($null -ne $owner) { $matchedOwners += $owner } else { $matchedOwners += -1 }
+  }
+  if ($matchedOwners.Count -eq 0) { throw "No listener on port $Port for 127.0.0.1/::1" }
+  foreach ($ownerPid in $matchedOwners) {
+    if (@($Pids) -contains $ownerPid) { return $true }
+  }
+  throw "Port $Port is answered by a process that this run did not launch"
 }
 
 # Main body. Skipped when dot-sourced (rust/stage1/measure.test.ps1 uses
@@ -319,7 +401,8 @@ if (-not (Test-Path -LiteralPath $App)) { throw "App not found: $App" }
 $gatewayMode = Get-GatewayMode -Shell $Shell -ProjectFolder $ProjectFolder
 $inAppGateway = $gatewayMode -eq "in-app"
 if ($inAppGateway) {
-  if (-not (Test-Path -LiteralPath $ProjectFolder -PathType Container)) { throw "Project folder does not exist (or is not a folder): $ProjectFolder" }
+  $ProjectFolder = Resolve-ProjectFolderPath -Path $ProjectFolder
+  if (-not (Test-Path -LiteralPath $ProjectFolder -PathType Container)) { throw "The project folder does not exist or is not a directory" }
   if (Test-GatewayPortBusy -Port 8005) { throw "Something already listens on 127.0.0.1:8005 or [::1]:8005; the in-app gateway launched with the app must own port 8005 - close whatever is using it first" }
 }
 $exeBytes = (Get-Item -LiteralPath $App).Length
@@ -460,6 +543,12 @@ try {
     $launchTime = Get-Date
     # Launch time minus 2 s is an intentional clock-granularity tolerance for CreationDate checks.
     $tauriLaunchTimeForTree = $launchTime.AddSeconds(-2)
+    if ($inAppGateway -and (Test-GatewayPortBusy -Port 8005)) {
+      # Re-check immediately before launch (after container stats and the
+      # Ollama warm-up): port 8005 must still be free for the in-app gateway.
+      # Throwing here still runs the finally cleanup of the temp profile.
+      throw "Something already listens on 127.0.0.1:8005 or [::1]:8005; the in-app gateway launched with the app must own port 8005 - close whatever is using it first"
+    }
     $tauriProcess = [System.Diagnostics.Process]::Start($psi)
     $launchedPid = $tauriProcess.Id
     $appStartSeconds = $null
@@ -485,15 +574,26 @@ try {
       # and free-RAM readings so the probe load cannot distort them.
       $url = ($Gateway.TrimEnd("/")) + "/api"
       $fetchGateway = {
-        param($u)
+        param($u, $timeoutSeconds)
+        $effectiveTimeoutSeconds = 5.0
+        if ($null -ne $timeoutSeconds) { $effectiveTimeoutSeconds = [math]::Min(5.0, [double]$timeoutSeconds) }
         $probeClient = [System.Net.Http.HttpClient]::new()
         try {
-          $probeClient.Timeout = [TimeSpan]::FromSeconds(5)
+          $probeClient.Timeout = [TimeSpan]::FromSeconds($effectiveTimeoutSeconds)
           $probeResp = $probeClient.GetAsync($u).GetAwaiter().GetResult()
           return [int]$probeResp.StatusCode
         } finally { $probeClient.Dispose() }
       }
       $null = Wait-GatewayReady -Url $url -Fetch $fetchGateway -TimeoutSeconds 30 -IntervalMs 250
+      # Before any timed GETs, prove the process answering on the gateway
+      # port is this run's app (launched pid or a captured descendant), not
+      # a foreign listener that grabbed 8005 during startup.
+      $gatewayPort = 8005
+      try {
+        $parsedGateway = [System.Uri]$Gateway
+        if ($parsedGateway.Port -gt 0) { $gatewayPort = $parsedGateway.Port }
+      } catch { $gatewayPort = 8005 }
+      $null = Assert-GatewayListenerOwned -Port $gatewayPort -Pids (@($launchedPid) + @($tauriDescIds))
       $client = [System.Net.Http.HttpClient]::new()
       try {
         $client.Timeout = [TimeSpan]::FromSeconds(10)

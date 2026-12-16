@@ -119,4 +119,92 @@ try {
 } catch { $statusMessage = $_.Exception.Message }
 Assert-True ($statusMessage -match "503") "poll timeout on non-200 reports the status: $statusMessage"
 
+# --- Fix round 1: fail-closed port check (enumeration seam) ----------------
+Assert-True (Test-GatewayPortBusy -Port 8005 -GetListeners { @([pscustomobject]@{ Port = 8005; Address = "0.0.0.0" }) }) "enumerated wildcard 0.0.0.0 listener counts busy"
+Assert-True (Test-GatewayPortBusy -Port 8005 -GetListeners { @([pscustomobject]@{ Port = 8005; Address = "::" }) }) "enumerated wildcard :: listener counts busy"
+Assert-True (-not (Test-GatewayPortBusy -Port 8005 -GetListeners { @([pscustomobject]@{ Port = 8006; Address = "0.0.0.0" }) })) "enumerated listener on another port does not count"
+
+$enumFailMessage = $null
+try {
+  Test-GatewayPortBusy -Port 8005 -GetListeners { throw "mock enumeration unavailable" } | Out-Null
+} catch { $enumFailMessage = $_.Exception.Message }
+Assert-True ($enumFailMessage -match "Cannot determine whether port 8005 is free") "enumeration failure fails closed with clear message: $enumFailMessage"
+Assert-True ($enumFailMessage -match "mock enumeration unavailable") "enumeration failure preserves the reason: $enumFailMessage"
+
+# --- Fix round 1: project folder resolution --------------------------------
+Assert-True ((Resolve-ProjectFolderPath -Path 'C:\alpha\beta\..\gamma\') -eq 'C:\alpha\gamma') "absolute project folder path is normalized"
+Push-Location $PSScriptRoot
+try {
+  $relativeResolved = Resolve-ProjectFolderPath -Path "..\stage0"
+  $relativeExpected = (Resolve-Path -LiteralPath "..\stage0").Path
+} finally { Pop-Location }
+Assert-True ([System.IO.Path]::IsPathFullyQualified($relativeResolved)) "relative project folder resolves to an absolute path"
+Assert-True ($relativeResolved -eq $relativeExpected) "relative project folder resolves against the current location, got '$relativeResolved' expected '$relativeExpected'"
+
+# --- Fix round 1: gateway listener ownership -------------------------------
+$launchedOwnerLookup = { param($port) @([pscustomobject]@{ LocalAddress = "127.0.0.1"; LocalPort = $port; OwningProcess = 4242 }) }
+Assert-True (Assert-GatewayListenerOwned -Port 8005 -Pids @(4242, 4343) -GetConnections $launchedOwnerLookup) "launched pid owns the gateway listener"
+
+$descendantOwnerLookup = { param($port) @([pscustomobject]@{ LocalAddress = "::1"; LocalPort = $port; OwningProcess = 4343 }) }
+Assert-True (Assert-GatewayListenerOwned -Port 8005 -Pids @(4242, 4343) -GetConnections $descendantOwnerLookup) "descendant pid owns the gateway listener"
+
+$foreignMessage = $null
+try {
+  Assert-GatewayListenerOwned -Port 8005 -Pids @(4242, 4343) -GetConnections { param($port) @([pscustomobject]@{ LocalAddress = "127.0.0.1"; LocalPort = $port; OwningProcess = 9999 }) } | Out-Null
+} catch { $foreignMessage = $_.Exception.Message }
+Assert-True ($foreignMessage -match [regex]::Escape("Port 8005 is answered by a process that this run did not launch")) "foreign listener owner throws: $foreignMessage"
+
+$noListenerMessage = $null
+try {
+  Assert-GatewayListenerOwned -Port 8005 -Pids @(4242) -GetConnections { param($port) @() } | Out-Null
+} catch { $noListenerMessage = $_.Exception.Message }
+Assert-True ($noListenerMessage -match "No listener on port 8005") "no listener throws: $noListenerMessage"
+
+$queryFailMessage = $null
+try {
+  Assert-GatewayListenerOwned -Port 8005 -Pids @(4242) -GetConnections { param($port) throw "mock connection query unavailable" } | Out-Null
+} catch { $queryFailMessage = $_.Exception.Message }
+Assert-True ($queryFailMessage -match "Cannot determine who listens on port 8005") "owner query failure fails closed: $queryFailMessage"
+Assert-True ($queryFailMessage -match "mock connection query unavailable") "owner query failure preserves the reason: $queryFailMessage"
+
+# --- Fix round 1: deadline-aware poll --------------------------------------
+$timeoutState = @{ count = 0; timeouts = [System.Collections.Generic.List[double]]::new() }
+$fetchRecording = {
+  param($u, $timeoutSeconds)
+  $timeoutState.timeouts.Add([double]$timeoutSeconds)
+  $timeoutState.count++
+  if ($timeoutState.count -lt 3) { throw "refused (attempt $($timeoutState.count))" }
+  return 200
+}.GetNewClosure()
+Assert-True (Wait-GatewayReady -Url "http://127.0.0.1:8005/api" -Fetch $fetchRecording -TimeoutSeconds 30 -IntervalMs 10) "deadline-aware poll succeeds after failures"
+Assert-True ($timeoutState.timeouts[0] -eq 5) "first poll fetch timeout is capped at 5 s, got $($timeoutState.timeouts[0])"
+Assert-True ((@($timeoutState.timeouts | Where-Object { $_ -gt 5 }).Count) -eq 0) "all poll fetch timeouts are <= 5 s"
+
+$nearState = @{ count = 0; timeouts = [System.Collections.Generic.List[double]]::new() }
+$fetchNearDeadline = {
+  param($u, $timeoutSeconds)
+  $nearState.timeouts.Add([double]$timeoutSeconds)
+  $nearState.count++
+  throw "refused near deadline"
+}.GetNewClosure()
+$nearMessage = $null
+try {
+  Wait-GatewayReady -Url "http://127.0.0.1:8005/api" -Fetch $fetchNearDeadline -TimeoutSeconds 0.3 -IntervalMs 10 | Out-Null
+} catch { $nearMessage = $_.Exception.Message }
+Assert-True ($nearMessage -match "did not return 200") "near-deadline poll times out: $nearMessage"
+Assert-True ($nearState.count -ge 1) "near-deadline poll attempted at least once"
+Assert-True ((@($nearState.timeouts | Where-Object { $_ -gt 0.300001 }).Count) -eq 0) "near-deadline fetch timeouts never exceed the remaining budget: $($nearState.timeouts -join ',')"
+
+$deadlineState = @{ count = 0 }
+$fetchOnce = {
+  param($u, $timeoutSeconds)
+  $deadlineState.count++
+  throw "refused once"
+}.GetNewClosure()
+$deadlineMessage = $null
+try {
+  Wait-GatewayReady -Url "http://127.0.0.1:8005/api" -Fetch $fetchOnce -TimeoutSeconds 0.25 -IntervalMs 500 | Out-Null
+} catch { $deadlineMessage = $_.Exception.Message }
+Assert-True ($deadlineState.count -eq 1) "deadline is checked before a second attempt starts, attempts=$($deadlineState.count): $deadlineMessage"
+
 Write-Host "ALL PASS"

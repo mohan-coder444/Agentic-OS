@@ -1,12 +1,17 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::Poll;
 use std::time::{Duration, UNIX_EPOCH};
 
 use axum::Router;
-use axum::body::{Body, to_bytes};
-use axum::http::{HeaderMap, HeaderValue, header};
-use axum::routing::{get, post};
+use axum::body::{Body, Bytes, to_bytes};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
+use axum::response::IntoResponse;
+use axum::routing::{MethodRouter, get, post};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tower_service::Service;
 
 use nexus_desktop::core::validate::{Issue, Parsed};
 use nexus_desktop::core::{cookies, errors, http, key, validate};
@@ -23,6 +28,10 @@ type Validator = fn(Option<&Value>) -> Parsed;
 enum Outcome {
     Valid(Value),
     Failed(u16, String),
+}
+
+fn service_key() -> String {
+    "k".repeat(43)
 }
 
 fn route_spec(method: &str, path: &str) -> (Option<Validator>, bool, usize) {
@@ -121,6 +130,21 @@ fn recorded(path: &str) -> String {
         .to_string()
 }
 
+fn fixture(name: &str) -> Value {
+    let entries: Vec<Value> = serde_json::from_str(FIXTURES).unwrap();
+    entries
+        .into_iter()
+        .find(|entry| entry["name"] == name)
+        .unwrap_or_else(|| panic!("fixture {name} missing"))
+}
+
+/// The fixture's `response` as compact JSON text. Key order is Node's because
+/// the parsed `Value` keeps insertion order: this relies on serde_json's
+/// `preserve_order` feature, which mongodb's bson turns on for the crate.
+fn fixture_response_text(name: &str) -> String {
+    text(&fixture(name)["response"])
+}
+
 #[tokio::test]
 async fn every_oracle_entry_matches_rc3() {
     let entries: Vec<Value> = serde_json::from_str(FIXTURES).unwrap();
@@ -134,9 +158,10 @@ async fn every_oracle_entry_matches_rc3() {
         let expected_status = entry["status"].as_u64().unwrap() as u16;
 
         if entry["reachable"] == Value::Bool(false) {
-            // Express's strict parser never hands these values to a route:
-            // the body reader answers the parse failure body instead, and
-            // the validator's own answer for the value is checked directly.
+            // Express's strict parser never hands these values to a route, so
+            // the request path answers the parse-failure body. Separately, the
+            // validator applied to the value directly must give the fixture's
+            // own status and body, because the fixture is Zod's real answer.
             let raw = match &request["body"] {
                 Value::Null => b"null".to_vec(),
                 Value::String(s) => s.clone().into_bytes(),
@@ -147,11 +172,10 @@ async fn every_oracle_entry_matches_rc3() {
 
             let check = route_spec(method, route).0.expect("body route");
             let issues = check(Some(&request["body"])).expect_err(name);
-            let want = &entry["response"]["issues"][0];
-            assert_eq!(issues[0].path, want["path"].as_str().unwrap(), "{name}");
+            let direct = failed(errors::invalid_input(issues)).await;
             assert_eq!(
-                issues[0].message,
-                want["message"].as_str().unwrap(),
+                direct,
+                Outcome::Failed(expected_status, fixture_response_text(name)),
                 "{name}"
             );
             passed += 1;
@@ -174,6 +198,37 @@ async fn every_oracle_entry_matches_rc3() {
     }
     println!("oracle entries passing: {passed}/{}", entries.len());
     assert_eq!(passed, entries.len());
+}
+
+#[tokio::test]
+async fn oracle_chat_body_limit_is_enforced_through_build_too_large() {
+    let entry = fixture("build-too-large");
+    let raw = request_body(&entry["request"]["body"]);
+    assert!(raw.len() > http::CHAT_JSON_LIMIT);
+    let outcome = run(
+        "POST",
+        "/chat/builds",
+        Some(raw),
+        Some("application/json"),
+        None,
+    )
+    .await;
+    assert_eq!(outcome, Outcome::Failed(413, text(&entry["response"])));
+}
+
+/// A fixture error body survives parse and serialize byte-identical. This
+/// relies on serde_json's `preserve_order` feature (enabled through mongodb's
+/// bson): without it, `Value` objects sort their keys and this would
+/// serialize as code, issues, message, retryable.
+#[test]
+fn fixture_error_body_round_trips_byte_identical() {
+    let expected = r#"{"message":"Invalid input","code":"INVALID_INPUT","retryable":false,"issues":[{"path":"idToken","message":"Invalid input: expected string, received undefined"}]}"#;
+    let parsed: Value = serde_json::from_str(expected).unwrap();
+    assert_eq!(serde_json::to_string(&parsed).unwrap(), expected);
+    assert_eq!(
+        text(&fixture("auth-google-missing-idtoken")["response"]),
+        expected
+    );
 }
 
 #[tokio::test]
@@ -268,7 +323,11 @@ async fn body_limits_follow_the_service() {
     assert_eq!(response.status().as_u16(), 413);
     assert_eq!(
         failed(response).await,
-        Outcome::Failed(413, r#"{"message":"Request body is too large","code":"PAYLOAD_TOO_LARGE","retryable":false}"#.into())
+        Outcome::Failed(
+            413,
+            r#"{"message":"Request body is too large","code":"PAYLOAD_TOO_LARGE","retryable":false}"#
+                .into()
+        )
     );
     assert_eq!(http::CHAT_JSON_LIMIT, 5 * 1024 * 1024);
 }
@@ -315,6 +374,123 @@ fn null_and_string_roots_fail_as_objects() {
     );
 }
 
+/// A body that counts its polls. The key check must reject the request
+/// before the first poll.
+fn tracked_body(polled: Arc<AtomicBool>) -> Body {
+    let mut sent = false;
+    Body::from_stream(futures_util::stream::poll_fn(move |_cx| {
+        polled.store(true, Ordering::SeqCst);
+        if sent {
+            return Poll::Ready(None);
+        }
+        sent = true;
+        Poll::Ready(Some(Ok::<Bytes, std::io::Error>(Bytes::from_static(b"{}"))))
+    }))
+}
+
+/// A POST route whose handler reads the body with the shared reader and
+/// counts its runs.
+fn echo_route(hits: Arc<AtomicUsize>) -> MethodRouter {
+    post(move |headers: HeaderMap, body: Body| {
+        let hits = hits.clone();
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            match http::read_body(body, http::CHAT_JSON_LIMIT, &headers).await {
+                Ok(_) => (StatusCode::OK, "read").into_response(),
+                Err(response) => response,
+            }
+        }
+    })
+}
+
+/// The safe shape: every route is added first, then `protect` wraps the
+/// finished router.
+fn key_app(hits: Arc<AtomicUsize>) -> Router {
+    let app = Router::new()
+        .route("/api", get(|| async { "ok" }))
+        .route("/echo", echo_route(hits));
+    key::protect(app, &Secret::new(service_key()))
+}
+
+/// The unsafe shape: the layer is applied before `/echo` is added, so the
+/// layer does not cover `/echo`.
+fn key_app_layer_before_route(hits: Arc<AtomicUsize>) -> Router {
+    Router::new()
+        .route("/api", get(|| async { "ok" }))
+        .layer(key::require_service_key(&Secret::new(service_key())))
+        .route("/echo", echo_route(hits))
+}
+
+async fn call(app: &mut Router, key: Option<&str>, body: Body) -> (StatusCode, Vec<u8>) {
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri("/echo")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONTENT_LENGTH, "2");
+    if let Some(key) = key {
+        builder = builder.header(key::SERVICE_KEY_HEADER, key);
+    }
+    let response = app.call(builder.body(body).unwrap()).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (status, bytes.to_vec())
+}
+
+#[tokio::test]
+async fn key_check_runs_before_the_body_is_read() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mut app = key_app(hits.clone());
+    let wrong = "j".repeat(43);
+
+    for key in [None, Some(wrong.as_str())] {
+        let polled = Arc::new(AtomicBool::new(false));
+        let (status, body) = call(&mut app, key, tracked_body(polled.clone())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(String::from_utf8(body).unwrap(), FORBIDDEN);
+        assert!(
+            !polled.load(Ordering::SeqCst),
+            "body polled before the key check"
+        );
+    }
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "handler ran without the key"
+    );
+
+    let polled = Arc::new(AtomicBool::new(false));
+    let key = service_key();
+    let (status, body) = call(&mut app, Some(&key), tracked_body(polled.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"read");
+    assert!(polled.load(Ordering::SeqCst));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+/// RED for the unsafe shape: `/echo` was added after `layer`, so the keyless
+/// request reaches the handler. This test passes when the trap is real.
+#[tokio::test]
+async fn a_route_added_after_the_layer_is_not_protected() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mut app = key_app_layer_before_route(hits.clone());
+    let polled = Arc::new(AtomicBool::new(false));
+    let (status, _) = call(&mut app, None, tracked_body(polled)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn get_api_is_open_without_a_key() {
+    let mut app = key_app(Arc::new(AtomicUsize::new(0)));
+    let response = app
+        .call(Request::get("/api").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(bytes.as_ref(), b"ok");
+}
+
 async fn serve(router: Router) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -337,10 +513,12 @@ async fn raw(port: u16, method: &str, path: &str, service_key: Option<&str>) -> 
 }
 
 fn gated(secret: &str) -> Router {
-    Router::new()
-        .route("/api", get(|| async { "ok" }))
-        .route("/x", post(|| async { "ok" }))
-        .layer(key::require_service_key(&Secret::new(secret)))
+    key::protect(
+        Router::new()
+            .route("/api", get(|| async { "ok" }))
+            .route("/x", post(|| async { "ok" })),
+        &Secret::new(secret),
+    )
 }
 
 #[tokio::test]

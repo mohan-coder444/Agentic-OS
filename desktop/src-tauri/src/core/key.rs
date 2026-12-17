@@ -24,6 +24,14 @@ pub struct ServiceKeyLayer {
     expected: Arc<[u8]>,
 }
 
+/// Wraps a finished router so the service key is checked before any route
+/// (and therefore before any body is read). Call it last, after every
+/// route is added: a layer applied with `Router::layer` covers only the
+/// routes that exist when it is called.
+pub fn protect(router: axum::Router, expected: &Secret) -> axum::Router {
+    router.layer(require_service_key(expected))
+}
+
 pub fn require_service_key(expected: &Secret) -> ServiceKeyLayer {
     ServiceKeyLayer {
         expected: Arc::from(expected.as_str().as_bytes()),

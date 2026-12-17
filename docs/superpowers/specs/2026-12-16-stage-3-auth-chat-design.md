@@ -41,7 +41,7 @@ About 700 lines of Node, plus shared helpers:
 
 ## Constraints
 
-- Windows x64; no C toolchain beyond what builds today (no OpenSSL). Pure-Rust TLS.
+- Windows x64; no OpenSSL and no native dependency beyond what the MSVC toolchain already builds. `ring` (rustls's crypto, pulled by the `mongodb` crate's `rustls-tls` feature) is accepted: the Stage 2 build already compiles C through `cc` for Tauri's Windows resources (ruling 2026-12-17). TLS is rustls.
 - Original checkout, RC3 branch, `archive/web-rc3` and the original `.env` files are not touched. D: has about 3.9 GB free: Stage 3 builds use `CARGO_TARGET_DIR` on C: (34 GB free). Nothing is deleted to make room.
 - Frontend, cookies and response shapes unchanged. Synthetic data only in tests.
 

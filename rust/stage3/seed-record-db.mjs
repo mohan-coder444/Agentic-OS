@@ -13,10 +13,13 @@
 // start-rc3.mjs). Everything recorded still travels through the gateway on
 // port 18005; the seed only creates the rows a browser would have created.
 //
+// Importing this module does nothing: all work lives in main(), which runs
+// only when the file is executed directly (the isMain guard at the bottom).
+//
 // Usage: node rust/stage3/seed-record-db.mjs   (NEXUS_TEST_ROOT as in Stage 0)
 import { spawnSync } from "node:child_process";
 import { resolve, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { TEST_DB, assertTestDb, recordEnv } from "../stage0/record-env.mjs";
 import { loadMongoose, testRoot } from "../stage0/sessions.mjs";
 
@@ -24,16 +27,6 @@ const here = dirname(fileURLToPath(import.meta.url));
 
 function log(message) {
   process.stderr.write(`[seed-record-db] ${message}\n`);
-}
-
-// Stage 0 reset, unchanged: our compose stack down, test database emptied.
-const reset = spawnSync(process.execPath, [resolve(here, "..", "stage0", "reset-test-db.mjs")], {
-  stdio: "inherit",
-  env: process.env,
-});
-if (reset.status !== 0) {
-  log(`stage0 reset failed with exit code ${reset.status}`);
-  process.exit(reset.status ?? 1);
 }
 
 // updatedAt offsets are 0s/1s/2s/3s so the seeded list order is
@@ -46,31 +39,48 @@ export const SEEDED_CONVERSATIONS = [
   { id: "0000000000000000000000a4", title: "New chat", offsetSeconds: 3 },
 ];
 
-try {
-  const root = testRoot();
-  const uri = recordEnv(root).MONGO_URI_RECORD;
-  assertTestDb(uri);
-  const mongoose = loadMongoose(root);
-  const conn = await mongoose.createConnection(uri, { serverSelectionTimeoutMS: 20_000, autoIndex: false }).asPromise();
-  try {
-    if (conn.db.databaseName !== TEST_DB) throw new Error(`Refusing to continue: connected database is not ${TEST_DB}`);
-    const docs = SEEDED_CONVERSATIONS.map(({ id, title, offsetSeconds }) => {
-      const at = new Date(BASE + offsetSeconds * 1000);
-      return {
-        _id: new mongoose.Types.ObjectId(id),
-        userId: "record-b",
-        title,
-        createdAt: at,
-        updatedAt: at,
-        __v: 0,
-      };
-    });
-    await conn.db.collection("conversations").insertMany(docs);
-    log(`seeded ${docs.length} conversations in ${TEST_DB}`);
-  } finally {
-    await conn.close();
+export async function main() {
+  // Stage 0 reset, unchanged: our compose stack down, test database emptied.
+  const reset = spawnSync(process.execPath, [resolve(here, "..", "stage0", "reset-test-db.mjs")], {
+    stdio: "inherit",
+    env: process.env,
+  });
+  if (reset.status !== 0) {
+    log(`stage0 reset failed with exit code ${reset.status}`);
+    process.exit(reset.status ?? 1);
   }
-} catch (error) {
-  log(`failed: ${error.message}`);
-  process.exit(1);
+
+  try {
+    const root = testRoot();
+    const uri = recordEnv(root).MONGO_URI_RECORD;
+    assertTestDb(uri);
+    const mongoose = loadMongoose(root);
+    const conn = await mongoose.createConnection(uri, { serverSelectionTimeoutMS: 20_000, autoIndex: false }).asPromise();
+    try {
+      if (conn.db.databaseName !== TEST_DB) throw new Error(`Refusing to continue: connected database is not ${TEST_DB}`);
+      const docs = SEEDED_CONVERSATIONS.map(({ id, title, offsetSeconds }) => {
+        const at = new Date(BASE + offsetSeconds * 1000);
+        return {
+          _id: new mongoose.Types.ObjectId(id),
+          userId: "record-b",
+          title,
+          createdAt: at,
+          updatedAt: at,
+          __v: 0,
+        };
+      });
+      await conn.db.collection("conversations").insertMany(docs);
+      log(`seeded ${docs.length} conversations in ${TEST_DB}`);
+    } finally {
+      await conn.close();
+    }
+  } catch (error) {
+    log(`failed: ${error.message}`);
+    process.exit(1);
+  }
+}
+
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+if (isMain) {
+  await main();
 }

@@ -5,7 +5,7 @@
 // existed; the fixtures must match them, not the other way round.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildFixtures, serializeFixtures } from "./oracle/gen-fixtures.mjs";
@@ -60,9 +60,11 @@ const EXPECTED = {
   "conv-create-title-at-max-200": ok({ body: { title: "x".repeat(200) } }),
   "conv-create-title-201": badInput(issue("title", tooBig("string", 200) + " characters")),
   // 100 emoji + "x" is 201 UTF-16 units but 101 code points: zod 4 counts
-  // code points, so this passes. (Design decision 18 says UTF-16 units for
-  // zod max; the oracle says otherwise — see task-1 report.)
-  "conv-create-title-emoji-201-utf16-units": ok({ body: { title: "😀".repeat(100) + "x" } }),
+  // code points, so this passes. (Recorded live as
+  // 209-chat-conversations-create-emoji-title-201-units in
+  // rust/app-cases-stage3; that recorded name is kept because recorded case
+  // files are immutable for replay — this fixture name states the pin.)
+  "conv-create-title-emoji-101-code-points-201-utf16": ok({ body: { title: "😀".repeat(100) + "x" } }),
   "conv-create-title-emoji-201-codepoints": badInput(issue("title", tooBig("string", 200) + " characters")),
   // 101 grapheme clusters, 202 code points: fails, so counting is by code
   // point, not grapheme and not UTF-16 unit.
@@ -157,18 +159,158 @@ test("generator is deterministic and fixtures.json is its exact output", () => {
   assert.equal(readFileSync(fixturesPath, "utf8"), first);
 });
 
+// Bodies Express's JSON parser (strict mode: only objects and arrays) refuses
+// before Zod ever runs, so these fixtures pin the schema in isolation but
+// cannot arrive through the gateway: the live stack answers the
+// entity.parse.failed body instead (recorded 203/207 for null). Array bodies
+// DO pass the parser and reach Zod (recorded 204 proves it), so they stay
+// reachable.
+const NOT_REACHABLE = new Set([
+  "auth-google-body-null",
+  "auth-google-body-string",
+  "conv-create-body-null",
+  "build-body-null",
+  "msg-body-null",
+]);
+
 test("fixtures cover every schema rule with probed statuses and messages", () => {
   const fixtures = buildFixtures();
   const byName = new Map();
   for (const fixture of fixtures) {
-    assert.deepEqual(Object.keys(fixture), ["name", "service", "route", "method", "request", "status", "response"]);
+    assert.deepEqual(Object.keys(fixture), [
+      "name",
+      "service",
+      "route",
+      "method",
+      "request",
+      "reachable",
+      "status",
+      "response",
+    ]);
+    assert.equal(fixture.reachable, !NOT_REACHABLE.has(fixture.name), `${fixture.name} reachable`);
     assert.ok(!byName.has(fixture.name), `duplicate fixture ${fixture.name}`);
     byName.set(fixture.name, fixture);
   }
+  for (const name of NOT_REACHABLE) assert.ok(byName.has(name), `unreachable fixture ${name} missing`);
   assert.deepEqual([...byName.keys()].sort(), Object.keys(EXPECTED).sort());
   for (const [name, expected] of Object.entries(EXPECTED)) {
     const fixture = byName.get(name);
     assert.equal(fixture.status, expected.status, name);
     assert.deepEqual(fixture.response, expected.response, name);
+  }
+});
+
+// --- Cross-check against the live recordings -------------------------------
+// For every recorded case in rust/app-cases-stage3/http with a matching
+// reachable oracle entry (same service, route, method and request body), the
+// oracle status and response body must equal the recording. Only failure
+// entries are indexed: success fixtures encode the parsed req.valid (200
+// convention), not a live HTTP response, so they are not comparable. Error
+// bodies carry no volatile values (no ids/dates), so no normalizer masking is
+// needed; response headers (etag) are not compared.
+
+function stableStringify(value) {
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.keys(value)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${stableStringify(value[k])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function bodyKey(rawText) {
+  try {
+    return stableStringify(JSON.parse(rawText));
+  } catch {
+    return rawText;
+  }
+}
+
+// Minimal extractor for the recorder's per-case .toml (no TOML dependency):
+// request method/path/body (or body_base64) and response status.
+function parseRecordedToml(text) {
+  const method = /^method = "([^"]+)"/m.exec(text)?.[1];
+  const path = /^path = "([^"]+)"/m.exec(text)?.[1];
+  const status = Number(/\[response\]\s*\nstatus = (\d+)/.exec(text)?.[1]);
+  let bodyText;
+  const b64 = /^body_base64 = "([^"]*)"/m.exec(text)?.[1];
+  if (b64 !== undefined) {
+    bodyText = Buffer.from(b64, "base64").toString("utf8");
+  } else {
+    const line = text.split(/\r?\n/).find((l) => l.startsWith("body = "));
+    if (line !== undefined) {
+      const raw = line.slice("body = ".length);
+      bodyText = raw.startsWith('"') ? JSON.parse(raw) : raw.slice(1, -1);
+    }
+  }
+  return { method, path, status, bodyText };
+}
+
+test("reachable oracle failure entries agree with the live recordings", () => {
+  const fixtures = buildFixtures();
+  const index = new Map();
+  for (const fixture of fixtures) {
+    if (!fixture.reachable || fixture.status < 400 || !("body" in fixture.request)) continue;
+    // Params join the key so fixtures sharing a body but targeting different
+    // ids (msg-missing-content vs msg-params-bad-body-bad) do not collide;
+    // recorded requests carry no separate params, hence null on that side.
+    const key = [
+      fixture.service,
+      fixture.method,
+      fixture.route,
+      stableStringify(fixture.request.body),
+      stableStringify(fixture.request.params ?? null),
+    ].join("|");
+    assert.ok(!index.has(key), `duplicate oracle index key for ${fixture.name}`);
+    index.set(key, fixture);
+  }
+
+  const httpDir = resolve(here, "..", "app-cases-stage3", "http");
+  const matched = [];
+  for (const file of readdirSync(httpDir).filter((f) => f.endsWith(".toml")).sort()) {
+    const name = file.slice(0, -".toml".length);
+    const rec = parseRecordedToml(readFileSync(resolve(httpDir, file), "utf8"));
+    const service = rec.path.startsWith("/auth/") ? "auth" : rec.path.startsWith("/chat/") ? "chat" : null;
+    if (!service || rec.bodyText === undefined) continue;
+    const key = [service, rec.method, rec.path, bodyKey(rec.bodyText), stableStringify(null)].join("|");
+    const oracle = index.get(key);
+    if (!oracle) continue;
+    matched.push(name);
+    const recordedBody = JSON.parse(readFileSync(resolve(httpDir, `${name}.body`), "utf8"));
+    assert.equal(rec.status, oracle.status, `${name} status vs oracle ${oracle.name}`);
+    assert.deepEqual(recordedBody, oracle.response, `${name} body vs oracle ${oracle.name}`);
+  }
+  assert.deepEqual(matched.sort(), [
+    "201-auth-google-idtoken-8193",
+    "202-auth-google-idtoken-empty",
+    "204-auth-google-array-body",
+    "210-chat-conversations-create-title-201",
+    "213-chat-builds-create-51-files",
+    "215-chat-builds-create-prompt-20001",
+  ]);
+});
+
+test("importing seed-record-db.mjs does nothing", async () => {
+  // A database name the reset script refuses before any side effect: if the
+  // import ran the top-level work, the import would fail/exit here instead of
+  // returning the seed data.
+  const prev = process.env.NEXUS_RECORD_MONGO_URI;
+  process.env.NEXUS_RECORD_MONGO_URI = "mongodb://invalid.invalid/wrong_database";
+  try {
+    const mod = await import("./seed-record-db.mjs");
+    assert.deepEqual(
+      mod.SEEDED_CONVERSATIONS.map((c) => c.id),
+      [
+        "0000000000000000000000a1",
+        "0000000000000000000000a2",
+        "0000000000000000000000a3",
+        "0000000000000000000000a4",
+      ],
+    );
+  } finally {
+    if (prev === undefined) delete process.env.NEXUS_RECORD_MONGO_URI;
+    else process.env.NEXUS_RECORD_MONGO_URI = prev;
   }
 });

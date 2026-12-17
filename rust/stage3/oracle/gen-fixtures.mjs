@@ -10,7 +10,17 @@
 // validate.mjs builds it (unknown fields stripped by Zod are absent).
 //
 // Fixture shape: { name, service, route, method, request: { body?, params? },
-// status, response }. Routes are the gateway-visible paths. The two
+// reachable, status, response }. Routes are the gateway-visible paths.
+//
+// `reachable` says whether the request body can arrive through Express's
+// JSON body parser (express.json defaults to strict mode, which accepts only
+// objects and arrays) and then reach Zod. JSON `null` and other primitives
+// (a bare string) are refused by the parser itself with an
+// entity.parse.failed 400 before Zod runs, so those fixtures pin the schema
+// in isolation but are unreachable through the gateway — the live stack
+// answers "Body is not valid JSON" instead (recorded cases 203/207). Array
+// bodies pass the parser and reach Zod (recorded case 204 proves the live
+// answer is the Zod "received array" issue), so they stay reachable. The two
 // entity.too.large fixtures summarize the body as
 // { "__entityTooLargeBytes__": <byte count> } instead of embedding megabytes;
 // the status and body still come from invoking errorHandler.mjs with a
@@ -73,16 +83,16 @@ function runErrorHandler(err) {
 
 export function buildFixtures() {
   const out = [];
-  const add = (name, service, route, method, request, outcome) => {
-    out.push({ name, service, route, method, request, status: outcome.status, response: outcome.response });
+  const add = (name, service, route, method, request, outcome, reachable = true) => {
+    out.push({ name, service, route, method, request, reachable, status: outcome.status, response: outcome.response });
   };
-  const validated = (name, service, route, method, schemas, req) => {
+  const validated = (name, service, route, method, schemas, req, reachable = true) => {
     // Clone the request parts into the fixture before validation so the
     // recorded input is the raw caller input, not Zod's parsed output.
     const request = {};
     if ("body" in req) request.body = req.body;
     if ("params" in req) request.params = req.params;
-    add(name, service, route, method, request, runValidate(schemas, { ...req }));
+    add(name, service, route, method, request, runValidate(schemas, { ...req }), reachable);
   };
   const bodyError = (name, service, route, method, err, body) => {
     add(name, service, route, method, { body }, runErrorHandler(err));
@@ -92,16 +102,27 @@ export function buildFixtures() {
   const CONV = "/chat/conversations";
   const MSGS = "/chat/conversations/:id/messages";
   const BUILDS = "/chat/builds";
-  const google = (name, body) => validated(name, "auth", GOOGLE, "POST", authSchemas.googleLogin, { body });
-  const conv = (name, body) => validated(name, "chat", CONV, "POST", chatSchemas.createConversation, { body });
+  const google = (name, body, reachable) =>
+    validated(name, "auth", GOOGLE, "POST", authSchemas.googleLogin, { body }, reachable);
+  const conv = (name, body, reachable) =>
+    validated(name, "chat", CONV, "POST", chatSchemas.createConversation, { body }, reachable);
   const params = (name, id, route = MSGS, method = "GET") =>
     validated(name, "chat", route, method, chatSchemas.conversationId, { params: { id } });
-  const build = (name, body) => validated(name, "chat", BUILDS, "POST", chatSchemas.createBuild, { body });
-  const msg = (name, body, paramsId = VALID_ID) =>
-    validated(name, "chat", MSGS, "POST", { params: chatSchemas.conversationId.params, body: chatSchemas.addMessage.body }, {
-      body,
-      params: { id: paramsId },
-    });
+  const build = (name, body, reachable) =>
+    validated(name, "chat", BUILDS, "POST", chatSchemas.createBuild, { body }, reachable);
+  const msg = (name, body, paramsId = VALID_ID, reachable = true) =>
+    validated(
+      name,
+      "chat",
+      MSGS,
+      "POST",
+      { params: chatSchemas.conversationId.params, body: chatSchemas.addMessage.body },
+      {
+        body,
+        params: { id: paramsId },
+      },
+      reachable,
+    );
 
   // auth: googleLogin.body
   google("auth-google-valid", { idToken: "abc.def.ghi" });
@@ -111,9 +132,9 @@ export function buildFixtures() {
   google("auth-google-idtoken-null", { idToken: null });
   google("auth-google-idtoken-empty", { idToken: "" });
   google("auth-google-idtoken-8193", { idToken: "x".repeat(8193) });
-  google("auth-google-body-null", null);
+  google("auth-google-body-null", null, false);
   google("auth-google-body-array", []);
-  google("auth-google-body-string", "hello");
+  google("auth-google-body-string", "hello", false);
   google("auth-google-unknown-field-stripped", { idToken: "tok", userId: "attacker", admin: true });
   bodyError("auth-google-parse-failed", "auth", GOOGLE, "POST", { type: "entity.parse.failed" }, '{"idToken":');
   bodyError("auth-google-too-large", "auth", GOOGLE, "POST", { type: "entity.too.large" }, { __entityTooLargeBytes__: 65537 });
@@ -126,10 +147,13 @@ export function buildFixtures() {
   conv("conv-create-title-null", { title: null });
   conv("conv-create-title-at-max-200", { title: "x".repeat(200) });
   conv("conv-create-title-201", { title: "x".repeat(201) });
-  conv("conv-create-title-emoji-201-utf16-units", { title: "😀".repeat(100) + "x" });
+  // Recorded live as 209-chat-conversations-create-emoji-title-201-units;
+  // the recorded case name is kept (recorded files are immutable for replay),
+  // this fixture name states the pin: 101 code points, 201 UTF-16 units.
+  conv("conv-create-title-emoji-101-code-points-201-utf16", { title: "😀".repeat(100) + "x" });
   conv("conv-create-title-emoji-201-codepoints", { title: "😀".repeat(201) });
   conv("conv-create-title-combining-101", { title: "e\u0301".repeat(101) });
-  conv("conv-create-body-null", null);
+  conv("conv-create-body-null", null, false);
   conv("conv-create-body-array", []);
   conv("conv-create-unknown-field-stripped", { title: "t", userId: "attacker" });
 
@@ -159,7 +183,9 @@ export function buildFixtures() {
   build("build-prompt-20001", { prompt: "x".repeat(20001) });
   build("build-files-empty", { prompt: "p", files: [] });
   build("build-files-50", { prompt: "p", files: files(50) });
-  build("build-files-51", { prompt: "p", files: files(51) });
+  // Prompt matches recorded case 213 exactly so the cross-check test can
+  // pair this fixture with that recording by request body.
+  build("build-files-51", { prompt: "stage3 fifty one files build", files: files(51) });
   build("build-files-not-array", { prompt: "p", files: "x" });
   build("build-file-missing-name", { prompt: "p", files: [{ content: "x" }] });
   build("build-file-empty-name", { prompt: "p", files: [{ name: "", content: "x" }] });
@@ -173,7 +199,7 @@ export function buildFixtures() {
   build("build-modelused-201", { prompt: "p", modelUsed: "m".repeat(201) });
   build("build-title-201", { prompt: "p", title: "t".repeat(201) });
   build("build-unknown-field-stripped", { prompt: "p", userId: "attacker", files: [] });
-  build("build-body-null", null);
+  build("build-body-null", null, false);
   build("build-body-array", []);
   bodyError("build-parse-failed", "chat", BUILDS, "POST", { type: "entity.parse.failed" }, '{"prompt":');
   bodyError("build-too-large", "chat", BUILDS, "POST", { type: "entity.too.large" }, { __entityTooLargeBytes__: 5242881 });
@@ -204,7 +230,7 @@ export function buildFixtures() {
     userId: "attacker",
     artifacts: [{ id: 1, type: "project", files: [], evil: true }],
   });
-  msg("msg-body-null", null);
+  msg("msg-body-null", null, VALID_ID, false);
   msg("msg-body-array", []);
   msg("msg-params-bad-body-bad", {}, "abc");
   msg("msg-params-bad-body-valid", { content: "hi" }, "abc");

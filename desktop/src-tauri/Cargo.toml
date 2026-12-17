@@ -14,6 +14,10 @@ path = "src/lib.rs"
 name = "nexus-gateway"
 path = "src/bin/nexus-gateway.rs"
 
+[[bin]]
+name = "nexus-core"
+path = "src/bin/nexus-core.rs"
+
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 base64 = "0.22"

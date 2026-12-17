@@ -145,7 +145,7 @@ impl GatewayConfig {
     }
 }
 
-fn required(
+pub(crate) fn required(
     values: &HashMap<String, String>,
     name: &str,
     file: &Path,
@@ -159,7 +159,7 @@ fn required(
         })
 }
 
-fn read_env_file(path: &Path) -> Result<HashMap<String, String>, ConfigError> {
+pub(crate) fn read_env_file(path: &Path) -> Result<HashMap<String, String>, ConfigError> {
     let content = std::fs::read_to_string(path)
         .map_err(|error| ConfigError::new(format!("could not read {}: {error}", path.display())))?;
     Ok(parse_env(&content))

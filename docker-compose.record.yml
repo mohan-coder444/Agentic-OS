@@ -5,8 +5,12 @@
 #   MONGO_URI_RECORD  Atlas URI whose database is exactly nexus_rust_record
 #   REDIS_PASSWORD    Redis password
 #   NEXUS_SERVICE_KEY shared service key from the root .env of that checkout
-# The record gateway runs the legacy Node gateway, so start it explicitly:
+# Stage 0/2 recording started the legacy Node gateway explicitly:
 #   docker compose --profile legacy-gateway ...
+# Stage 3 replay (rust/stage3/start-rust-core.mjs) does not: gateway, auth
+# and chat sit under that profile in the base file and stay off; the Rust
+# gateway binary fronts the Rust `nexus-core` (auth 18101, chat 18102) and
+# the agent/cookbook containers.
 # Own project name, own volumes and own host ports, so it runs beside the real
 # stack (project 1cortexai on 8005/6379/8100) without touching it.
 # Gateway 127.0.0.1:18006, Redis 16379, ChromaDB 18100.
@@ -48,6 +52,8 @@ services:
       - ${NEXUS_ENV_ROOT:?Set NEXUS_ENV_ROOT}/backend/services/agent/.env
     environment:
       - MONGO_URI=${MONGO_URI_RECORD:?Set MONGO_URI_RECORD}
+      # Chat is the Rust `nexus-core` on the host: 18102 in the record stack.
+      - CHAT_SERVICE_URL=http://host.docker.internal:18102
       - LOCAL_LLM_URL=http://host.docker.internal:18434/v1
       - OLLAMA_EMBED_URL=http://host.docker.internal:18434
       - AWS_BEARER_TOKEN_BEDROCK=

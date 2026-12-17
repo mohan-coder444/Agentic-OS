@@ -51,6 +51,10 @@ services:
   # The gateway (which strips client-supplied internal headers) stays the
   # single public entry point. Defect S1.
   auth:
+    # Legacy Node auth, kept as the way back (Stage 3 serves auth from the
+    # Rust core on the same loopback port). Starts only under the
+    # legacy-gateway profile, together with the Node gateway and chat.
+    profiles: ["legacy-gateway"]
     build:
       context: ./backend
       dockerfile: ./services/auth/Dockerfile
@@ -78,6 +82,10 @@ services:
     restart: unless-stopped
 
   chat:
+    # Legacy Node chat, kept as the way back (Stage 3 serves chat from the
+    # Rust core on the same loopback port). Starts only under the
+    # legacy-gateway profile, together with the Node gateway and auth.
+    profiles: ["legacy-gateway"]
     build:
       context: ./backend
       dockerfile: ./services/chat/Dockerfile
@@ -105,13 +113,14 @@ services:
     environment:
       - NEXUS_SERVICE_KEY=${NEXUS_SERVICE_KEY:?Set NEXUS_SERVICE_KEY in the root .env (node scripts/ensure-service-key.mjs .env)}
       - REDIS_URL=redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in the root .env}@redis:6379
-      - CHAT_SERVICE_URL=http://chat:8002
+      # Chat runs in the Rust core on the host (127.0.0.1:8002); the legacy
+      # chat container publishes the same loopback port in rollback mode.
+      - CHAT_SERVICE_URL=http://host.docker.internal:8002
       - COOKBOOK_SERVICE_URL=http://cookbook:8004
       - LOCAL_LLM_URL=http://host.docker.internal:11434/v1
       - CHROMA_URL=http://chromadb:8000
     depends_on:
       - redis
-      - chat
       - chromadb
     restart: unless-stopped
 

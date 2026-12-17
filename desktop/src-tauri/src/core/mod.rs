@@ -13,9 +13,14 @@ pub mod http;
 pub mod key;
 pub mod messages;
 pub mod sessions;
+pub mod standalone;
 pub mod validate;
 
 pub use db::{
     Db, DbError, DesiredIndex, ExistingIndex, IndexDecision, IndexError, IndexReport,
     database_name, decide_indexes, desired_indexes, ensure_indexes_with, mismatch_warning,
+};
+pub use standalone::{
+    CoreArgs, CoreConfig, CoreConfigError, CoreServers, check_replay_database, load_core_config,
+    mongo_uri_from_env, parse_core_args, resolve_project_id, serve_core,
 };

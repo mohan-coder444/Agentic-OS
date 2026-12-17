@@ -92,6 +92,20 @@ impl CertSource for GoogleCertSource {
     }
 }
 
+/// A certificate source that always fails, without touching the
+/// network. The standalone `nexus-core --replay` binary uses it: real
+/// Google tokens cannot be recorded, so the replay only exercises
+/// rejected tokens, and those must be rejected without contacting
+/// Google. Every verification through this source ends as RC3's 401
+/// "Invalid or expired token".
+pub struct UnavailableCertSource;
+
+impl CertSource for UnavailableCertSource {
+    fn fetch<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<CertFetch, ()>> + Send + 'a>> {
+        Box::pin(async move { Err(()) })
+    }
+}
+
 /// kid -> (modulus, exponent), leading zero bytes trimmed: `ring`'s
 /// SPKI verifier rejects a modulus INTEGER carrying the DER sign byte,
 /// while its components verifier accepts the same key trimmed (found

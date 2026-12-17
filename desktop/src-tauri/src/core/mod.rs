@@ -2,12 +2,15 @@
 // behind the Stage 2 gateway. `db` is the one MongoDB client both use.
 
 pub mod auth;
+pub mod chat;
+pub mod conversations;
 pub mod cookies;
 pub mod db;
 pub mod errors;
 pub mod firebase;
 pub mod http;
 pub mod key;
+pub mod messages;
 pub mod sessions;
 pub mod validate;
 

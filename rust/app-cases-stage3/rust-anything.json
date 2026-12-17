@@ -1,0 +1,51 @@
+{
+  "schema": "rust-anything/app-cases@1",
+  "name": "start-rc3",
+  "run": [
+    "node",
+    "rust/stage0/start-rc3.mjs"
+  ],
+  "normalize": [
+    "timestamps",
+    "uuids"
+  ],
+  "normalizers": {
+    "objectid": "[0-9a-f]{24}"
+  },
+  "timeout_secs": 120,
+  "http": {
+    "port": 18005,
+    "ready_secs": 180
+  },
+  "effects": {
+    "db_reset": "node rust/stage3/seed-record-db.mjs",
+    "db_dump": "node rust/stage0/dump-test-db.mjs"
+  },
+  "recorded": [
+    "200-auth-google-oversized-body",
+    "201-auth-google-idtoken-8193",
+    "202-auth-google-idtoken-empty",
+    "203-auth-google-null-body",
+    "204-auth-google-array-body",
+    "205-chat-conversations-create-urlencoded",
+    "206-chat-conversations-create-wrong-content-type",
+    "207-chat-conversations-create-null-body",
+    "208-chat-conversations-create-unicode-title",
+    "209-chat-conversations-create-emoji-title-201-units",
+    "210-chat-conversations-create-title-201",
+    "211-chat-builds-create-unknown-field",
+    "212-chat-builds-create-50-files",
+    "213-chat-builds-create-51-files",
+    "214-chat-builds-create-title-omitted",
+    "215-chat-builds-create-prompt-20001",
+    "216-chat-builds-oversized-body",
+    "217-chat-conversations-list-seeded",
+    "218-agent-run-touch-alpha",
+    "219-chat-conversations-list-after-touch",
+    "220-agent-run-retitle",
+    "221-chat-messages-list-retitle",
+    "222-agent-run-fifty-units",
+    "223-chat-messages-list-fifty",
+    "224-chat-conversations-list-final"
+  ]
+}

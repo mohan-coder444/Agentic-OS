@@ -1,0 +1,2 @@
+# fixtures.json must keep the generator's exact bytes on checkout (core.autocrlf would add CR).
+fixtures.json -text

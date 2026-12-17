@@ -1,0 +1,3 @@
+# Built recording inputs and generated oversized bodies (build-extra.mjs).
+inputs-extra.built.jsonl
+stage3-*.json

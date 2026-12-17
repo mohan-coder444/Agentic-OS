@@ -1,0 +1,2 @@
+# Recorded bytes must survive checkout unchanged (core.autocrlf would add CR).
+* -text

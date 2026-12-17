@@ -1,0 +1,22 @@
+recorded_path = "/chat/builds"
+[request]
+method = "POST"
+path = "/chat/builds"
+body = '{"prompt":"stage3 fifty one files build","files":[{"name":"f0.html","content":"x"},{"name":"f1.html","content":"x"},{"name":"f2.html","content":"x"},{"name":"f3.html","content":"x"},{"name":"f4.html","content":"x"},{"name":"f5.html","content":"x"},{"name":"f6.html","content":"x"},{"name":"f7.html","content":"x"},{"name":"f8.html","content":"x"},{"name":"f9.html","content":"x"},{"name":"f10.html","content":"x"},{"name":"f11.html","content":"x"},{"name":"f12.html","content":"x"},{"name":"f13.html","content":"x"},{"name":"f14.html","content":"x"},{"name":"f15.html","content":"x"},{"name":"f16.html","content":"x"},{"name":"f17.html","content":"x"},{"name":"f18.html","content":"x"},{"name":"f19.html","content":"x"},{"name":"f20.html","content":"x"},{"name":"f21.html","content":"x"},{"name":"f22.html","content":"x"},{"name":"f23.html","content":"x"},{"name":"f24.html","content":"x"},{"name":"f25.html","content":"x"},{"name":"f26.html","content":"x"},{"name":"f27.html","content":"x"},{"name":"f28.html","content":"x"},{"name":"f29.html","content":"x"},{"name":"f30.html","content":"x"},{"name":"f31.html","content":"x"},{"name":"f32.html","content":"x"},{"name":"f33.html","content":"x"},{"name":"f34.html","content":"x"},{"name":"f35.html","content":"x"},{"name":"f36.html","content":"x"},{"name":"f37.html","content":"x"},{"name":"f38.html","content":"x"},{"name":"f39.html","content":"x"},{"name":"f40.html","content":"x"},{"name":"f41.html","content":"x"},{"name":"f42.html","content":"x"},{"name":"f43.html","content":"x"},{"name":"f44.html","content":"x"},{"name":"f45.html","content":"x"},{"name":"f46.html","content":"x"},{"name":"f47.html","content":"x"},{"name":"f48.html","content":"x"},{"name":"f49.html","content":"x"},{"name":"f50.html","content":"x"}]}'
+
+[request.headers]
+Content-Type = "application/json"
+Cookie = "sessionId=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VySWQiOiJyZWNvcmQtYSIsIm5hbWUiOiJSZWNvcmQgQSIsImVtYWlsIjoiYUByZWNvcmQubG9jYWwiLCJhdmF0YXIiOiIiLCJzaWQiOiJyZWMtc2Vzc2lvbi1hIiwiaWF0IjoxNzk2OTQ3MjAwLCJleHAiOjE4OTM0NTYwMDB9.epN25CHIMNRswjDnFzd1japRhR2JMlxjW8VaNpHX1rs"
+
+[response]
+status = 400
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "Origin"
+
+[flow]
+expect_status = 400

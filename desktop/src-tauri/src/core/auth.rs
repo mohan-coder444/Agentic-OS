@@ -92,8 +92,10 @@ pub trait UserStore: Send + Sync {
 }
 
 /// The MongoDB store: `User.findOne({firebaseUID})`, else `User.create`
-/// with fields in the recorded order. A duplicate-key race re-reads the
-/// winning document instead of failing the sign-in.
+/// with fields in the recorded order. Any failure — including a
+/// duplicate-key race on the unique `firebaseUID` index — is a
+/// database error, exactly as RC3's catch around find-or-create maps
+/// every throw to its 503.
 pub struct MongoUserStore {
     db: Db,
 }
@@ -138,20 +140,10 @@ impl UserStore for MongoUserStore {
             };
             match users.insert_one(document.clone()).await {
                 Ok(_) => Ok(record_from_document(&document)),
-                Err(error) if is_duplicate_key(&error) => users
-                    .find_one(doc! { "firebaseUID": firebase_uid })
-                    .await
-                    .map(|found| found.map(|doc| record_from_document(&doc)))
-                    .map_err(|_| DbError::Unavailable)?
-                    .ok_or(DbError::Unavailable),
                 Err(_) => Err(DbError::Unavailable),
             }
         })
     }
-}
-
-fn is_duplicate_key(error: &mongodb::error::Error) -> bool {
-    matches!(&*error.kind, mongodb::error::ErrorKind::Command(cmd) if cmd.code == 11000)
 }
 
 fn text_field(doc: &Document, key: &str) -> String {
@@ -196,11 +188,13 @@ fn record_from_document(doc: &Document) -> UserRecord {
 
 /// In-memory store for tests (and the replay's seeding-free paths): the
 /// same find-or-create contract, no database. `set_fail` simulates a
-/// database outage; `calls` counts handler-driven lookups.
+/// database outage, `set_create_fail` only a failing insert (find
+/// misses, create errors); `calls` counts handler-driven lookups.
 #[derive(Default)]
 pub struct InMemoryUserStore {
     records: Mutex<HashMap<String, UserRecord>>,
     fail: AtomicBool,
+    create_fail: AtomicBool,
     calls: AtomicUsize,
 }
 
@@ -211,6 +205,10 @@ impl InMemoryUserStore {
 
     pub fn set_fail(&self, fail: bool) {
         self.fail.store(fail, Ordering::SeqCst);
+    }
+
+    pub fn set_create_fail(&self, fail: bool) {
+        self.create_fail.store(fail, Ordering::SeqCst);
     }
 
     pub fn calls(&self) -> usize {
@@ -246,6 +244,9 @@ impl UserStore for InMemoryUserStore {
             let mut records = self.records.lock().unwrap();
             if let Some(existing) = records.get(firebase_uid) {
                 return Ok(existing.clone());
+            }
+            if self.create_fail.load(Ordering::SeqCst) {
+                return Err(DbError::Unavailable);
             }
             let now = SystemTime::now();
             let record = UserRecord {
@@ -343,16 +344,23 @@ pub fn auth_router(state: AuthState) -> Router {
     });
     let mut router: Router<Arc<Inner>> = Router::new();
     for (method, path) in ROUTES {
-        router = match (method, path) {
-            ("GET", "/api") => router.route(path, get(api)),
-            ("POST", "/google") => router.route(path, post(google_login)),
-            ("POST", "/logout") => router.route(path, post(logout)),
-            ("GET", "/me") => router.route(path, get(me)),
-            _ => router,
-        };
+        router = mount(router, method, path);
     }
     let router = router.with_state(inner);
     key::protect(router, &service_key)
+}
+
+/// Add one `ROUTES` entry. An entry without a handler arm is a
+/// programming error and fails loudly instead of silently mounting
+/// nothing behind the service key.
+fn mount(router: Router<Arc<Inner>>, method: &str, path: &str) -> Router<Arc<Inner>> {
+    match (method, path) {
+        ("GET", "/api") => router.route(path, get(api)),
+        ("POST", "/google") => router.route(path, post(google_login)),
+        ("POST", "/logout") => router.route(path, post(logout)),
+        ("GET", "/me") => router.route(path, get(me)),
+        other => panic!("auth route {other:?} has no handler"),
+    }
 }
 
 /// RC3's global body parsers run before every route; draining through
@@ -385,13 +393,6 @@ async fn google_login(State(inner): State<Arc<Inner>>, headers: HeaderMap, body:
             return fail(
                 Code::NotAuthenticated,
                 Some("Invalid or expired token"),
-                None,
-            );
-        }
-        Err(super::firebase::VerifyError::Unavailable) => {
-            return fail(
-                Code::ServiceUnavailable,
-                Some("Sign-in service unavailable"),
                 None,
             );
         }
@@ -483,4 +484,16 @@ async fn me(State(inner): State<Arc<Inner>>, headers: HeaderMap, body: Body) -> 
         user.insert("avatar".into(), value.clone());
     }
     json_response(StatusCode::OK, &json!({"user": Value::Object(user)}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "has no handler")]
+    fn route_without_handler_arm_fails_loudly() {
+        let router: Router<Arc<Inner>> = Router::new();
+        let _ = mount(router, "GET", "/nope");
+    }
 }

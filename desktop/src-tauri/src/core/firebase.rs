@@ -2,13 +2,15 @@
 // key (Decision 6): Google's public certificates are fetched from the
 // same URL firebase-admin uses, cached by `Cache-Control: max-age`
 // (1 h default when absent), and RS256 signatures verified with `ring`.
-// Rejected tokens map to RC3's 401; certificate fetch/parse failures map
-// to 503 (see the task rulings). Claims follow firebase-admin's
-// verifyIdToken (v13.10, `token-verifier.js` + jsonwebtoken): RS256,
-// kid in the cert set, signature, `exp`, `aud`, `iss`, `sub` — plus the
-// `iat` (5 s skew) and `auth_time` checks the controller ruling lists,
-// which firebase-admin 13.10 itself does not perform (noted in the
-// task report). `sub` length counts UTF-16 units, as JS `.length` does.
+// Everything — including certificate fetch/parse failure, which
+// firebase-admin surfaces as KEY_FETCH_ERROR -> INVALID_ARGUMENT ->
+// `auth/argument-error` — maps to RC3's rejected-token 401. Claims
+// follow firebase-admin 13.10 exactly (`token-verifier.js`
+// verifyContent, then jsonwebtoken verify): RS256, kid in the cert
+// set, signature, `nbf`/`exp` temporal checks inside jsonwebtoken,
+// `aud`, `iss`, `sub`. There are deliberately no `iat`/`auth_time`
+// checks (firebase-admin performs none). `sub` length counts UTF-16
+// units, as JS `.length` does.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -29,7 +31,6 @@ use super::http::utf16_len;
 pub const GOOGLE_CERT_URL: &str =
     "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com";
 const DEFAULT_MAX_AGE: Duration = Duration::from_secs(3600);
-const CLOCK_SKEW_SECS: f64 = 5.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedToken {
@@ -41,10 +42,10 @@ pub struct VerifiedToken {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VerifyError {
-    /// The token itself is bad: structure, algorithm, signature or claims.
+    /// The token is rejected: structure, algorithm, signature, claims —
+    /// or certificates that could not be obtained or parsed (which
+    /// firebase-admin likewise turns into `auth/argument-error`).
     Rejected,
-    /// Certificates could not be obtained or parsed.
-    Unavailable,
 }
 
 pub trait IdTokenVerifier: Send + Sync {
@@ -106,6 +107,11 @@ pub struct GoogleVerifier {
     project_id: String,
     certs: Arc<dyn CertSource>,
     cache: Mutex<Option<CacheEntry>>,
+    /// Serializes certificate refreshes so concurrent verifications
+    /// share one in-flight fetch. Never held together with `cache`
+    /// during the fetch itself; a still-valid cache is served without
+    /// touching it, and a failed refresh leaves the cache untouched.
+    refresh: Mutex<()>,
 }
 
 impl GoogleVerifier {
@@ -114,6 +120,7 @@ impl GoogleVerifier {
             project_id: project_id.into(),
             certs,
             cache: Mutex::new(None),
+            refresh: Mutex::new(()),
         }
     }
 
@@ -122,18 +129,40 @@ impl GoogleVerifier {
         Self::new(project_id, Arc::new(GoogleCertSource::new()))
     }
 
+    async fn fresh_keys(&self) -> Option<HashMap<String, RsaKey>> {
+        let guard = self.cache.lock().await;
+        match guard.as_ref() {
+            Some(entry) if entry.expires_at > Instant::now() => Some(entry.keys.clone()),
+            _ => None,
+        }
+    }
+
+    async fn store_keys(&self, keys: HashMap<String, RsaKey>, max_age: Duration) {
+        let expires_at = Instant::now()
+            .checked_add(max_age)
+            .unwrap_or_else(|| Instant::now() + DEFAULT_MAX_AGE);
+        *self.cache.lock().await = Some(CacheEntry { keys, expires_at });
+    }
+
     async fn cached_keys(&self) -> Result<HashMap<String, RsaKey>, VerifyError> {
-        let mut guard = self.cache.lock().await;
-        if let Some(entry) = guard.as_ref()
-            && entry.expires_at > Instant::now()
-        {
-            return Ok(entry.keys.clone());
+        if let Some(keys) = self.fresh_keys().await {
+            return Ok(keys);
+        }
+        let _refresh_guard = self.refresh.lock().await;
+        if let Some(keys) = self.fresh_keys().await {
+            return Ok(keys);
         }
         let (keys, max_age) = self.fetch_keys().await?;
-        *guard = Some(CacheEntry {
-            keys: keys.clone(),
-            expires_at: Instant::now() + max_age,
-        });
+        self.store_keys(keys.clone(), max_age).await;
+        Ok(keys)
+    }
+
+    /// One forced refresh (unknown kid): shares the single-flight lock,
+    /// and a failure leaves any existing cache in place.
+    async fn force_refresh_keys(&self) -> Result<HashMap<String, RsaKey>, VerifyError> {
+        let _refresh_guard = self.refresh.lock().await;
+        let (keys, max_age) = self.fetch_keys().await?;
+        self.store_keys(keys.clone(), max_age).await;
         Ok(keys)
     }
 
@@ -142,8 +171,8 @@ impl GoogleVerifier {
             .certs
             .fetch()
             .await
-            .map_err(|_| VerifyError::Unavailable)?;
-        let keys = parse_certificates(&fetched.body).map_err(|_| VerifyError::Unavailable)?;
+            .map_err(|_| VerifyError::Rejected)?;
+        let keys = parse_certificates(&fetched.body).map_err(|_| VerifyError::Rejected)?;
         Ok((keys, fetched.max_age.unwrap_or(DEFAULT_MAX_AGE)))
     }
 }
@@ -208,6 +237,14 @@ impl GoogleVerifier {
             .ok_or_else(rejected)?
             .to_string();
         let now = now_seconds() as f64;
+        // jsonwebtoken verify.js (no clock tolerance): a present
+        // non-numeric `nbf` is invalid, as is one in the future.
+        if let Some(nbf) = claims.get("nbf") {
+            let nbf = nbf.as_f64().ok_or_else(rejected)?;
+            if nbf > now {
+                return Err(rejected());
+            }
+        }
         let exp = claims
             .get("exp")
             .and_then(Value::as_f64)
@@ -215,32 +252,14 @@ impl GoogleVerifier {
         if exp <= now {
             return Err(rejected());
         }
-        let iat = claims
-            .get("iat")
-            .and_then(Value::as_f64)
-            .ok_or_else(rejected)?;
-        if iat > now + CLOCK_SKEW_SECS {
-            return Err(rejected());
-        }
-        if let Some(auth_time) = claims.get("auth_time") {
-            let auth_time = auth_time.as_f64().ok_or_else(rejected)?;
-            if auth_time > now {
-                return Err(rejected());
-            }
-        }
 
         let keys = self.cached_keys().await?;
         let key = match keys.get(&kid) {
             Some(key) => key.clone(),
             None => {
                 // Unknown kid: one fresh fetch (rotation), then give up.
-                let (fresh, max_age) = self.fetch_keys().await?;
-                let found = fresh.get(&kid).cloned();
-                *self.cache.lock().await = Some(CacheEntry {
-                    keys: fresh,
-                    expires_at: Instant::now() + max_age,
-                });
-                found.ok_or_else(rejected)?
+                let fresh = self.force_refresh_keys().await?;
+                fresh.get(&kid).cloned().ok_or_else(rejected)?
             }
         };
         let signature = b64url_decode(parts[2]).ok_or_else(rejected)?;
@@ -273,8 +292,7 @@ impl GoogleVerifier {
 
 /// Parse Google's `{kid: PEM}` JSON into kid -> RSA (modulus, exponent)
 /// with DER sign bytes trimmed. Any malformed entry fails the whole
-/// set: the caller maps it to `Unavailable`, per the task ruling on
-/// certificate parse failures.
+/// set (the caller maps it to `Rejected`, as firebase-admin does).
 fn parse_certificates(body: &str) -> Result<HashMap<String, RsaKey>, ()> {
     let parsed: Value = serde_json::from_str(body).map_err(|_| ())?;
     let object = parsed.as_object().ok_or(())?;
@@ -437,10 +455,11 @@ fn decode_chunked(bytes: &[u8]) -> Result<Vec<u8>, ()> {
         if size == 0 {
             return Ok(out);
         }
-        if rest.len() < size + 2 {
+        let end = size.checked_add(2).ok_or(())?;
+        if rest.len() < end {
             return Err(());
         }
         out.extend_from_slice(&rest[..size]);
-        rest = &rest[size + 2..];
+        rest = &rest[end..];
     }
 }

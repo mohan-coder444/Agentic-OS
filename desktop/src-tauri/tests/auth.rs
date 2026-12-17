@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -12,8 +12,11 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use base64::Engine as _;
 use futures_util::stream;
 use hmac::{Hmac, Mac};
+use rsa::rand_core::OsRng;
+use rsa::traits::PublicKeyParts;
+use rsa::{Pkcs1v15Sign, RsaPrivateKey};
 use serde_json::{Map, Value, json};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tower_service::Service;
@@ -43,16 +46,112 @@ const LOGGED_OUT: &str = r#"{"message":"Logged out"}"#;
 const CLEAR_COOKIE: &str =
     "sessionId=; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Lax";
 
-// Synthetic 2048-bit RSA keypair + self-signed test certificate, generated
-// locally for this task only (Node crypto). Never a real credential.
-const TEST_PKCS8_B64: &str = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDbZuzZP3sZSNT0wsPdZHzKu6OSHnqTcVI1aeMP02bx/W38lj+M2MfykvJitvhOx4uoJ1XFLTsIYllgkOc6D0e7kNbtO/+sWVskfIa5PMigMKEKgwOfl3acW+fUmQFKJLlVxQRg/oGaWamp40wpAVAXJgFG7rWfoWIkM8ElJSTSPkKbVblaUMD9Y4DxMx2Nl5iaKQBQUwTSCGeagAmYBqWi4+R228aL3bhrrceWpaZQYM7Ar8S32BybHB6xuFu0g3j1VZ2tChI31IEArmrIxr7bas3PumQ6iiUd6KSrHwDyF+MeLjmaFbODEUbRLneXM7LTV4CCHJMoMPtHMW2+GMYVAgMBAAECggEANVra11weMgBptVoV6qWQyXaHKTYbRfblcJLfAo689rVURXw+WSCwwzdkFYh8ayAQwORL8eb1d6z/IkIq0Q49OgpXkhqoqv+R8BYOZ0a2XWpmB1nkDC/3yr946dUJoL+8iHSgg3vxBZmvbl6Vu1UT5oU6A0dyyK6k4LvrSP627R9+exFmuI8+hQS6sRwKOe9DI9a5tQJ41JAIhXaILRzMNfHT5SRUhoe6IE8cpCgaD4/sX1RmEwqwd6YP80m59fjJgQV1/mqJnUTTn7ZUIX9xoSSYvo33AtgPxadVJMFY7om3uImd/wVuRuJz6LjK5kcJZmtAP+dqAOpvXY63TSqgEwKBgQD69X57WcC8Ut2FjqK8YEpCIofvjocBCMxFrfrCnaY9Xzqsvc9VUAf42HoLjIyCUYxx1+xgjYYwdRI7Lt4veAmSXwRF2mG4JnS2GgOUCRnM/hvqvCYZ71rtZXdEt2XKTyfoIZAYDfmz3KruMfkgaYSgTCfmZGCGslmLUdZwkRmwhwKBgQDfzyfz7fJH4mz+NOTVBZpr8xj9Op425a0Zt0WR9vKW0Xp2KtFBpmxbsDEHXIMimnY0RDQ/6aOeD+lmdQDZD2Zu3diAtms3boHGaS+Zl7XTT87L5UA9p8bngfjwihhTcmS2VqsFVsIVJyeyXqQTPW0n8s3NIQI8f6o3WGvNB5JHgwKBgQDlbU3GYxVKlc8i7HVmFfmNYJg5r2lIzsxA338iMJHsBYVUqupDKjk/jFh2+nTyJq9o3GejFX8aCc0zAfPqHalSgT8cxTsU6UNFv56J1ZAa0iyfeoayqxnLcjmJPsj2HUt0ckqTUyN3BUPXIySINy8ihLztadK9EYu/TH/oxR5hPQKBgCvaIiDoaYVuNx7j7EZU77nhCu9rEd79x5n3T/lWopesecs3foLXgfnBHworNUKNc0Wwa3BubfGlenzpxf3Bx7dHXolxtLZKv8DJkVsN38GErKdExv6NpipsTAONe1C2ZEdZ2e6U3jhY0K1hX9KpQX8HUw2zPwXtmcN4Xr7wkdfTAoGAFTVMENv5h98Vj2YPYgRGl4EeHeKuawfs+zXQcdnhl0si7mAUe/kIc1/+Ea/rbM8cC6zzWGoiDXEwZHLmz/qmmVixApcfibHlhQNwxAU4RCAdbSGaPapTpDi+x1J2/lk8+y/4NPRDazxuFehk0SoqRb+kTE8MdncaKrnd8JEwNiY=";
-const TEST_CERT_B64: &str = "MIIBsTCCAYugAwIBAgIBATANBgkqhkiG9w0BAQsFADAVMRMwEQYDVQQDDApuZXh1cy10ZXN0MB4XDTI2MDEwMTAwMDAwMFoXDTM2MDEwMTAwMDAwMFowFTETMBEGA1UEAwwKbmV4dXMtdGVzdDCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBANtm7Nk/exlI1PTCw91kfMq7o5IeepNxUjVp4w/TZvH9bfyWP4zYx/KS8mK2+E7Hi6gnVcUtOwhiWWCQ5zoPR7uQ1u07/6xZWyR8hrk8yKAwoQqDA5+Xdpxb59SZAUokuVXFBGD+gZpZqanjTCkBUBcmAUbutZ+hYiQzwSUlJNI+QptVuVpQwP1jgPEzHY2XmJopAFBTBNIIZ5qACZgGpaLj5HbbxovduGutx5alplBgzsCvxLfYHJscHrG4W7SDePVVna0KEjfUgQCuasjGvttqzc+6ZDqKJR3opKsfAPIX4x4uOZoVs4MRRtEud5czstNXgIIckygw+0cxbb4YxhUCAwEAATANBgkqhkiG9w0BAQsFAAMRAAAAAAAAAAAAAAAAAAAAAAA=";
-const TEST_SPKI_B64: &str = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA22bs2T97GUjU9MLD3WR8yrujkh56k3FSNWnjD9Nm8f1t/JY/jNjH8pLyYrb4TseLqCdVxS07CGJZYJDnOg9Hu5DW7Tv/rFlbJHyGuTzIoDChCoMDn5d2nFvn1JkBSiS5VcUEYP6BmlmpqeNMKQFQFyYBRu61n6FiJDPBJSUk0j5Cm1W5WlDA/WOA8TMdjZeYmikAUFME0ghnmoAJmAalouPkdtvGi924a63HlqWmUGDOwK/Et9gcmxwesbhbtIN49VWdrQoSN9SBAK5qyMa+22rNz7pkOoolHeikqx8A8hfjHi45mhWzgxFG0S53lzOy01eAghyTKDD7RzFtvhjGFQIDAQAB";
+// The RSA test key is generated at test time with the dev-only `rsa`
+// crate; no private key material is committed anywhere. The test
+// certificate is a minimal self-signed DER built around the generated
+// public key (the verifier only extracts the SPKI from it).
+struct TestKey {
+    private: RsaPrivateKey,
+    cert_pem: String,
+    spki_pem: String,
+}
+
+static TEST_KEY: OnceLock<TestKey> = OnceLock::new();
+
+fn test_key() -> &'static TestKey {
+    TEST_KEY.get_or_init(generate_test_key)
+}
+
+fn generate_test_key() -> TestKey {
+    let private = RsaPrivateKey::new(&mut OsRng, 2048).expect("test RSA key generation");
+    let public = private.to_public_key();
+    let spki = build_spki(&public.n().to_bytes_be(), &public.e().to_bytes_be());
+    let cert = build_test_cert(&spki);
+    TestKey {
+        cert_pem: pem_wrap(
+            "CERTIFICATE",
+            &base64::engine::general_purpose::STANDARD.encode(&cert),
+        ),
+        spki_pem: pem_wrap(
+            "PUBLIC KEY",
+            &base64::engine::general_purpose::STANDARD.encode(&spki),
+        ),
+        private,
+    }
+}
+
+const RSA_ENCRYPTION_OID: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+const SHA256_WITH_RSA_OID: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+
+fn der_len(len: usize) -> Vec<u8> {
+    if len < 128 {
+        return vec![len as u8];
+    }
+    let mut bytes = Vec::new();
+    let mut n = len;
+    while n > 0 {
+        bytes.insert(0, (n & 0xff) as u8);
+        n >>= 8;
+    }
+    let mut out = vec![0x80 | bytes.len() as u8];
+    out.extend(bytes);
+    out
+}
+
+fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    out.extend(der_len(content.len()));
+    out.extend_from_slice(content);
+    out
+}
+
+fn der_seq(parts: &[Vec<u8>]) -> Vec<u8> {
+    tlv(0x30, &parts.concat())
+}
+
+fn der_int(bytes: &[u8]) -> Vec<u8> {
+    let mut content = Vec::new();
+    if bytes.is_empty() || bytes[0] & 0x80 != 0 {
+        content.push(0);
+    }
+    content.extend_from_slice(bytes);
+    tlv(0x02, &content)
+}
+
+fn der_oid(bytes: &[u8]) -> Vec<u8> {
+    tlv(0x06, bytes)
+}
+
+fn build_spki(modulus: &[u8], exponent: &[u8]) -> Vec<u8> {
+    let alg = der_seq(&[der_oid(&RSA_ENCRYPTION_OID), tlv(0x05, &[])]);
+    let key = der_seq(&[der_int(modulus), der_int(exponent)]);
+    let mut bit_string = vec![0u8];
+    bit_string.extend(key);
+    der_seq(&[alg, tlv(0x03, &bit_string)])
+}
+
+fn build_test_cert(spki: &[u8]) -> Vec<u8> {
+    let alg = der_seq(&[der_oid(&SHA256_WITH_RSA_OID), tlv(0x05, &[])]);
+    let name = der_seq(&[tlv(
+        0x31,
+        &der_seq(&[der_oid(&[0x55, 0x04, 0x03]), tlv(0x0c, b"nexus-test")]),
+    )]);
+    let validity = der_seq(&[tlv(0x17, b"260101000000Z"), tlv(0x17, b"360101000000Z")]);
+    let tbs = der_seq(&[
+        tlv(0xa0, &der_int(&[2])),
+        der_int(&[1]),
+        alg.clone(),
+        name.clone(),
+        validity,
+        name,
+        spki.to_vec(),
+    ]);
+    der_seq(&[tbs, alg, tlv(0x03, &[0u8; 17])])
+}
 
 fn pem_wrap(label: &str, b64: &str) -> String {
     let mut out = format!("-----BEGIN {label}-----\n");
-    let bytes = b64.as_bytes();
-    for chunk in bytes.chunks(64) {
+    for chunk in b64.as_bytes().chunks(64) {
         out.push_str(std::str::from_utf8(chunk).unwrap());
         out.push('\n');
     }
@@ -61,11 +160,11 @@ fn pem_wrap(label: &str, b64: &str) -> String {
 }
 
 fn test_cert_pem() -> String {
-    pem_wrap("CERTIFICATE", TEST_CERT_B64)
+    test_key().cert_pem.clone()
 }
 
 fn test_spki_pem() -> String {
-    pem_wrap("PUBLIC KEY", TEST_SPKI_B64)
+    test_key().spki_pem.clone()
 }
 
 fn now_secs() -> u64 {
@@ -80,23 +179,28 @@ fn b64url(bytes: &[u8]) -> String {
 }
 
 fn sign_rs256(header: &Value, payload: &Value) -> String {
+    sign_rs256_with(&test_key().private, header, payload)
+}
+
+fn sign_rs256_with(private: &RsaPrivateKey, header: &Value, payload: &Value) -> String {
     let input = format!(
         "{}.{}",
         b64url(serde_json::to_string(header).unwrap().as_bytes()),
         b64url(serde_json::to_string(payload).unwrap().as_bytes())
     );
-    let der = base64::engine::general_purpose::STANDARD
-        .decode(TEST_PKCS8_B64)
-        .unwrap();
-    let pair = ring::signature::RsaKeyPair::from_pkcs8(&der).unwrap();
-    let mut sig = vec![0u8; 256];
-    pair.sign(
-        &ring::signature::RSA_PKCS1_SHA256,
-        &ring::rand::SystemRandom::new(),
-        input.as_bytes(),
-        &mut sig,
-    )
-    .unwrap();
+    let hashed = Sha256::digest(input.as_bytes());
+    // Built directly (public fields) to avoid Pkcs1v15Sign::new::<D>'s
+    // AssociatedOid bound, which the sha2/const-oid versions in this
+    // graph do not satisfy for the main crate's Sha256.
+    const SHA256_DIGEST_INFO_PREFIX: [u8; 19] = [
+        0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
+        0x05, 0x00, 0x04, 0x20,
+    ];
+    let scheme = Pkcs1v15Sign {
+        hash_len: Some(32),
+        prefix: SHA256_DIGEST_INFO_PREFIX.to_vec().into_boxed_slice(),
+    };
+    let sig = private.sign(scheme, &hashed).expect("test RSA signing");
     format!("{input}.{}", b64url(&sig))
 }
 
@@ -281,7 +385,8 @@ async fn closed_port() -> u16 {
 struct FakeCerts {
     body: String,
     max_age: Option<Duration>,
-    fail: bool,
+    fail: Arc<AtomicBool>,
+    delay: Duration,
     calls: Arc<AtomicUsize>,
 }
 
@@ -290,9 +395,14 @@ impl FakeCerts {
         Self {
             body: json!({KID: test_cert_pem()}).to_string(),
             max_age: Some(Duration::from_secs(3600)),
-            fail: false,
+            fail: Arc::new(AtomicBool::new(false)),
+            delay: Duration::ZERO,
             calls,
         }
+    }
+
+    fn set_fail(&self, fail: bool) {
+        self.fail.store(fail, Ordering::SeqCst);
     }
 }
 
@@ -300,11 +410,15 @@ impl CertSource for FakeCerts {
     fn fetch<'a>(&'a self) -> Pin<Box<dyn Future<Output = Result<CertFetch, ()>> + Send + 'a>> {
         let body = self.body.clone();
         let max_age = self.max_age;
-        let fail = self.fail;
+        let fail = self.fail.clone();
+        let delay = self.delay;
         let calls = self.calls.clone();
         Box::pin(async move {
             calls.fetch_add(1, Ordering::SeqCst);
-            if fail {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            if fail.load(Ordering::SeqCst) {
                 Err(())
             } else {
                 Ok(CertFetch { body, max_age })
@@ -872,17 +986,25 @@ async fn google_login_rejections_and_outages() {
         }),
     ));
     variants.push((
-        "future-iat".into(),
+        "nbf-future".into(),
         with_claim(&|m| {
-            m.insert("iat".into(), json!(now + 3600));
+            m.insert("nbf".into(), json!(now + 3600));
         }),
     ));
     variants.push((
-        "future-auth-time".into(),
+        "nbf-string".into(),
         with_claim(&|m| {
-            m.insert("auth_time".into(), json!(now + 3600));
+            m.insert("nbf".into(), json!("soon"));
         }),
     ));
+    variants.push(("no-kid".into(), {
+        let hdr = json!({"alg": "RS256", "typ": "JWT"});
+        sign_rs256(&hdr, &claims_json())
+    }));
+    variants.push(("signed-by-other-key-with-our-kid".into(), {
+        let other = RsaPrivateKey::new(&mut OsRng, 2048).expect("second test key");
+        sign_rs256_with(&other, &header_json(), &claims_json())
+    }));
     variants.push((
         "empty-sub".into(),
         with_claim(&|m| {
@@ -937,12 +1059,45 @@ async fn google_login_rejections_and_outages() {
         assert!(h.redis.state.lock().unwrap().sets.is_empty(), "{name}");
     }
 
-    // Certificate fetch failure -> 503 Sign-in service unavailable.
+    // Accepted despite firebase-admin performing no iat/auth_time
+    // checks (a skewed desktop clock must not reject genuine tokens),
+    // and with a past nbf. Each signs in successfully.
+    for (name, claims) in [
+        (
+            "future-iat",
+            with_claim(&|m| {
+                m.insert("iat".into(), json!(now + 3600));
+            }),
+        ),
+        (
+            "future-auth-time",
+            with_claim(&|m| {
+                m.insert("auth_time".into(), json!(now + 3600));
+            }),
+        ),
+        (
+            "past-nbf",
+            with_claim(&|m| {
+                m.insert("nbf".into(), json!(now - 3600));
+            }),
+        ),
+    ] {
+        let h = harness().await;
+        let mut app = h.app.clone();
+        let body = serde_json::to_vec(&json!({"idToken": claims})).unwrap();
+        let (status, _, text) =
+            send(&mut app, Method::POST, "/google", &json_headers(), body).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {text}");
+        assert_eq!(h.users.len(), 1, "{name}");
+    }
+
+    // Certificate fetch failure -> 401 Invalid or expired token, exactly
+    // like firebase-admin's KEY_FETCH_ERROR -> auth/argument-error path.
     {
         let stub = start_stub_redis().await;
         let calls = Arc::new(AtomicUsize::new(0));
-        let mut certs = FakeCerts::good(calls);
-        certs.fail = true;
+        let certs = FakeCerts::good(calls);
+        certs.set_fail(true);
         let verifier: Arc<dyn IdTokenVerifier> =
             Arc::new(GoogleVerifier::new(PROJECT_ID, Arc::new(certs)));
         let h = harness_with(verifier, redis_client(stub.port), stub).await;
@@ -950,16 +1105,13 @@ async fn google_login_rejections_and_outages() {
         let body = serde_json::to_vec(&json!({"idToken": google_token()})).unwrap();
         let (status, hdrs, text) =
             send(&mut app, Method::POST, "/google", &json_headers(), body).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
-        assert_eq!(
-            text,
-            r#"{"message":"Sign-in service unavailable","code":"SERVICE_UNAVAILABLE","retryable":true}"#
-        );
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+        assert_eq!(text, INVALID_TOKEN);
         assert!(hdrs.get(header::SET_COOKIE).is_none());
         assert_eq!(h.users.len(), 0);
     }
 
-    // Garbage certificate body (parse failure) -> 503 as well.
+    // Garbage certificate body (parse failure) -> 401 as well.
     {
         let stub = start_stub_redis().await;
         let calls = Arc::new(AtomicUsize::new(0));
@@ -973,7 +1125,8 @@ async fn google_login_rejections_and_outages() {
         let body = serde_json::to_vec(&json!({"idToken": google_token()})).unwrap();
         let (status, _, text) =
             send(&mut app, Method::POST, "/google", &json_headers(), body).await;
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+        assert_eq!(text, INVALID_TOKEN);
         assert_eq!(h.users.len(), 0);
     }
 
@@ -991,6 +1144,25 @@ async fn google_login_rejections_and_outages() {
             r#"{"message":"Account database unavailable","code":"SERVICE_UNAVAILABLE","retryable":true}"#
         );
         assert!(hdrs.get(header::SET_COOKIE).is_none());
+        assert!(h.redis.state.lock().unwrap().sets.is_empty());
+    }
+
+    // A failed insert (find misses, create errors — e.g. a duplicate-key
+    // race) -> the same 503, no cookie, nothing stored.
+    {
+        let h = harness().await;
+        let mut app = h.app.clone();
+        h.users.set_create_fail(true);
+        let body = serde_json::to_vec(&json!({"idToken": google_token()})).unwrap();
+        let (status, hdrs, text) =
+            send(&mut app, Method::POST, "/google", &json_headers(), body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+        assert_eq!(
+            text,
+            r#"{"message":"Account database unavailable","code":"SERVICE_UNAVAILABLE","retryable":true}"#
+        );
+        assert!(hdrs.get(header::SET_COOKIE).is_none());
+        assert_eq!(h.users.len(), 0);
         assert!(h.redis.state.lock().unwrap().sets.is_empty());
     }
 
@@ -1343,7 +1515,7 @@ async fn google_verifier_caches_certificates_by_max_age() {
         "second verify must hit cache"
     );
 
-    // Unknown kid is Rejected (and does not masquerade as Unavailable).
+    // Unknown kid is Rejected.
     let mut hdr = header_json();
     hdr["kid"] = json!("unknown");
     let bad_kid = sign_rs256(&hdr, &claims_json());
@@ -1358,28 +1530,56 @@ async fn google_verifier_caches_certificates_by_max_age() {
     verifier2.verify(&token).await.unwrap();
     assert_eq!(calls2.load(Ordering::SeqCst), 2);
 
-    // Fetch failure is Unavailable, never Rejected.
-    let mut certs3 = FakeCerts::good(Arc::new(AtomicUsize::new(0)));
-    certs3.fail = true;
+    // Fetch failure is Rejected (401 path), matching firebase-admin's
+    // KEY_FETCH_ERROR -> INVALID_ARGUMENT -> auth/argument-error mapping.
+    let certs3 = FakeCerts::good(Arc::new(AtomicUsize::new(0)));
+    certs3.set_fail(true);
     let verifier3 = GoogleVerifier::new(PROJECT_ID, Arc::new(certs3));
+    assert_eq!(verifier3.verify(&token).await, Err(VerifyError::Rejected));
+}
+
+#[tokio::test]
+async fn concurrent_verifications_share_one_certificate_fetch() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut certs = FakeCerts::good(calls.clone());
+    certs.delay = Duration::from_millis(250);
+    let fail_flag = certs.fail.clone();
+    let verifier = Arc::new(GoogleVerifier::new(PROJECT_ID, Arc::new(certs)));
+    let token = google_token();
+
+    let (first, second) = tokio::join!(verifier.verify(&token), verifier.verify(&token));
+    assert!(first.is_ok(), "{first:?}");
+    assert!(second.is_ok(), "{second:?}");
     assert_eq!(
-        verifier3.verify(&token).await,
-        Err(VerifyError::Unavailable)
+        calls.load(Ordering::SeqCst),
+        1,
+        "concurrent verifications must share one in-flight fetch"
     );
+
+    // A failed forced refresh (unknown kid while the source is down)
+    // must not wipe the good cache: the known kid still verifies.
+    fail_flag.store(true, Ordering::SeqCst);
+    let mut hdr = header_json();
+    hdr["kid"] = json!("unknown");
+    let bad_kid = sign_rs256(&hdr, &claims_json());
+    assert_eq!(verifier.verify(&bad_kid).await, Err(VerifyError::Rejected));
+    fail_flag.store(false, Ordering::SeqCst);
+    assert!(verifier.verify(&token).await.is_ok());
 }
 
 /// Live-network probe (ignored: the suite must stay deterministic
-/// offline). A structurally valid token with an unknown kid must come
-/// back Rejected, which proves the real HTTPS fetch + certificate
-/// parse succeeded — a fetch failure would be Unavailable instead.
+/// offline). Fetches Google's real certs over HTTPS and checks the
+/// body shape and max-age, exercising the production TLS path.
 #[tokio::test]
 #[ignore = "requires live access to www.googleapis.com"]
 async fn live_google_certs_fetch_and_parse() {
-    let verifier = GoogleVerifier::with_google_certs(PROJECT_ID);
-    assert_eq!(
-        verifier.verify(&google_token()).await,
-        Err(VerifyError::Rejected)
-    );
+    use nexus_desktop::core::firebase::GoogleCertSource;
+    let fetched = GoogleCertSource::new()
+        .fetch()
+        .await
+        .expect("live certificate fetch");
+    assert!(fetched.body.contains("-----BEGIN CERTIFICATE-----"));
+    assert!(fetched.max_age.is_some());
 }
 
 // Mongo-backed store construction compiles against the trait (the replay

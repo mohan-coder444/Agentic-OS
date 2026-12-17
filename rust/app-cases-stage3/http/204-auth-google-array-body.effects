@@ -1,1 +1,5 @@
 db
+conversations	{"__v":0,"_id":"id1","createdAt":"<date>","title":"stage3 alpha","updatedAt":"<date>","userId":"record-b"}
+conversations	{"__v":0,"_id":"id2","createdAt":"<date>","title":"stage3 beta","updatedAt":"<date>","userId":"record-b"}
+conversations	{"__v":0,"_id":"id3","createdAt":"<date>","title":"New chat","updatedAt":"<date>","userId":"record-b"}
+conversations	{"__v":0,"_id":"id4","createdAt":"<date>","title":"New chat","updatedAt":"<date>","userId":"record-b"}

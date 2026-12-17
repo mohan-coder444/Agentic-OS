@@ -1,1 +1,8 @@
 db
+conversations	{"__v":0,"_id":"id1","createdAt":"<date>","title":"stage3 alpha","updatedAt":"<date>","userId":"record-b"}
+conversations	{"__v":0,"_id":"id2","createdAt":"<date>","title":"stage3 beta","updatedAt":"<date>","userId":"record-b"}
+conversations	{"__v":0,"_id":"id3","createdAt":"<date>","title":"New chat","updatedAt":"<date>","userId":"record-b"}
+conversations	{"__v":0,"_id":"id4","createdAt":"<date>","title":"New chat","updatedAt":"<date>","userId":"record-b"}
+conversations	{"__v":0,"_id":"id5","createdAt":"<date>","title":"stage3 urlencoded","updatedAt":"<date>","userId":"record-a"}
+conversations	{"__v":0,"_id":"id6","createdAt":"<date>","title":"café 😀 会议 stage3","updatedAt":"<date>","userId":"record-a"}
+conversations	{"__v":0,"_id":"id7","createdAt":"<date>","title":"😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀x","updatedAt":"<date>","userId":"record-a"}

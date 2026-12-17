@@ -2400,6 +2400,8 @@ dependencies = [
  "tauri-build",
  "tokio",
  "tokio-util",
+ "tower-layer",
+ "tower-service",
  "url",
  "webview2-com",
  "windows-core 0.61.2",

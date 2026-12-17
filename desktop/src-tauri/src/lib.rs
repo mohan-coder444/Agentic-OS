@@ -1,4 +1,5 @@
 pub mod attendance;
+pub mod core;
 pub mod gateway;
 pub(crate) mod net;
 pub mod policy;

@@ -144,9 +144,45 @@ export function assertReplayDb(uri) {
   assertTestDb(uri);
 }
 
-// The one place the Atlas URI travels: the nexus-core child's environment.
+// The only starter-environment keys a Rust child may inherit: process
+// creation and DLL/TEMP resolution on Windows need these; everything
+// else the starter happens to hold (including any MONGO_URI or secret
+// in its own environment) stays out of the child.
+export const CHILD_ENV_KEYS = ["PATH", "SystemRoot", "windir", "TEMP", "TMP", "PATHEXT"];
+
+export function minimalChildEnv(baseEnv = process.env) {
+  const env = {};
+  for (const key of CHILD_ENV_KEYS) {
+    if (baseEnv[key] !== undefined) env[key] = baseEnv[key];
+  }
+  return env;
+}
+
+// The one place the Atlas URI travels: the nexus-core child's environment,
+// on top of the minimal set. Nothing else from the starter leaks in.
 export function coreChildEnv(composeEnvValues, baseEnv = process.env) {
-  return { ...baseEnv, MONGO_URI: composeEnvValues.MONGO_URI_RECORD };
+  return { ...minimalChildEnv(baseEnv), MONGO_URI: composeEnvValues.MONGO_URI_RECORD };
+}
+
+// The gateway child reads its secrets from the env files itself and
+// must never see MONGO_URI: minimal set only, whatever the starter's
+// own environment contains.
+export function gatewayChildEnv(baseEnv = process.env) {
+  return minimalChildEnv(baseEnv);
+}
+
+// Redacts before anything a child writes is forwarded or embedded in
+// an error: every MongoDB URI (scheme, credentials, host — the whole
+// token) and every exact secret value of 8+ characters. Short strings
+// are left alone so ordinary words are never mangled.
+export function redactSecrets(text, secrets = []) {
+  let out = String(text).replace(/mongodb(?:\+srv)?:\/\/[^\s"',]+/gi, "mongodb://[redacted]");
+  for (const secret of secrets) {
+    if (typeof secret === "string" && secret.length >= 8) {
+      out = out.split(secret).join("[redacted]");
+    }
+  }
+  return out;
 }
 
 let composeEnv;
@@ -260,20 +296,35 @@ async function waitForRedis() {
   throw new Error(`not ready within ${READY_BUDGET_MS / 1000} s: redis on ${REDIS_PORT}`);
 }
 
-// Starts a Rust binary and resolves once it prints `ready`. Its stdin pipe
-// stays open (both binaries stop when stdin closes); stdout/stderr never
-// reach this script's stdout, which carries only the final `ready`.
-function startBinary(label, exePath, args, env) {
-  return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(exePath, args, { stdio: ["pipe", "pipe", "pipe"], env });
-    let stdout = "";
-    let stderrTail = "";
-    let settled = false;
-    const timer = setTimeout(() => {
+// Starts a Rust binary and returns `{ child, ready }` immediately:
+// the caller keeps `child` from the first moment, so every failure
+// path (including the ready timeout, which kills the child itself)
+// can stop it. `ready` resolves once the binary prints `ready` and
+// rejects on timeout, spawn failure, or any exit before ready. The
+// child's stdin pipe stays open (both binaries stop when stdin
+// closes); its stdout never reaches this script's stdout, which
+// carries only the final `ready`. Stderr is forwarded and any tail
+// embedded in an error is redacted first (Mongo URIs and the exact
+// secret values in `options.secrets`).
+export function startBinary(label, exePath, args, options = {}) {
+  const { env, secrets = [], timeoutMs = READY_BUDGET_MS } = options;
+  const child = spawn(exePath, args, { stdio: ["pipe", "pipe", "pipe"], env });
+  let stdout = "";
+  let stderrTail = "";
+  let settled = false;
+  const ready = new Promise((resolvePromise, rejectPromise) => {
+    const fail = (message) => {
       if (settled) return;
       settled = true;
-      rejectPromise(new Error(`${label} did not print ready within ${READY_BUDGET_MS / 1000} s${stderrTail ? `: ${stderrTail}` : ""}`));
-    }, READY_BUDGET_MS);
+      clearTimeout(timer);
+      rejectPromise(new Error(redactSecrets(message, secrets)));
+    };
+    const timer = setTimeout(() => {
+      child.kill();
+      fail(
+        `${label} did not print ready within ${timeoutMs / 1000} s${stderrTail ? `: ${stderrTail.trim()}` : ""}`,
+      );
+    }, timeoutMs);
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
       stdout += chunk;
@@ -286,23 +337,16 @@ function startBinary(label, exePath, args, env) {
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk) => {
       stderrTail = (stderrTail + chunk).slice(-500);
-      process.stderr.write(chunk);
+      process.stderr.write(redactSecrets(chunk, secrets));
     });
     child.on("error", (error) => {
-      clearTimeout(timer);
-      if (!settled) {
-        settled = true;
-        rejectPromise(new Error(`${label} could not start: ${error.message}`));
-      }
+      fail(`${label} could not start: ${error.message}`);
     });
     child.on("exit", (code) => {
-      clearTimeout(timer);
-      if (!settled && code !== null && code !== 0) {
-        settled = true;
-        rejectPromise(new Error(`${label} exited with ${code} before ready${stderrTail ? `: ${stderrTail.trim()}` : ""}`));
-      }
+      fail(`${label} exited with ${code} before ready${stderrTail ? `: ${stderrTail.trim()}` : ""}`);
     });
   });
+  return { child, ready };
 }
 
 async function writeSessions() {
@@ -363,11 +407,26 @@ export async function main() {
     await waitForChecks(SERVICE_CHECKS, "agent and cookbook on their record ports");
     await writeSessions();
 
-    coreChild = await startBinary("nexus-core", coreExe, coreArgs(root), coreChildEnv(composeEnv));
+    // Secret values known to the starter, for redacting everything
+    // the children write. Only MONGO_URI is passed on (to nexus-core);
+    // the rest stay in the compose child's environment.
+    const childSecrets = [composeEnv.MONGO_URI_RECORD, composeEnv.REDIS_PASSWORD, composeEnv.NEXUS_SERVICE_KEY];
+
+    const core = startBinary("nexus-core", coreExe, coreArgs(root), {
+      env: coreChildEnv(composeEnv),
+      secrets: childSecrets,
+    });
+    coreChild = core.child;
+    await core.ready;
     log(`nexus-core auth on ${AUTH_PORT}, chat on ${CHAT_PORT}`);
     await waitForChecks(CORE_CHECKS, "nexus-core on its record ports");
 
-    gatewayChild = await startBinary("nexus-gateway", gatewayExe, gatewayArgs(root));
+    const gateway = startBinary("nexus-gateway", gatewayExe, gatewayArgs(root), {
+      env: gatewayChildEnv(),
+      secrets: childSecrets,
+    });
+    gatewayChild = gateway.child;
+    await gateway.ready;
     log(`nexus-gateway on ${GATEWAY_PORT}`);
     await waitForChecks(GATEWAY_CHECKS, `gateway on ${GATEWAY_PORT}`);
 

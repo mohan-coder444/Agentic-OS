@@ -362,3 +362,92 @@ async fn ensure_indexes_keeps_progress_when_a_later_create_fails() {
     let shown = format!("{error} {error:?}");
     assert!(!shown.contains("mongodb"), "error leaked the URI: {shown}");
 }
+
+// The replay guard must never be laxer than the driver: whenever the
+// guard accepts `nexus_rust_record`, the driver's own parse must name
+// the same database. The guard being stricter (refusing URIs the
+// driver accepts, or accepting only URIs the driver then rejects) is
+// safe; the reverse would let `--replay` write one database while the
+// URI names another. Only non-SRV URIs are tabled here: SRV parsing
+// performs DNS lookups, so it cannot run offline.
+#[tokio::test]
+async fn database_name_is_never_laxer_than_the_driver() {
+    use mongodb::options::ClientOptions;
+
+    use nexus_desktop::core::db::REPLAY_DATABASE;
+
+    // (uri, the database_name the guard must derive)
+    let table: [(&str, &str); 13] = [
+        // Unencoded `/` in the password: the first slash is inside the
+        // userinfo, so the guard's name swallows host and database.
+        (
+            "mongodb://user:p/ssw0rd@127.0.0.1:27017/nexus_rust_record",
+            "ssw0rd@127.0.0.1:27017/nexus_rust_record",
+        ),
+        // Unencoded `?` in the password: everything from `?` is query
+        // to the guard, leaving no path at all.
+        (
+            "mongodb://user:p?ssw0rd@127.0.0.1:27017/nexus_rust_record",
+            "test",
+        ),
+        // Unencoded `@` in the password: ambiguous userinfo/host split.
+        (
+            "mongodb://user:p@ssw0rd@127.0.0.1:27017/nexus_rust_record",
+            "nexus_rust_record",
+        ),
+        // `?authSource=a/b`: a slash inside the query is not a path.
+        ("mongodb://127.0.0.1:27017?authSource=a/b", "test"),
+        (
+            "mongodb://127.0.0.1:27017/nexus_rust_record?authSource=a/b",
+            "nexus_rust_record",
+        ),
+        // No path, and trailing slash: Mongoose's default `test`.
+        ("mongodb://127.0.0.1:27017", "test"),
+        ("mongodb://127.0.0.1:27017/", "test"),
+        // Ordinary record database with a query.
+        (
+            "mongodb://127.0.0.1:27017/nexus_rust_record?x=1",
+            "nexus_rust_record",
+        ),
+        // Userinfo only, no path.
+        ("mongodb://user:pass@127.0.0.1:27017", "test"),
+        // IPv6 loopback host.
+        (
+            "mongodb://[::1]:27017/nexus_rust_record",
+            "nexus_rust_record",
+        ),
+        // Multi-host authority.
+        (
+            "mongodb://h1:27017,h2:27017/nexus_rust_record",
+            "nexus_rust_record",
+        ),
+        // A different database altogether.
+        ("mongodb://127.0.0.1:27017/otherdb", "otherdb"),
+        // Percent-encoded slash in the database name is not the
+        // record database to the guard.
+        (
+            "mongodb://127.0.0.1:27017/nexus%2Frust_record",
+            "nexus%2Frust_record",
+        ),
+    ];
+
+    for (uri, expected_guard) in table {
+        let guard = database_name(uri);
+        assert_eq!(guard, expected_guard, "guard name for {uri}");
+        match ClientOptions::parse(uri).await {
+            Ok(options) => {
+                let driver = options.default_database.as_deref();
+                assert!(
+                    guard != REPLAY_DATABASE || driver == Some(REPLAY_DATABASE),
+                    "guard admits {REPLAY_DATABASE} for {uri} but the driver parses {driver:?}: \
+                     the guard must be the stricter one"
+                );
+            }
+            Err(_) => {
+                // The driver refuses the URI outright: `Db::connect`
+                // fails the same way, so no wrong database is reached
+                // even when the guard's name looks benign.
+            }
+        }
+    }
+}

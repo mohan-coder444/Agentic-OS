@@ -137,10 +137,9 @@ fn every_missing_flag_is_named() {
 
 #[test]
 fn missing_and_invalid_values_name_the_flag_never_the_value() {
-    // Value missing at the end of the line.
-    let mut args = valid_args();
-    args.truncate(2); // just --port-auth and its value... keep extending below
-    args.extend(args_of(&["--port-chat"]));
+    // Value missing at the end of the line: `--port-chat` is last
+    // and has nothing after it.
+    let args = args_of(&["--port-auth", "18101", "--port-chat"]);
     let error = parse_core_args(&args).expect_err("dangling flag must fail");
     assert!(error.contains("--port-chat"), "{error}");
 
@@ -224,8 +223,10 @@ fn malformed_redis_targets_name_the_flag() {
         args[at + 1] = bad.into();
         let error = parse_core_args(&args).expect_err("bad redis target must fail");
         assert!(error.contains("--redis"), "{error}");
+        // The rejected value itself (host included) must never be
+        // echoed back, for every row of the table.
         if !bad.is_empty() {
-            assert!(!error.contains(bad) || bad == "127.0.0.1", "{error}");
+            assert!(!error.contains(bad), "{error} echoed {bad:?}");
         }
     }
 }
@@ -618,4 +619,108 @@ async fn a_port_collision_leaves_neither_service_bound() {
     let rebound = TcpListener::bind(("127.0.0.1", port))
         .expect("port must be free after the rolled-back bind");
     drop(rebound);
+}
+
+// ---- the built binary's process contract -----------------------------------------
+//
+// These spawn the real `nexus-core` binary. Every case exits before
+// any connection attempt (flag parse, config load, `MONGO_URI`
+// presence, replay guard), so none of them touches the network: the
+// contract is exit code 2, empty stdout (never `ready`), and a
+// one-line stderr that carries no URI, password or host.
+
+fn run_binary(args: &[String], mongo_uri: Option<&str>) -> (i32, String, String) {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_nexus-core"));
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    match mongo_uri {
+        Some(uri) => {
+            command.env("MONGO_URI", uri);
+        }
+        None => {
+            command.env_remove("MONGO_URI");
+        }
+    }
+    let output = command.output().expect("spawn nexus-core");
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn binary_flags(root: &std::path::Path) -> Vec<String> {
+    args_of(&[
+        "--port-auth",
+        "18101",
+        "--port-chat",
+        "18102",
+        "--root-env",
+        root.join(".env").to_str().unwrap(),
+        "--gateway-env",
+        root.join("backend")
+            .join("gateway")
+            .join(".env")
+            .to_str()
+            .unwrap(),
+        "--redis",
+        "127.0.0.1:16379",
+        "--replay",
+    ])
+}
+
+#[test]
+fn binary_rejects_bad_flags_with_exit_2_and_empty_stdout() {
+    let (code, stdout, stderr) = run_binary(&[], None);
+    assert_eq!(code, 2);
+    assert!(stdout.is_empty(), "stdout must stay empty: {stdout:?}");
+    assert!(stderr.contains("--port-auth"), "{stderr}");
+    assert_eq!(stderr.lines().count(), 1, "one-line error: {stderr:?}");
+
+    // An unknown flag carrying a URI-shaped secret: nothing of the
+    // value may reach stderr either.
+    let (code, stdout, stderr) = run_binary(
+        &args_of(&[
+            "--port-auth",
+            "18101",
+            "--mongo-uri",
+            "mongodb://user:TOPSECRET@h.invalid/other",
+        ]),
+        None,
+    );
+    assert_eq!(code, 2);
+    assert!(stdout.is_empty(), "stdout must stay empty: {stdout:?}");
+    assert!(!stderr.contains("TOPSECRET"), "{stderr}");
+    assert!(!stderr.contains("h.invalid"), "{stderr}");
+    assert!(!stderr.contains("mongodb"), "{stderr}");
+}
+
+#[test]
+fn binary_replay_refuses_a_non_record_database_before_connecting() {
+    let (root, _key_file) = project_folder("binary-replay-refused");
+    let (code, stdout, stderr) = run_binary(
+        &binary_flags(&root),
+        Some("mongodb://user:TOPSECRET@h.invalid/other"),
+    );
+    assert_eq!(code, 2);
+    assert!(stdout.is_empty(), "stdout must stay empty: {stdout:?}");
+    assert!(stderr.contains("nexus_rust_record"), "{stderr}");
+    assert!(!stderr.contains("TOPSECRET"), "{stderr}");
+    assert!(!stderr.contains("h.invalid"), "{stderr}");
+    assert!(!stderr.contains("mongodb"), "{stderr}");
+    assert_eq!(stderr.lines().count(), 1, "one-line error: {stderr:?}");
+}
+
+#[test]
+fn binary_replay_without_mongo_uri_exits_2_and_empty_stdout() {
+    let (root, _key_file) = project_folder("binary-no-uri");
+    let (code, stdout, stderr) = run_binary(&binary_flags(&root), None);
+    assert_eq!(code, 2);
+    assert!(stdout.is_empty(), "stdout must stay empty: {stdout:?}");
+    assert!(stderr.contains("MONGO_URI"), "{stderr}");
+    assert!(!stderr.contains("mongodb"), "{stderr}");
+    assert_eq!(stderr.lines().count(), 1, "one-line error: {stderr:?}");
 }

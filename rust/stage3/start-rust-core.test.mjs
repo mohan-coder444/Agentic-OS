@@ -23,8 +23,12 @@ import {
   coreArgs,
   coreChildEnv,
   gatewayArgs,
+  gatewayChildEnv,
+  minimalChildEnv,
   missingBinaries,
   missingBinaryMessage,
+  redactSecrets,
+  startBinary,
 } from "./start-rust-core.mjs";
 
 const ROOT = join("C:", "synthetic-root");
@@ -78,11 +82,39 @@ test("nexus-core arguments mirror the gateway flags and carry no secret", () => 
   assert.ok(!args.includes("--project-id"), "replay resolves the project id itself");
 });
 
-test("the Mongo URI reaches the core child only through its environment", () => {
+test("children get a minimal environment, never the starter's wholesale", () => {
+  const base = {
+    PATH: "C:\\Windows",
+    SystemRoot: "C:\\Windows",
+    windir: "C:\\Windows",
+    TEMP: "C:\\Temp",
+    TMP: "C:\\Temp",
+    PATHEXT: ".EXE",
+    KEEP: "1",
+    MONGO_URI: "mongodb://starter-env-must-not-leak/other",
+    NEXUS_SERVICE_KEY: "starter-secret",
+    JWT_SECRET: "starter-secret",
+  };
+  // The gateway child needs no MONGO_URI at all, even when the
+  // starter's own environment carries one.
+  const gatewayEnv = gatewayChildEnv(base);
+  assert.deepEqual(gatewayEnv, {
+    PATH: "C:\\Windows",
+    SystemRoot: "C:\\Windows",
+    windir: "C:\\Windows",
+    TEMP: "C:\\Temp",
+    TMP: "C:\\Temp",
+    PATHEXT: ".EXE",
+  });
+  assert.ok(!("MONGO_URI" in gatewayEnv), "gateway child must not see MONGO_URI");
+
+  // nexus-core gets the minimal set plus exactly the record URI.
   const uri = "mongodb://user:TOPSECRET@db.example.invalid/nexus_rust_record";
-  const env = coreChildEnv({ MONGO_URI_RECORD: uri }, { KEEP: "1" });
-  assert.equal(env.MONGO_URI, uri);
-  assert.equal(env.KEEP, "1");
+  const env = coreChildEnv({ MONGO_URI_RECORD: uri }, base);
+  assert.deepEqual(env, { ...minimalChildEnv(base), MONGO_URI: uri });
+
+  // Keys absent from the base environment stay absent.
+  assert.deepEqual(minimalChildEnv({ PATH: "P" }), { PATH: "P" });
 });
 
 test("gateway arguments point at the Rust core and the record containers", () => {
@@ -171,4 +203,83 @@ test("the replay database guard refuses everything but nexus_rust_record", () =>
       `expected refusal for ${JSON.stringify(bad)}`,
     );
   }
+});
+
+// ---- child lifecycle and output redaction (fake children) -----------------------------
+
+const SYNTHETIC_SECRET = "SYNTHETIC-SECRET-VALUE-1234";
+
+function captureStderr() {
+  const original = process.stderr.write.bind(process.stderr);
+  const chunks = [];
+  process.stderr.write = (chunk, ...rest) => {
+    chunks.push(String(chunk));
+    return true;
+  };
+  return {
+    text: () => chunks.join(""),
+    restore: () => {
+      process.stderr.write = original;
+    },
+  };
+}
+
+async function waitForExit(child, budgetMs = 3000) {
+  const started = Date.now();
+  while (Date.now() - started < budgetMs) {
+    if (child.exitCode !== null || child.signalCode !== null) return true;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
+test("a child that never prints ready is killed when the ready wait times out", async () => {
+  const { child, ready } = startBinary(
+    "fake-silent",
+    process.execPath,
+    ["-e", "setInterval(() => {}, 1000);"],
+    { timeoutMs: 300 },
+  );
+  await assert.rejects(ready, /fake-silent did not print ready/);
+  assert.ok(await waitForExit(child), "the timed-out child must be killed, not left running");
+});
+
+test("forwarded stderr and error tails carry neither Mongo URIs nor secret values", async () => {
+  const script =
+    `process.stderr.write("boom mongodb+srv://user:TOPSECRET@h.invalid/nexus_rust_record?x=1 " +` +
+    ` "${SYNTHETIC_SECRET}" + " mongodb://u:p2@h2.invalid/other\\n");` +
+    `process.exit(3);`;
+  const captured = captureStderr();
+  let error;
+  try {
+    const { ready } = startBinary("fake-leaky", process.execPath, ["-e", script], {
+      timeoutMs: 5000,
+      secrets: [SYNTHETIC_SECRET],
+    });
+    await assert.rejects(ready, (e) => {
+      error = e;
+      return true;
+    });
+  } finally {
+    captured.restore();
+  }
+  for (const text of [captured.text(), error.message]) {
+    assert.ok(!text.includes("TOPSECRET"), `password leaked: ${text}`);
+    assert.ok(!text.includes(SYNTHETIC_SECRET), `secret value leaked: ${text}`);
+    assert.ok(!text.includes("h.invalid"), `URI host leaked: ${text}`);
+    assert.ok(!text.includes("mongodb+srv://"), `SRV URI leaked: ${text}`);
+    assert.ok(text.includes("[redacted]"), `expected redaction markers: ${text}`);
+  }
+});
+
+test("redactSecrets replaces Mongo URIs and exact long secret values only", () => {
+  assert.equal(
+    redactSecrets("a mongodb+srv://u:TOPSECRET@h/db b mongodb://u:p@h2/db c", []),
+    "a mongodb://[redacted] b mongodb://[redacted] c",
+  );
+  assert.equal(redactSecrets(`${SYNTHETIC_SECRET} and ${SYNTHETIC_SECRET}`, [SYNTHETIC_SECRET]), "[redacted] and [redacted]");
+  // Shorter than 8 characters: not treated as a secret value.
+  assert.equal(redactSecrets("x abc1234 y", ["abc1234"]), "x abc1234 y");
+  assert.equal(redactSecrets("x abc12345 y", ["abc12345"]), "x [redacted] y");
+  assert.equal(redactSecrets("nothing to hide", [undefined, null, "", SYNTHETIC_SECRET]), "nothing to hide");
 });

@@ -18,6 +18,7 @@ import {
   SERVICE_CHECKS,
   assertReplayDb,
   binaryPath,
+  childSecrets,
   composeArgs,
   composeUpArgs,
   coreArgs,
@@ -282,4 +283,164 @@ test("redactSecrets replaces Mongo URIs and exact long secret values only", () =
   assert.equal(redactSecrets("x abc1234 y", ["abc1234"]), "x abc1234 y");
   assert.equal(redactSecrets("x abc12345 y", ["abc12345"]), "x [redacted] y");
   assert.equal(redactSecrets("nothing to hide", [undefined, null, "", SYNTHETIC_SECRET]), "nothing to hide");
+});
+
+test("redactSecrets removes a whole multi-host URI token and encoded secret forms", () => {
+  // The token runs to the next whitespace: commas and quotes inside
+  // it (multi-host lists, passwords with those characters) go too.
+  assert.equal(
+    redactSecrets('x mongodb://h1:27017,h2:27017/db?y=1 y', []),
+    "x mongodb://[redacted] y",
+  );
+  assert.equal(
+    redactSecrets("x mongodb+srv://u:p@h1,h2/db y", []),
+    "x mongodb://[redacted] y",
+  );
+  // The URL-encoded form of a secret value is redacted as well.
+  const secret = "SYNTHETIC SECRET/with+specials=1234";
+  assert.equal(redactSecrets(`leak ${encodeURIComponent(secret)} end`, [secret]), "leak [redacted] end");
+  assert.equal(redactSecrets(`leak ${secret} end`, [secret]), "leak [redacted] end");
+});
+
+test("a secret and a multi-host URI split across stderr chunks never reach the forwarded output", async () => {
+  const secret = SYNTHETIC_SECRET;
+  const url =
+    "mongodb+srv://user:TOPSECRET@h1.invalid:27017,h2.invalid:27017/nexus_rust_record?tls=true";
+  // Three writes with delays: the URI is split mid-token, the secret
+  // is split mid-value, and the line only terminates at the end.
+  const script = [
+    `process.stderr.write(${JSON.stringify(url.slice(0, 24))});`,
+    `setTimeout(() => {`,
+    `  process.stderr.write(${JSON.stringify(url.slice(24) + " " + secret.slice(0, 11))});`,
+    `  setTimeout(() => {`,
+    `    process.stderr.write(${JSON.stringify(secret.slice(11) + "\n")});`,
+    `    process.exit(3);`,
+    `  }, 80);`,
+    `}, 80);`,
+  ].join("\n");
+  const captured = captureStderr();
+  let error;
+  try {
+    const { ready } = startBinary("fake-split", process.execPath, ["-e", script], {
+      timeoutMs: 5000,
+      secrets: [secret],
+    });
+    await assert.rejects(ready, (e) => {
+      error = e;
+      return true;
+    });
+  } finally {
+    captured.restore();
+  }
+  const forwarded = captured.text();
+  for (const text of [forwarded, error.message]) {
+    assert.ok(!text.includes(url), `full URI leaked: ${text}`);
+    assert.ok(!text.includes(secret), `full secret leaked: ${text}`);
+    assert.ok(!text.includes("TOPSECRET"), `password leaked: ${text}`);
+    assert.ok(!text.includes("h1.invalid"), `first host leaked: ${text}`);
+    assert.ok(!text.includes("h2.invalid"), `second host leaked: ${text}`);
+    assert.ok(text.includes("[redacted]"), `expected redaction markers: ${text}`);
+  }
+  // Line buffering must not forward either half separately either:
+  // no substring of the secret longer than 4 characters may appear.
+  for (let i = 0; i + 5 <= secret.length; i++) {
+    const fragment = secret.slice(i, i + 5);
+    assert.ok(!forwarded.includes(fragment), `secret fragment ${JSON.stringify(fragment)} was forwarded`);
+  }
+});
+
+test("a URL-encoded secret written by a child is redacted before forwarding", async () => {
+  const secret = "SYNTHETIC SECRET/with+specials=1234";
+  const encoded = encodeURIComponent(secret);
+  const script = `process.stderr.write("k=${encoded}\\n"); process.exit(3);`;
+  const captured = captureStderr();
+  let error;
+  try {
+    const { ready } = startBinary("fake-encoded", process.execPath, ["-e", script], {
+      timeoutMs: 5000,
+      secrets: [secret],
+    });
+    await assert.rejects(ready, (e) => {
+      error = e;
+      return true;
+    });
+  } finally {
+    captured.restore();
+  }
+  for (const text of [captured.text(), error.message]) {
+    assert.ok(!text.includes(encoded), `encoded secret leaked: ${text}`);
+    assert.ok(!text.includes(secret), `raw secret leaked: ${text}`);
+    assert.ok(text.includes("[redacted]"), `expected redaction markers: ${text}`);
+  }
+});
+
+test("a partial last line is flushed, redacted, when the child exits", async () => {
+  const script =
+    `process.stderr.write("tail ${SYNTHETIC_SECRET} mongodb://u:TOPSECRET@h.invalid/db");` +
+    `process.exit(3);`;
+  const captured = captureStderr();
+  let error;
+  try {
+    const { ready } = startBinary("fake-partial", process.execPath, ["-e", script], {
+      timeoutMs: 5000,
+      secrets: [SYNTHETIC_SECRET],
+    });
+    await assert.rejects(ready, (e) => {
+      error = e;
+      return true;
+    });
+  } finally {
+    captured.restore();
+  }
+  const forwarded = captured.text();
+  assert.ok(!forwarded.includes(SYNTHETIC_SECRET), `secret leaked in flushed line: ${forwarded}`);
+  assert.ok(!forwarded.includes("TOPSECRET"), `password leaked in flushed line: ${forwarded}`);
+  assert.ok(forwarded.includes("[redacted]"), `expected the flushed line to be forwarded redacted: ${forwarded}`);
+});
+
+test("no project id reaches nexus-core from the starter: the record root's key file supplies it", () => {
+  // Deliberate: the starter passes neither `--project-id` nor
+  // FIREBASE_PROJECT_ID. nexus-core resolves the Firebase project id
+  // itself from `backend/services/auth/serviceAccountKey.json` under
+  // the record root (verified present there, holding `project_id`),
+  // and if that ever fails its error names the file and the variable,
+  // never a value (covered on the Rust side in tests/nexus_core.rs).
+  const base = { PATH: "P", FIREBASE_PROJECT_ID: "must-not-pass-through" };
+  const env = coreChildEnv({ MONGO_URI_RECORD: "mongodb://h.invalid/nexus_rust_record" }, base);
+  assert.ok(!("FIREBASE_PROJECT_ID" in env), "the core child env must not carry FIREBASE_PROJECT_ID");
+  const args = coreArgs(ROOT);
+  assert.ok(!args.includes("--project-id"), "core args must not carry a project id");
+  assert.ok(!args.join(" ").includes("FIREBASE_PROJECT_ID"));
+});
+
+test("the production child secret list matches exactly what each child is entrusted with", () => {
+  const values = {
+    MONGO_URI_RECORD: "mongodb://user:TOPSECRET@db.example.invalid/nexus_rust_record",
+    REDIS_PASSWORD: "redis-synthetic-value",
+    NEXUS_SERVICE_KEY: "key-synthetic-value",
+  };
+  const list = childSecrets(values);
+  assert.deepEqual(list, [values.MONGO_URI_RECORD, values.REDIS_PASSWORD, values.NEXUS_SERVICE_KEY]);
+
+  const base = {
+    PATH: "P",
+    MONGO_URI: "mongodb://starter-env/other",
+    REDIS_PASSWORD: "starter-redis",
+    NEXUS_SERVICE_KEY: "starter-key",
+  };
+  // nexus-core is entrusted with exactly MONGO_URI, and that value is
+  // the head of its redaction list.
+  const coreEnv = coreChildEnv(values, base);
+  assert.equal(coreEnv.MONGO_URI, values.MONGO_URI_RECORD);
+  assert.equal(coreEnv.MONGO_URI, list[0]);
+  assert.ok(!Object.values(coreEnv).includes(values.REDIS_PASSWORD));
+  assert.ok(!Object.values(coreEnv).includes(values.NEXUS_SERVICE_KEY));
+
+  // The gateway child is entrusted with nothing: its minimal env
+  // carries none of the production secret values, while the same
+  // list still redacts anything it might print.
+  const gatewayEnv = gatewayChildEnv(base);
+  for (const secret of list) {
+    assert.ok(!Object.values(gatewayEnv).includes(secret), `gateway env leaked ${secret.slice(0, 12)}...`);
+  }
 });

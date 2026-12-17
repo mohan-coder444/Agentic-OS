@@ -171,15 +171,31 @@ export function gatewayChildEnv(baseEnv = process.env) {
   return minimalChildEnv(baseEnv);
 }
 
+// The secret values the starter itself knows, used as the redaction
+// list for everything either Rust child writes. Only the first
+// (MONGO_URI) is actually passed to a child — to nexus-core, through
+// its environment; the gateway child receives none of them.
+export function childSecrets(composeEnvValues) {
+  return [
+    composeEnvValues.MONGO_URI_RECORD,
+    composeEnvValues.REDIS_PASSWORD,
+    composeEnvValues.NEXUS_SERVICE_KEY,
+  ];
+}
+
 // Redacts before anything a child writes is forwarded or embedded in
-// an error: every MongoDB URI (scheme, credentials, host — the whole
-// token) and every exact secret value of 8+ characters. Short strings
-// are left alone so ordinary words are never mangled.
+// an error: every MongoDB URI token up to the next whitespace (so
+// multi-host lists and passwords containing `,`/`'`/`"` go entirely),
+// and every secret value of 8+ characters in both its exact and its
+// `encodeURIComponent` form. Short strings are left alone so ordinary
+// words are never mangled.
 export function redactSecrets(text, secrets = []) {
-  let out = String(text).replace(/mongodb(?:\+srv)?:\/\/[^\s"',]+/gi, "mongodb://[redacted]");
+  let out = String(text).replace(/mongodb(?:\+srv)?:\/\/\S+/gi, "mongodb://[redacted]");
   for (const secret of secrets) {
     if (typeof secret === "string" && secret.length >= 8) {
       out = out.split(secret).join("[redacted]");
+      const encoded = encodeURIComponent(secret);
+      if (encoded !== secret) out = out.split(encoded).join("[redacted]");
     }
   }
   return out;
@@ -303,14 +319,18 @@ async function waitForRedis() {
 // rejects on timeout, spawn failure, or any exit before ready. The
 // child's stdin pipe stays open (both binaries stop when stdin
 // closes); its stdout never reaches this script's stdout, which
-// carries only the final `ready`. Stderr is forwarded and any tail
-// embedded in an error is redacted first (Mongo URIs and the exact
-// secret values in `options.secrets`).
+// carries only the final `ready`. Stderr is forwarded LINE BY LINE:
+// complete lines are redacted and forwarded, the trailing partial
+// line stays buffered (so a secret split across chunks is never
+// forwarded in pieces) and is flushed, redacted, when the child
+// exits. Any tail embedded in an error is redacted on the full
+// accumulated text.
 export function startBinary(label, exePath, args, options = {}) {
   const { env, secrets = [], timeoutMs = READY_BUDGET_MS } = options;
   const child = spawn(exePath, args, { stdio: ["pipe", "pipe", "pipe"], env });
   let stdout = "";
   let stderrTail = "";
+  let pendingLine = "";
   let settled = false;
   const ready = new Promise((resolvePromise, rejectPromise) => {
     const fail = (message) => {
@@ -334,16 +354,32 @@ export function startBinary(label, exePath, args, options = {}) {
         resolvePromise(child);
       }
     });
+    const flushPendingLine = () => {
+      if (!pendingLine) return;
+      const line = pendingLine;
+      pendingLine = "";
+      process.stderr.write(redactSecrets(line, secrets));
+    };
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk) => {
       stderrTail = (stderrTail + chunk).slice(-500);
-      process.stderr.write(redactSecrets(chunk, secrets));
+      pendingLine += chunk;
+      const lines = pendingLine.split("\n");
+      pendingLine = lines.pop();
+      for (const line of lines) {
+        process.stderr.write(redactSecrets(line + "\n", secrets));
+      }
     });
     child.on("error", (error) => {
+      flushPendingLine();
       fail(`${label} could not start: ${error.message}`);
     });
     child.on("exit", (code) => {
+      flushPendingLine();
       fail(`${label} exited with ${code} before ready${stderrTail ? `: ${stderrTail.trim()}` : ""}`);
+    });
+    child.on("close", () => {
+      flushPendingLine();
     });
   });
   return { child, ready };
@@ -410,11 +446,11 @@ export async function main() {
     // Secret values known to the starter, for redacting everything
     // the children write. Only MONGO_URI is passed on (to nexus-core);
     // the rest stay in the compose child's environment.
-    const childSecrets = [composeEnv.MONGO_URI_RECORD, composeEnv.REDIS_PASSWORD, composeEnv.NEXUS_SERVICE_KEY];
+    const secrets = childSecrets(composeEnv);
 
     const core = startBinary("nexus-core", coreExe, coreArgs(root), {
       env: coreChildEnv(composeEnv),
-      secrets: childSecrets,
+      secrets,
     });
     coreChild = core.child;
     await core.ready;
@@ -423,7 +459,7 @@ export async function main() {
 
     const gateway = startBinary("nexus-gateway", gatewayExe, gatewayArgs(root), {
       env: gatewayChildEnv(),
-      secrets: childSecrets,
+      secrets,
     });
     gatewayChild = gateway.child;
     await gateway.ready;

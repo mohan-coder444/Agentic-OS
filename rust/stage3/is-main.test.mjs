@@ -38,7 +38,14 @@ test("path through a directory junction is main (both directions)", (t) => {
   const targetFile = join(targetDir, "mod.mjs");
   writeFileSync(targetFile, "export {};\n");
   const linkDir = join(dir, "link");
-  symlinkSync(targetDir, linkDir, "junction");
+  try {
+    symlinkSync(targetDir, linkDir, "junction");
+  } catch (error) {
+    if (["EPERM", "EACCES", "ENOTSUP"].includes(error?.code)) {
+      return t.skip(`junctions not permitted: ${error.code}`);
+    }
+    throw error;
+  }
   const viaLink = join(linkDir, "mod.mjs");
   // meta through the junction, argv through the real path…
   assert.equal(isMainScript(pathToFileURL(viaLink).href, targetFile), true);

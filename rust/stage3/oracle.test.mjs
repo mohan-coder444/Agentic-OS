@@ -293,18 +293,12 @@ test("reachable oracle failure entries agree with the live recordings", () => {
   ]);
 });
 
-test("importing seed-record-db.mjs spawns nothing and connects nowhere", () => {
-  // The import runs in a separate node child whose child_process and
-  // net/tls connect functions are replaced (via a --import preload) with
-  // ones that record a BLOCKED marker on stderr and throw. If importing the
-  // module spawns a child or opens a connection, the marker appears and/or
-  // the child exits nonzero. A refused database name is belt-and-braces: the
-  // Stage 0 reset exits before any side effect even if a block were missed.
-  // Module customization hooks, not export mutation: mutating the default
-  // export does not intercept named imports (verified: { spawnSync } still
-  // bound the original), and the seed script imports spawnSync by name. The
-  // loader returns stub modules for node:child_process / node:net /
-  // node:tls whose every relevant export records BLOCKED and throws.
+// Preload that stubs node:child_process / node:net / node:tls via module
+// customization hooks: every relevant export records a BLOCKED marker on
+// stderr and throws. Hooks, not export mutation: mutating the default export
+// does not intercept named imports (verified: { spawnSync } still bound the
+// original), and the seed script imports spawnSync by name.
+function blockedPreload() {
   const loaderCode = [
     'const TABLE = { "node:child_process": ["spawn", "spawnSync", "exec", "execFile", "fork"], "node:net": ["connect", "createConnection"], "node:tls": ["connect"] };',
     "export async function load(url, context, nextLoad) {",
@@ -322,10 +316,20 @@ test("importing seed-record-db.mjs spawns nothing and connects nowhere", () => {
     `register("data:text/javascript,${encodeURIComponent(loaderCode)}");`,
     'process.stderr.write("PRELOAD-READY\\n");',
   ].join("\n");
+  return `data:text/javascript,${encodeURIComponent(preload)}`;
+}
+
+test("importing seed-record-db.mjs spawns nothing and connects nowhere", () => {
+  // The import runs in a separate node child under blockedPreload(). If
+  // importing the module spawns a child or opens a connection, the marker
+  // appears and/or the child exits nonzero. A refused database name is
+  // belt-and-braces: the Stage 0 reset exits before any side effect even if
+  // a block were missed.
+  const preloadArg = blockedPreload();
   const seedUrl = pathToFileURL(resolve(here, "seed-record-db.mjs")).href;
   const result = spawnSync(
     process.execPath,
-    ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, "--input-type=module", "-e", `await import(${JSON.stringify(seedUrl)})`],
+    ["--import", preloadArg, "--input-type=module", "-e", `await import(${JSON.stringify(seedUrl)})`],
     {
       encoding: "utf8",
       timeout: 60_000,
@@ -335,6 +339,34 @@ test("importing seed-record-db.mjs spawns nothing and connects nowhere", () => {
   assert.ok(result.stderr.includes("PRELOAD-READY"), `preload did not run: ${result.stderr}`);
   assert.equal(result.status, 0, `import child failed: ${result.stderr}`);
   assert.ok(!result.stderr.includes("BLOCKED:"), `import attempted a spawn/connect: ${result.stderr}`);
+});
+
+test("preload blocks a named spawnSync and a named connect (hook self-check)", () => {
+  // Self-check for the test above: if Node stopped applying the loader to
+  // these builtins, the import test would pass vacuously. Each probe child
+  // uses a named builtin import and must be blocked (marker + nonzero exit).
+  const probes = [
+    {
+      label: "child_process.spawnSync",
+      code: 'import { spawnSync } from "node:child_process"; spawnSync("node", ["-v"]);',
+      marker: "BLOCKED:node:child_process.spawnSync",
+    },
+    {
+      label: "net.connect",
+      code: 'import { connect } from "node:net"; connect(9, "127.0.0.1");',
+      marker: "BLOCKED:node:net.connect",
+    },
+  ];
+  for (const probe of probes) {
+    const result = spawnSync(
+      process.execPath,
+      ["--import", blockedPreload(), "--input-type=module", "-e", probe.code],
+      { encoding: "utf8", timeout: 60_000 },
+    );
+    assert.ok(result.stderr.includes("PRELOAD-READY"), `${probe.label}: preload did not run: ${result.stderr}`);
+    assert.ok(result.stderr.includes(probe.marker), `${probe.label}: BLOCKED marker missing: ${result.stderr}`);
+    assert.notEqual(result.status, 0, `${probe.label}: child should exit nonzero`);
+  }
 });
 
 test("seed-record-db direct run reaches main() (dry run, no side effects)", () => {

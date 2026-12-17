@@ -37,7 +37,8 @@
 // Usage: node rust/stage3/oracle/gen-fixtures.mjs
 import { writeFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+import { isMainScript } from "../is-main.mjs";
 import { authSchemas } from "../../../backend/services/auth/schemas.js";
 import { chatSchemas } from "../../../backend/services/chat/schemas.js";
 import { validate } from "../../../backend/shared/http/validate.mjs";
@@ -242,8 +243,7 @@ export function serializeFixtures(fixtures) {
   return JSON.stringify(fixtures, null, 2) + "\n";
 }
 
-const isMain = process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
-if (isMain) {
+if (isMainScript(import.meta.url)) {
   const fixtures = buildFixtures();
   const target = resolve(dirname(fileURLToPath(import.meta.url)), "fixtures.json");
   writeFileSync(target, serializeFixtures(fixtures));

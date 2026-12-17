@@ -6,8 +6,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { resolve, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildFixtures, serializeFixtures } from "./oracle/gen-fixtures.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -292,25 +293,70 @@ test("reachable oracle failure entries agree with the live recordings", () => {
   ]);
 });
 
-test("importing seed-record-db.mjs does nothing", async () => {
-  // A database name the reset script refuses before any side effect: if the
-  // import ran the top-level work, the import would fail/exit here instead of
-  // returning the seed data.
-  const prev = process.env.NEXUS_RECORD_MONGO_URI;
-  process.env.NEXUS_RECORD_MONGO_URI = "mongodb://invalid.invalid/wrong_database";
-  try {
-    const mod = await import("./seed-record-db.mjs");
-    assert.deepEqual(
-      mod.SEEDED_CONVERSATIONS.map((c) => c.id),
-      [
-        "0000000000000000000000a1",
-        "0000000000000000000000a2",
-        "0000000000000000000000a3",
-        "0000000000000000000000a4",
-      ],
-    );
-  } finally {
-    if (prev === undefined) delete process.env.NEXUS_RECORD_MONGO_URI;
-    else process.env.NEXUS_RECORD_MONGO_URI = prev;
+test("importing seed-record-db.mjs spawns nothing and connects nowhere", () => {
+  // The import runs in a separate node child whose child_process and
+  // net/tls connect functions are replaced (via a --import preload) with
+  // ones that record a BLOCKED marker on stderr and throw. If importing the
+  // module spawns a child or opens a connection, the marker appears and/or
+  // the child exits nonzero. A refused database name is belt-and-braces: the
+  // Stage 0 reset exits before any side effect even if a block were missed.
+  // Module customization hooks, not export mutation: mutating the default
+  // export does not intercept named imports (verified: { spawnSync } still
+  // bound the original), and the seed script imports spawnSync by name. The
+  // loader returns stub modules for node:child_process / node:net /
+  // node:tls whose every relevant export records BLOCKED and throws.
+  const loaderCode = [
+    'const TABLE = { "node:child_process": ["spawn", "spawnSync", "exec", "execFile", "fork"], "node:net": ["connect", "createConnection"], "node:tls": ["connect"] };',
+    "export async function load(url, context, nextLoad) {",
+    "  if (!(url in TABLE)) return nextLoad(url, context);",
+    "  const names = TABLE[url];",
+    '  const lines = [\'const blocked = (name) => () => { process.stderr.write("BLOCKED:" + name + "\\\\n"); throw new Error("blocked:" + name); };\'];',
+    '  for (const n of names) lines.push(`export const ${n} = blocked(${JSON.stringify(url + "." + n)});`);',
+    '  lines.push(`const def = { ${names.join(", ")} };`);',
+    '  lines.push("export default def;");',
+    '  return { format: "module", source: lines.join("\\n"), shortCircuit: true };',
+    "}",
+  ].join("\n");
+  const preload = [
+    'import { register } from "node:module";',
+    `register("data:text/javascript,${encodeURIComponent(loaderCode)}");`,
+    'process.stderr.write("PRELOAD-READY\\n");',
+  ].join("\n");
+  const seedUrl = pathToFileURL(resolve(here, "seed-record-db.mjs")).href;
+  const result = spawnSync(
+    process.execPath,
+    ["--import", `data:text/javascript,${encodeURIComponent(preload)}`, "--input-type=module", "-e", `await import(${JSON.stringify(seedUrl)})`],
+    {
+      encoding: "utf8",
+      timeout: 60_000,
+      env: { ...process.env, NEXUS_RECORD_MONGO_URI: "mongodb://invalid.invalid/wrong_database" },
+    },
+  );
+  assert.ok(result.stderr.includes("PRELOAD-READY"), `preload did not run: ${result.stderr}`);
+  assert.equal(result.status, 0, `import child failed: ${result.stderr}`);
+  assert.ok(!result.stderr.includes("BLOCKED:"), `import attempted a spawn/connect: ${result.stderr}`);
+});
+
+test("seed-record-db direct run reaches main() (dry run, no side effects)", () => {
+  const script = resolve(here, "seed-record-db.mjs");
+  const variants = [script];
+  if (process.platform === "win32") {
+    // A lowercase drive letter must not defeat the isMain guard (the old
+    // string compare silently no-opped the recorder's db-reset shape).
+    variants.push(script[0].toLowerCase() + script.slice(1));
+  }
+  for (const entry of variants) {
+    const result = spawnSync(process.execPath, [entry], {
+      encoding: "utf8",
+      timeout: 60_000,
+      env: {
+        ...process.env,
+        NEXUS_SEED_DRY_RUN: "1",
+        // Even if the dry-run branch regressed, the reset refuses fast here.
+        NEXUS_RECORD_MONGO_URI: "mongodb://invalid.invalid/wrong_database",
+      },
+    });
+    assert.equal(result.status, 0, `${entry}: ${result.stdout} ${result.stderr}`);
+    assert.ok(result.stdout.includes("seed: dry run"), `${entry}: ${result.stdout} ${result.stderr}`);
   }
 });

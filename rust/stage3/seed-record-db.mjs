@@ -19,7 +19,8 @@
 // Usage: node rust/stage3/seed-record-db.mjs   (NEXUS_TEST_ROOT as in Stage 0)
 import { spawnSync } from "node:child_process";
 import { resolve, dirname } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+import { isMainScript } from "./is-main.mjs";
 import { TEST_DB, assertTestDb, recordEnv } from "../stage0/record-env.mjs";
 import { loadMongoose, testRoot } from "../stage0/sessions.mjs";
 
@@ -40,6 +41,12 @@ export const SEEDED_CONVERSATIONS = [
 ];
 
 export async function main() {
+  // Dry run: prove the direct-run path reaches main() without side effects.
+  // Unset variable = real behavior, unchanged.
+  if (process.env.NEXUS_SEED_DRY_RUN === "1") {
+    console.log("seed: dry run");
+    return;
+  }
   // Stage 0 reset, unchanged: our compose stack down, test database emptied.
   const reset = spawnSync(process.execPath, [resolve(here, "..", "stage0", "reset-test-db.mjs")], {
     stdio: "inherit",
@@ -80,7 +87,6 @@ export async function main() {
   }
 }
 
-const isMain = process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
-if (isMain) {
+if (isMainScript(import.meta.url)) {
   await main();
 }

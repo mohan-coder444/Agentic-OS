@@ -1,7 +1,7 @@
 // The chat service (RC3 `backend/services/chat`) in the Rust core:
-// conversations (list, create, delete with their messages) and
-// messages (list; add, agent-only). Build sessions join this same
-// router and store in Task 6. Paths, statuses, bodies (including key
+// conversations (list, create, delete with their messages), messages
+// (list; add, agent-only) and build sessions (list without files,
+// create, get, delete). Paths, statuses, bodies (including key
 // order) and the service-key rule match RC3; identity comes only from
 // the gateway's `x-user-id` header. Persistence sits behind
 // `ChatStore` so handler logic tests run without MongoDB; the replay
@@ -24,31 +24,39 @@ use bson::doc;
 use futures_util::TryStreamExt;
 use serde_json::{Value, json};
 
+use super::builds::{
+    BuildRecord, build_created_body_with_js_title, build_created_json, build_document,
+    build_list_json, build_stored_json, files_from_value, new_build, record_from_build_document,
+    resolve_model_used, resolve_title,
+};
 use super::conversations::{
     ConversationRecord, bson_datetime, conversation_created_json, conversation_document,
     conversation_stored_json, parse_object_id, record_from_conversation_document, retitled_title,
 };
 use super::db::{Db, DbError};
 use super::errors::{Code, fail, invalid_input};
-use super::http::{CHAT_JSON_LIMIT, json_response, read_body};
+use super::http::{CHAT_JSON_LIMIT, json_response, json_response_bytes, read_body};
 use super::key;
 use super::messages::{
-    ArtifactRecord, MessageRecord, artifacts_from_value, message_created_json, message_document,
-    message_stored_json, new_message, record_from_message_document,
+    ArtifactRecord, FileRecord, MessageRecord, artifacts_from_value, message_created_json,
+    message_document, message_stored_json, new_message, record_from_message_document,
 };
 use super::validate;
 use crate::gateway::config::Secret;
 
 /// Every route this router serves, as (method, path). The router is
 /// built from this table, and the no-key test iterates the same table.
-/// Task 6 adds the `/builds` rows here.
-pub const ROUTES: [(&str, &str); 6] = [
+pub const ROUTES: [(&str, &str); 10] = [
     ("GET", "/api"),
     ("GET", "/conversations"),
     ("POST", "/conversations"),
     ("DELETE", "/conversations/{id}"),
     ("GET", "/conversations/{id}/messages"),
     ("POST", "/conversations/{id}/messages"),
+    ("GET", "/builds"),
+    ("POST", "/builds"),
+    ("GET", "/builds/{id}"),
+    ("DELETE", "/builds/{id}"),
 ];
 
 pub struct ChatState {
@@ -60,8 +68,10 @@ pub struct ChatState {
 type MessagesFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<Vec<MessageRecord>>, DbError>> + Send + 'a>>;
 
-/// The chat persistence contract. Task 6 adds the build-session
-/// methods to this same trait.
+/// The chat persistence contract. Every method takes the owning
+/// user and verifies ownership inside the call, so a build or
+/// conversation belonging to someone else is indistinguishable from
+/// one that does not exist.
 pub trait ChatStore: Send + Sync {
     fn list_conversations<'a>(
         &'a self,
@@ -106,6 +116,41 @@ pub trait ChatStore: Send + Sync {
         content: &'a str,
         artifacts: &'a [ArtifactRecord],
     ) -> Pin<Box<dyn Future<Output = Result<Option<MessageRecord>, DbError>> + Send + 'a>>;
+
+    /// The user's builds, most recently updated first, with `files`
+    /// projected out (`select("-files")`): the returned records
+    /// carry no files.
+    fn list_builds<'a>(
+        &'a self,
+        user: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<BuildRecord>, DbError>> + Send + 'a>>;
+
+    /// Insert a build with the caller's already-defaulted fields.
+    fn create_build<'a>(
+        &'a self,
+        user: &'a str,
+        prompt: &'a str,
+        files: &'a [FileRecord],
+        model_used: &'a str,
+        title: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<BuildRecord, DbError>> + Send + 'a>>;
+
+    /// The build with this id, only when it belongs to the user:
+    /// `Ok(None)` for another user's build or an unknown id.
+    fn find_build<'a>(
+        &'a self,
+        user: &'a str,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<BuildRecord>, DbError>> + Send + 'a>>;
+
+    /// Delete the user's build, returning the deleted record so the
+    /// handler answers with its canonical id. `Ok(None)` when no such
+    /// build belongs to the user, and nothing is deleted.
+    fn delete_build<'a>(
+        &'a self,
+        user: &'a str,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<BuildRecord>, DbError>> + Send + 'a>>;
 }
 
 // ---- MongoDB store -------------------------------------------------------------
@@ -317,6 +362,88 @@ impl ChatStore for MongoChatStore {
             Ok(Some(message))
         })
     }
+
+    fn list_builds<'a>(
+        &'a self,
+        user: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<BuildRecord>, DbError>> + Send + 'a>> {
+        Box::pin(async move {
+            // `select("-files")`: project the key out, as Mongoose does.
+            let mut cursor = unavailable(
+                self.db
+                    .builds()
+                    .find(doc! { "userId": user })
+                    .projection(doc! { "files": 0 })
+                    .sort(doc! { "updatedAt": -1 })
+                    .await,
+            )?;
+            let mut builds = Vec::new();
+            loop {
+                match cursor.try_next().await {
+                    Ok(Some(document)) => builds.push(record_from_build_document(&document)),
+                    Ok(None) => return Ok(builds),
+                    Err(_) => return Err(DbError::Unavailable),
+                }
+            }
+        })
+    }
+
+    fn create_build<'a>(
+        &'a self,
+        user: &'a str,
+        prompt: &'a str,
+        files: &'a [FileRecord],
+        model_used: &'a str,
+        title: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<BuildRecord, DbError>> + Send + 'a>> {
+        Box::pin(async move {
+            let record = new_build(user, prompt, files.to_vec(), model_used, title);
+            unavailable(self.db.builds().insert_one(build_document(&record)).await)?;
+            Ok(record)
+        })
+    }
+
+    fn find_build<'a>(
+        &'a self,
+        user: &'a str,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<BuildRecord>, DbError>> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(oid) = parse_object_id(id) else {
+                return Ok(None);
+            };
+            let found = unavailable(
+                self.db
+                    .builds()
+                    .find_one(doc! { "_id": oid, "userId": user })
+                    .await,
+            )?;
+            Ok(found.as_ref().map(record_from_build_document))
+        })
+    }
+
+    fn delete_build<'a>(
+        &'a self,
+        user: &'a str,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<BuildRecord>, DbError>> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(oid) = parse_object_id(id) else {
+                return Ok(None);
+            };
+            let found = unavailable(
+                self.db
+                    .builds()
+                    .find_one(doc! { "_id": oid, "userId": user })
+                    .await,
+            )?;
+            let Some(found) = found else {
+                return Ok(None);
+            };
+            unavailable(self.db.builds().delete_one(doc! { "_id": oid }).await)?;
+            Ok(Some(record_from_build_document(&found)))
+        })
+    }
 }
 
 // ---- in-memory store for tests ---------------------------------------------------
@@ -336,6 +463,7 @@ pub struct FakeChatStore {
 struct FakeInner {
     conversations: Vec<(u64, ConversationRecord)>,
     messages: Vec<(u64, MessageRecord)>,
+    builds: Vec<(u64, BuildRecord)>,
     seq: u64,
 }
 
@@ -364,6 +492,23 @@ impl FakeChatStore {
         inner.seq += 1;
         let seq = inner.seq;
         inner.messages.push((seq, record));
+    }
+
+    pub fn insert_build(&self, record: BuildRecord) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.seq += 1;
+        let seq = inner.seq;
+        inner.builds.push((seq, record));
+    }
+
+    pub fn build(&self, id: &str) -> Option<BuildRecord> {
+        self.inner
+            .lock()
+            .unwrap()
+            .builds
+            .iter()
+            .find(|(_, build)| build.id.eq_ignore_ascii_case(id))
+            .map(|(_, build)| build.clone())
     }
 
     pub fn conversation(&self, id: &str) -> Option<ConversationRecord> {
@@ -540,6 +685,88 @@ impl ChatStore for FakeChatStore {
             Ok(Some(message))
         })
     }
+
+    fn list_builds<'a>(
+        &'a self,
+        user: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<BuildRecord>, DbError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.enter()?;
+            let inner = self.inner.lock().unwrap();
+            let mut builds: Vec<&(u64, BuildRecord)> = inner
+                .builds
+                .iter()
+                .filter(|(_, build)| build.user_id == user)
+                .collect();
+            builds.sort_by(|a, b| b.1.updated_at.cmp(&a.1.updated_at).then(b.0.cmp(&a.0)));
+            // The projection drops files, as the Mongo query does.
+            Ok(builds
+                .into_iter()
+                .map(|(_, build)| BuildRecord {
+                    files: Vec::new(),
+                    ..build.clone()
+                })
+                .collect())
+        })
+    }
+
+    fn create_build<'a>(
+        &'a self,
+        user: &'a str,
+        prompt: &'a str,
+        files: &'a [FileRecord],
+        model_used: &'a str,
+        title: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<BuildRecord, DbError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.enter()?;
+            let record = new_build(user, prompt, files.to_vec(), model_used, title);
+            let mut inner = self.inner.lock().unwrap();
+            inner.seq += 1;
+            let seq = inner.seq;
+            inner.builds.push((seq, record.clone()));
+            Ok(record)
+        })
+    }
+
+    fn find_build<'a>(
+        &'a self,
+        user: &'a str,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<BuildRecord>, DbError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.enter()?;
+            let inner = self.inner.lock().unwrap();
+            Ok(inner
+                .builds
+                .iter()
+                .find(|(_, build)| build.user_id == user && build.id.eq_ignore_ascii_case(id))
+                .map(|(_, build)| build.clone()))
+        })
+    }
+
+    fn delete_build<'a>(
+        &'a self,
+        user: &'a str,
+        id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<BuildRecord>, DbError>> + Send + 'a>> {
+        Box::pin(async move {
+            self.enter()?;
+            let mut inner = self.inner.lock().unwrap();
+            let owned = inner
+                .builds
+                .iter()
+                .find(|(_, build)| build.user_id == user && build.id.eq_ignore_ascii_case(id))
+                .map(|(_, build)| build.clone());
+            let Some(owned) = owned else {
+                return Ok(None);
+            };
+            inner
+                .builds
+                .retain(|(_, build)| !build.id.eq_ignore_ascii_case(id));
+            Ok(Some(owned))
+        })
+    }
 }
 
 // ---- router and handlers -----------------------------------------------------------
@@ -570,6 +797,10 @@ fn mount(router: Router<Arc<Inner>>, method: &str, path: &str) -> Router<Arc<Inn
         ("DELETE", "/conversations/{id}") => router.route(path, delete(delete_conversation)),
         ("GET", "/conversations/{id}/messages") => router.route(path, get(get_messages)),
         ("POST", "/conversations/{id}/messages") => router.route(path, post(add_message)),
+        ("GET", "/builds") => router.route(path, get(list_builds)),
+        ("POST", "/builds") => router.route(path, post(create_build)),
+        ("GET", "/builds/{id}") => router.route(path, get(get_build)),
+        ("DELETE", "/builds/{id}") => router.route(path, delete(delete_build)),
         other => panic!("chat route {other:?} has no handler"),
     }
 }
@@ -577,8 +808,10 @@ fn mount(router: Router<Arc<Inner>>, method: &str, path: &str) -> Router<Arc<Inn
 /// RC3's global body parsers run before every route; draining through
 /// the shared reader here keeps their 400/413 answers on every route.
 /// Known difference: serde_json rejects a lone surrogate escape such as
-/// `\ud83d` that `JSON.parse` accepts (Node then stores U+FFFD). Left
-/// as is in this task; the build-title case is handled in Task 6.
+/// `\ud83d` that `JSON.parse` accepts (Node then stores U+FFFD). The
+/// build create response is the other side of that case — a title
+/// sliced mid-emoji — and writes the escape by hand; see
+/// `create_build`.
 async fn drain_body(headers: &HeaderMap, body: Body) -> Result<(), Response> {
     read_body(body, CHAT_JSON_LIMIT, headers).await.map(|_| ())
 }
@@ -612,6 +845,10 @@ fn not_authenticated() -> Response {
 
 fn conversation_not_found() -> Response {
     fail(Code::NotFound, Some("Conversation not found"), None)
+}
+
+fn build_not_found() -> Response {
+    fail(Code::NotFound, Some("Build session not found"), None)
 }
 
 /// Validate the `:id` path parameter the way RC3's `validate`
@@ -809,6 +1046,113 @@ async fn add_message(
             &json!({"userMsg": message_created_json(&message)}),
         ),
         Ok(None) => conversation_not_found(),
+        Err(error) => store_failed(error),
+    }
+}
+
+async fn list_builds(State(inner): State<Arc<Inner>>, headers: HeaderMap, body: Body) -> Response {
+    if let Err(response) = drain_body(&headers, body).await {
+        return response;
+    }
+    let Some(user) = session_user(&headers) else {
+        return not_authenticated();
+    };
+    match inner.store.list_builds(&user).await {
+        Ok(builds) => {
+            let values: Vec<Value> = builds.iter().map(build_list_json).collect();
+            json_response(StatusCode::OK, &json!({"builds": values}))
+        }
+        Err(error) => store_failed(error),
+    }
+}
+
+async fn create_build(State(inner): State<Arc<Inner>>, headers: HeaderMap, body: Body) -> Response {
+    let parsed = match read_body(body, CHAT_JSON_LIMIT, &headers).await {
+        Ok(parsed) => parsed,
+        Err(response) => return response,
+    };
+    let valid = match validate::create_build(parsed.as_ref()) {
+        Ok(valid) => valid,
+        Err(issues) => return invalid_input(issues),
+    };
+    let Some(user) = session_user(&headers) else {
+        return not_authenticated();
+    };
+    let prompt = valid["prompt"].as_str().unwrap_or_default();
+    // `files || []`, `modelUsed || "auto"`, `title || prompt.slice(0, 60)`.
+    let (title, derived_units) = resolve_title(prompt, valid.get("title").and_then(Value::as_str));
+    let model_used = resolve_model_used(valid.get("modelUsed").and_then(Value::as_str));
+    let files = files_from_value(valid.get("files"));
+    match inner
+        .store
+        .create_build(&user, prompt, &files, model_used, &title)
+        .await
+    {
+        Ok(build) => match derived_units {
+            // The stored title is the lossy U+FFFD form; this response
+            // echoes the in-memory JS string, lone surrogate and all.
+            Some(units) => json_response_bytes(
+                StatusCode::CREATED,
+                build_created_body_with_js_title(&build, &units).into_bytes(),
+            ),
+            None => json_response(
+                StatusCode::CREATED,
+                &json!({"build": build_created_json(&build)}),
+            ),
+        },
+        Err(error) => store_failed(error),
+    }
+}
+
+async fn get_build(
+    State(inner): State<Arc<Inner>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    if let Err(response) = drain_body(&headers, body).await {
+        return response;
+    }
+    let id = match validated_id(&id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    let Some(user) = session_user(&headers) else {
+        return not_authenticated();
+    };
+    match inner.store.find_build(&user, &id).await {
+        Ok(Some(build)) => {
+            json_response(StatusCode::OK, &json!({"build": build_stored_json(&build)}))
+        }
+        Ok(None) => build_not_found(),
+        Err(error) => store_failed(error),
+    }
+}
+
+async fn delete_build(
+    State(inner): State<Arc<Inner>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    if let Err(response) = drain_body(&headers, body).await {
+        return response;
+    }
+    let id = match validated_id(&id) {
+        Ok(id) => id,
+        Err(response) => return response,
+    };
+    let Some(user) = session_user(&headers) else {
+        return not_authenticated();
+    };
+    match inner.store.delete_build(&user, &id).await {
+        // RC3 answers with the deleted document's `_id` — canonical
+        // lowercase hex even when the request id was uppercase.
+        Ok(Some(deleted)) => json_response(
+            StatusCode::OK,
+            &json!({"message": "Deleted", "buildId": deleted.id}),
+        ),
+        Ok(None) => build_not_found(),
         Err(error) => store_failed(error),
     }
 }

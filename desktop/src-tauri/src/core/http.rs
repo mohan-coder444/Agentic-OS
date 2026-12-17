@@ -16,6 +16,13 @@ pub const CHAT_JSON_LIMIT: usize = 5 * 1024 * 1024;
 
 pub fn json_response(status: StatusCode, value: &Value) -> Response {
     let body = serde_json::to_vec(value).expect("json value serializes");
+    json_response_bytes(status, body)
+}
+
+/// [`json_response`] for a body already serialized by hand (the build
+/// create response, whose derived title needs JavaScript's escaping
+/// of a lone surrogate). Same content type and etag rule.
+pub fn json_response_bytes(status: StatusCode, body: Vec<u8>) -> Response {
     let etag = etag(&body);
     let mut response = Response::new(Body::from(body));
     *response.status_mut() = status;

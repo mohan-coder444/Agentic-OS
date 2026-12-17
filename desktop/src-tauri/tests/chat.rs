@@ -10,10 +10,11 @@ use futures_util::stream;
 use serde_json::{Value, json};
 use tower_service::Service;
 
+use nexus_desktop::core::builds::BuildRecord;
 use nexus_desktop::core::chat::{ChatState, ChatStore, FakeChatStore, chat_router};
 use nexus_desktop::core::conversations::ConversationRecord;
 use nexus_desktop::core::errors;
-use nexus_desktop::core::messages::{ArtifactRecord, MessageRecord};
+use nexus_desktop::core::messages::{ArtifactRecord, FileRecord, MessageRecord};
 use nexus_desktop::core::validate;
 use nexus_desktop::gateway::config::Secret;
 
@@ -25,6 +26,9 @@ const NOT_AUTHENTICATED: &str =
     r#"{"message":"Not authenticated","code":"NOT_AUTHENTICATED","retryable":false}"#;
 const CONVERSATION_NOT_FOUND: &str =
     r#"{"message":"Conversation not found","code":"NOT_FOUND","retryable":false}"#;
+const BUILD_NOT_FOUND: &str =
+    r#"{"message":"Build session not found","code":"NOT_FOUND","retryable":false}"#;
+const BAD_ID_ISSUE: &str = r#"{"message":"Invalid input","code":"INVALID_INPUT","retryable":false,"issues":[{"path":"id","message":"must be a 24-character hex id"}]}"#;
 const INTERNAL: &str =
     r#"{"message":"Something went wrong on the server.","code":"INTERNAL","retryable":false}"#;
 const XROLE_INVALID: &str = r#"{"message":"x-role must be user or assistant","code":"INVALID_INPUT","retryable":false,"issues":[{"path":"x-role","message":"must be user or assistant"}]}"#;
@@ -51,6 +55,37 @@ fn conv_record(
         id: id.to_string(),
         user_id: user.to_string(),
         title: title.to_string(),
+        created_at: at(created_ms),
+        updated_at: at(updated_ms),
+        version: 0,
+    }
+}
+
+fn file_record(name: &str, content: &str) -> FileRecord {
+    FileRecord {
+        name: name.to_string(),
+        content: content.to_string(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_record(
+    id: &str,
+    user: &str,
+    title: &str,
+    prompt: &str,
+    model_used: &str,
+    files: Vec<FileRecord>,
+    created_ms: u64,
+    updated_ms: u64,
+) -> BuildRecord {
+    BuildRecord {
+        id: id.to_string(),
+        user_id: user.to_string(),
+        title: title.to_string(),
+        prompt: prompt.to_string(),
+        model_used: model_used.to_string(),
+        files,
         created_at: at(created_ms),
         updated_at: at(updated_ms),
         version: 0,
@@ -1256,6 +1291,17 @@ async fn store_failure_answers_internal_on_every_route() {
         1_700_000_000_000,
         1_700_000_000_000,
     ));
+    let build_id = oid(0xe6);
+    h.store.insert_build(build_record(
+        &build_id,
+        "record-a",
+        "b",
+        "p",
+        "auto",
+        vec![],
+        1_700_000_000_000,
+        1_700_000_000_000,
+    ));
     h.store.set_fail(true);
 
     type Case = (Method, String, Vec<(String, String)>, Vec<u8>);
@@ -1287,6 +1333,30 @@ async fn store_failure_answers_internal_on_every_route() {
         (
             Method::DELETE,
             format!("/conversations/{conv_id}"),
+            user_headers("record-a"),
+            vec![],
+        ),
+        (
+            Method::GET,
+            "/builds".into(),
+            user_headers("record-a"),
+            vec![],
+        ),
+        (
+            Method::POST,
+            "/builds".into(),
+            json_user_headers("record-a"),
+            br#"{"prompt":"p"}"#.to_vec(),
+        ),
+        (
+            Method::GET,
+            format!("/builds/{build_id}"),
+            user_headers("record-a"),
+            vec![],
+        ),
+        (
+            Method::DELETE,
+            format!("/builds/{build_id}"),
             user_headers("record-a"),
             vec![],
         ),
@@ -1740,4 +1810,995 @@ async fn duplicate_user_headers_join_like_node() {
     .await;
     let first_only: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(first_only["conversations"].as_array().unwrap().len(), 0);
+}
+
+// ---- builds: list / create / get / delete (050-060, 211-216) ----------------------
+
+#[tokio::test]
+async fn builds_list_create_get_delete_flow() {
+    let h = harness();
+    let mut app = h.app.clone();
+    let user = "record-a";
+
+    // Empty list (050): real recorded response, byte for byte.
+    let (status, _, body) = send(
+        &mut app,
+        Method::GET,
+        "/builds",
+        &user_headers(user),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        recorded("rust/app-cases/http/050-chat-builds-list-empty.body")
+    );
+
+    // No x-user-id on the list: 401 NOT_AUTHENTICATED.
+    let (status, _, body) = send(&mut app, Method::GET, "/builds", &key_headers(), vec![]).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body, NOT_AUTHENTICATED);
+
+    // Create {} (051): the prompt issue, byte for byte.
+    let (status, _, body) = send(
+        &mut app,
+        Method::POST,
+        "/builds",
+        &json_user_headers(user),
+        b"{}".to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        recorded("rust/app-cases/http/051-chat-builds-create-invalid.body")
+    );
+    // Only the successful empty list reached the store: the 401 and
+    // the validation failure above never did.
+    assert_eq!(h.store.calls(), 1);
+
+    // Create with a prompt and one file (052's request): a template in
+    // the recording (id/dates are placeholders), so key order, values
+    // and the ISO-ms date format are checked on the Rust side.
+    let (status, _, body) = send(
+        &mut app,
+        Method::POST,
+        "/builds",
+        &json_user_headers(user),
+        br#"{"prompt":"stage0 build","files":[{"name":"index.html","content":"<p>stage0</p>"}]}"#
+            .to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_increasing(&positions(
+        &body,
+        &[
+            "userId",
+            "title",
+            "prompt",
+            "modelUsed",
+            "files",
+            "_id",
+            "createdAt",
+            "updatedAt",
+            "__v",
+        ],
+    ));
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    let build = &parsed["build"];
+    assert_eq!(build["userId"], user);
+    assert_eq!(build["title"], "stage0 build");
+    assert_eq!(build["prompt"], "stage0 build");
+    assert_eq!(build["modelUsed"], "auto");
+    assert_eq!(build["files"][0]["name"], "index.html");
+    assert_eq!(build["files"][0]["content"], "<p>stage0</p>");
+    assert!(
+        build["files"][0].get("_id").is_none(),
+        "file items have no _id"
+    );
+    assert_eq!(build["__v"], 0);
+    let build_id = build["_id"].as_str().unwrap().to_string();
+    assert_eq!(build_id.len(), 24);
+    assert!(build_id.bytes().all(|b| b.is_ascii_hexdigit()));
+    for key in ["createdAt", "updatedAt"] {
+        let text = build[key].as_str().unwrap();
+        assert_eq!(text.len(), 24, "{key}={text}");
+        assert_eq!(text.as_bytes()[19], b'.', "{key}={text}");
+        assert!(text.ends_with('Z'));
+    }
+
+    // List (053's template): stored order, files excluded.
+    let (status, _, body) = send(
+        &mut app,
+        Method::GET,
+        "/builds",
+        &user_headers(user),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains("\"files\""), "list omits files: {body}");
+    assert_increasing(&positions(
+        &body,
+        &[
+            "_id",
+            "userId",
+            "title",
+            "prompt",
+            "modelUsed",
+            "createdAt",
+            "updatedAt",
+            "__v",
+        ],
+    ));
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["builds"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["builds"][0]["_id"], build_id);
+    assert!(parsed["builds"][0].get("files").is_none());
+
+    // Get own build (054's template): stored order, files present.
+    let (status, _, body) = send(
+        &mut app,
+        Method::GET,
+        &format!("/builds/{build_id}"),
+        &user_headers(user),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_increasing(&positions(
+        &body,
+        &[
+            "_id",
+            "userId",
+            "title",
+            "prompt",
+            "modelUsed",
+            "files",
+            "createdAt",
+            "updatedAt",
+            "__v",
+        ],
+    ));
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["build"]["_id"], build_id);
+    assert_eq!(parsed["build"]["files"][0]["name"], "index.html");
+    assert!(parsed["build"]["files"][0].get("_id").is_none());
+
+    // An uppercase hex id resolves to the same build, and the answer
+    // carries the canonical (lowercase) id from the stored document.
+    let (status, _, body) = send(
+        &mut app,
+        Method::GET,
+        &format!("/builds/{}", build_id.to_uppercase()),
+        &user_headers(user),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["build"]["_id"], build_id);
+
+    // Get as B (055): real recorded response, byte for byte.
+    let (status, _, body) = send(
+        &mut app,
+        Method::GET,
+        &format!("/builds/{build_id}"),
+        &user_headers("record-b"),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        body,
+        recorded("rust/app-cases/http/055-chat-builds-get-as-b.body")
+    );
+    assert_eq!(body, BUILD_NOT_FOUND);
+
+    // Bad id (056) and unknown id (057).
+    let (status, _, body) = send(
+        &mut app,
+        Method::GET,
+        "/builds/abc",
+        &user_headers(user),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        recorded("rust/app-cases/http/056-chat-builds-get-bad-id.body")
+    );
+    assert_eq!(body, BAD_ID_ISSUE);
+    let (status, _, body) = send(
+        &mut app,
+        Method::GET,
+        "/builds/000000000000000000000000",
+        &user_headers(user),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        body,
+        recorded("rust/app-cases/http/057-chat-builds-get-not-found.body")
+    );
+
+    // Bad id beats a missing user (params validation runs first).
+    let (status, _, body) =
+        send(&mut app, Method::GET, "/builds/abc", &key_headers(), vec![]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body, BAD_ID_ISSUE);
+    // A good id without a user is 401.
+    let (status, _, body) = send(
+        &mut app,
+        Method::GET,
+        &format!("/builds/{build_id}"),
+        &key_headers(),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body, NOT_AUTHENTICATED);
+
+    // Delete bad id (058).
+    let (status, _, body) = send(
+        &mut app,
+        Method::DELETE,
+        "/builds/abc",
+        &user_headers(user),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        recorded("rust/app-cases/http/058-chat-builds-delete-bad-id.body")
+    );
+
+    // Delete as B: 404, and the build survives.
+    let (status, _, body) = send(
+        &mut app,
+        Method::DELETE,
+        &format!("/builds/{build_id}"),
+        &user_headers("record-b"),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body, BUILD_NOT_FOUND);
+    assert!(h.store.build(&build_id).is_some());
+
+    // Delete own (059's template: the id is a flow binding there).
+    let (status, _, body) = send(
+        &mut app,
+        Method::DELETE,
+        &format!("/builds/{build_id}"),
+        &user_headers(user),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        format!(r#"{{"message":"Deleted","buildId":"{build_id}"}}"#)
+    );
+    assert!(h.store.build(&build_id).is_none());
+
+    // Delete again (060): real recorded response, byte for byte.
+    let (status, _, body) = send(
+        &mut app,
+        Method::DELETE,
+        &format!("/builds/{build_id}"),
+        &user_headers(user),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        body,
+        recorded("rust/app-cases/http/060-chat-builds-delete-again.body")
+    );
+}
+
+#[tokio::test]
+async fn builds_create_defaults_limits_and_forgery() {
+    let h = harness();
+    let mut app = h.app.clone();
+    let user = "record-a";
+
+    // Prompt only (214's request): defaults files [], modelUsed "auto",
+    // title = prompt.slice(0, 60). The recording is a template for the
+    // id/dates, so the fields are compared on the Rust side.
+    let prompt = "stage3 build me a landing page with a hero, cards and a footer section";
+    let payload = serde_json::to_vec(&json!({"prompt": prompt})).unwrap();
+    let (status, _, body) = send(
+        &mut app,
+        Method::POST,
+        "/builds",
+        &json_user_headers(user),
+        payload,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    let build = &parsed["build"];
+    assert_eq!(
+        build["title"],
+        "stage3 build me a landing page with a hero, cards and a foot"
+    );
+    assert_eq!(build["title"].as_str().unwrap().encode_utf16().count(), 60);
+    assert_eq!(build["modelUsed"], "auto");
+    assert_eq!(build["files"], json!([]));
+
+    // Explicit title and modelUsed win; an empty title derives again
+    // and an empty modelUsed falls back to "auto" (`title || ...`).
+    let payload = json!({"prompt": "a prompt here", "title": "Explicit", "modelUsed": "claude-x"});
+    let (status, _, body) = send(
+        &mut app,
+        Method::POST,
+        "/builds",
+        &json_user_headers(user),
+        serde_json::to_vec(&payload).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["build"]["title"], "Explicit");
+    assert_eq!(parsed["build"]["modelUsed"], "claude-x");
+
+    let payload = json!({"prompt": "derived please", "title": "", "modelUsed": ""});
+    let (status, _, body) = send(
+        &mut app,
+        Method::POST,
+        "/builds",
+        &json_user_headers(user),
+        serde_json::to_vec(&payload).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["build"]["title"], "derived please");
+    assert_eq!(parsed["build"]["modelUsed"], "auto");
+
+    // Forged body fields are stripped (211): userId comes from the header.
+    let payload =
+        json!({"prompt": "stage3 unknown field build", "userId": "record-b", "extra": true});
+    let (status, _, body) = send(
+        &mut app,
+        Method::POST,
+        "/builds",
+        &json_user_headers(user),
+        serde_json::to_vec(&payload).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["build"]["userId"], user);
+    assert_eq!(parsed["build"]["title"], "stage3 unknown field build");
+    let (status, _, body) = send(
+        &mut app,
+        Method::GET,
+        "/builds",
+        &user_headers("record-b"),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, r#"{"builds":[]}"#);
+
+    // 50 files accepted (212), 51 rejected with the recorded body (213).
+    let fifty: Vec<Value> = (0..50)
+        .map(|i| json!({"name": format!("f{i}.html"), "content": "x"}))
+        .collect();
+    let payload = json!({"prompt": "stage3 fifty files build", "files": fifty});
+    let (status, _, body) = send(
+        &mut app,
+        Method::POST,
+        "/builds",
+        &json_user_headers(user),
+        serde_json::to_vec(&payload).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["build"]["files"].as_array().unwrap().len(), 50);
+
+    let fifty_one: Vec<Value> = (0..51)
+        .map(|i| json!({"name": format!("f{i}.html"), "content": "x"}))
+        .collect();
+    let payload = json!({"prompt": "stage3 fifty one files build", "files": fifty_one});
+    let (status, _, body) = send(
+        &mut app,
+        Method::POST,
+        "/builds",
+        &json_user_headers(user),
+        serde_json::to_vec(&payload).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        recorded("rust/app-cases-stage3/http/213-chat-builds-create-51-files.body")
+    );
+
+    // Empty file name rejected; empty content accepted.
+    let payload = json!({"prompt": "p", "files": [{"name": "", "content": "x"}]});
+    let (status, _, body) = send(
+        &mut app,
+        Method::POST,
+        "/builds",
+        &json_user_headers(user),
+        serde_json::to_vec(&payload).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        r#"{"message":"Invalid input","code":"INVALID_INPUT","retryable":false,"issues":[{"path":"files.0.name","message":"Too small: expected string to have >=1 characters"}]}"#
+    );
+    let payload = json!({"prompt": "p", "files": [{"name": "a.html", "content": ""}]});
+    let (status, _, body) = send(
+        &mut app,
+        Method::POST,
+        "/builds",
+        &json_user_headers(user),
+        serde_json::to_vec(&payload).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // Content limit counts code points: 1,000,001 emoji code points is
+    // too big even though ... and 500,001 emoji (1,000,002 UTF-16 units
+    // but 500,001 code points) fits.
+    let payload =
+        json!({"prompt": "p", "files": [{"name": "a.html", "content": "😀".repeat(1_000_001)}]});
+    let (status, _, body) = send(
+        &mut app,
+        Method::POST,
+        "/builds",
+        &json_user_headers(user),
+        serde_json::to_vec(&payload).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("Too big: expected string to have <=1000000 characters"));
+    let payload =
+        json!({"prompt": "p", "files": [{"name": "a.html", "content": "😀".repeat(500_001)}]});
+    let (status, _, body) = send(
+        &mut app,
+        Method::POST,
+        "/builds",
+        &json_user_headers(user),
+        serde_json::to_vec(&payload).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // Prompt of 20,001 characters (215): the recorded body.
+    let payload = json!({"prompt": "x".repeat(20_001)});
+    let (status, _, body) = send(
+        &mut app,
+        Method::POST,
+        "/builds",
+        &json_user_headers(user),
+        serde_json::to_vec(&payload).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body,
+        recorded("rust/app-cases-stage3/http/215-chat-builds-create-prompt-20001.body")
+    );
+
+    // Declared length over the 5 MB chat limit (216): 413.
+    let (status, _, body) = send(
+        &mut app,
+        Method::POST,
+        "/builds",
+        &[
+            ("x-nexus-service-key".into(), SERVICE_KEY.into()),
+            ("x-user-id".into(), user.into()),
+            ("content-type".into(), "application/json".into()),
+            ("content-length".into(), "5242881".into()),
+        ],
+        b"{}".to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+    assert_eq!(
+        body,
+        recorded("rust/app-cases-stage3/http/216-chat-builds-oversized-body.body")
+    );
+    assert_eq!(body, TOO_LARGE);
+
+    // No x-user-id with a valid body: validation passes, then 401.
+    let (status, _, body) = send(
+        &mut app,
+        Method::POST,
+        "/builds",
+        &[
+            ("x-nexus-service-key".into(), SERVICE_KEY.into()),
+            ("content-type".into(), "application/json".into()),
+        ],
+        br#"{"prompt":"p"}"#.to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body, NOT_AUTHENTICATED);
+}
+
+#[tokio::test]
+async fn builds_list_is_ordered_by_updated_at_descending() {
+    let h = harness();
+    let mut app = h.app.clone();
+    let user = "record-a";
+    let oldest = oid(0xe1);
+    let newest = oid(0xe2);
+    let middle = oid(0xe3);
+    h.store.insert_build(build_record(
+        &oldest,
+        user,
+        "oldest",
+        "p1",
+        "auto",
+        vec![file_record("a.html", "x")],
+        1_700_000_000_000,
+        1_700_000_001_000,
+    ));
+    h.store.insert_build(build_record(
+        &newest,
+        user,
+        "newest",
+        "p2",
+        "auto",
+        vec![],
+        1_700_000_000_000,
+        1_700_000_003_000,
+    ));
+    h.store.insert_build(build_record(
+        &middle,
+        user,
+        "middle",
+        "p3",
+        "auto",
+        vec![],
+        1_700_000_000_000,
+        1_700_000_002_000,
+    ));
+    // Another user's newer build never appears.
+    h.store.insert_build(build_record(
+        &oid(0xe4),
+        "record-b",
+        "theirs",
+        "p4",
+        "auto",
+        vec![],
+        1_700_000_000_000,
+        1_700_000_004_000,
+    ));
+
+    let (status, _, body) = send(
+        &mut app,
+        Method::GET,
+        "/builds",
+        &user_headers(user),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains("\"files\""), "list omits files: {body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    let titles: Vec<&str> = parsed["builds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, vec!["newest", "middle", "oldest"]);
+}
+
+// ---- builds: an emoji cut by the 60-unit title slice ------------------------------
+
+#[tokio::test]
+async fn build_title_cut_mid_emoji_echoes_the_lone_surrogate_only_on_create() {
+    let h = harness();
+    let mut app = h.app.clone();
+    let user = "record-a";
+
+    // 59 ASCII characters + one emoji: units 1..=59 are the letters,
+    // unit 60 is the emoji's high surrogate, so prompt.slice(0, 60)
+    // cuts the pair in half.
+    let prompt = format!("{}😀tail", "a".repeat(59));
+    let payload = serde_json::to_vec(&json!({"prompt": prompt})).unwrap();
+    let (status, _, body) = send(
+        &mut app,
+        Method::POST,
+        "/builds",
+        &json_user_headers(user),
+        payload,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    // The create response is JSON.stringify of the in-memory string:
+    // the lone surrogate appears as the literal escape \ud83d.
+    let expected_title = format!("\"title\":\"{}\\ud83d\"", "a".repeat(59));
+    assert!(body.contains(&expected_title), "create body: {body}");
+    assert!(!body.contains('\u{FFFD}'), "create body: {body}");
+    assert_increasing(&positions(
+        &body,
+        &[
+            "userId",
+            "title",
+            "prompt",
+            "modelUsed",
+            "files",
+            "_id",
+            "createdAt",
+            "updatedAt",
+            "__v",
+        ],
+    ));
+
+    // The stored title is the lossy form MongoDB keeps: U+FFFD.
+    let marker = "\"_id\":\"";
+    let start = body.find(marker).unwrap() + marker.len();
+    let build_id = &body[start..start + 24];
+    let stored = h.store.build(build_id).unwrap();
+    assert_eq!(stored.title, format!("{}\u{FFFD}", "a".repeat(59)));
+
+    // A later GET reads back the stored U+FFFD, never the escape.
+    let (status, _, body) = send(
+        &mut app,
+        Method::GET,
+        &format!("/builds/{build_id}"),
+        &user_headers(user),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains('\u{FFFD}'), "get body: {body}");
+    assert!(!body.contains("\\ud83d"), "get body: {body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        parsed["build"]["title"],
+        format!("{}\u{FFFD}", "a".repeat(59))
+    );
+
+    // The list reads back the same stored form.
+    let (status, _, body) = send(
+        &mut app,
+        Method::GET,
+        "/builds",
+        &user_headers(user),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        parsed["builds"][0]["title"],
+        format!("{}\u{FFFD}", "a".repeat(59))
+    );
+
+    // An explicit emoji title is not sliced at all and round-trips.
+    let payload = json!({"prompt": "p", "title": "explicit 😀 title"});
+    let (status, _, body) = send(
+        &mut app,
+        Method::POST,
+        "/builds",
+        &json_user_headers(user),
+        serde_json::to_vec(&payload).unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(body.contains("explicit 😀 title"), "{body}");
+    assert!(!body.contains("\\ud83d"), "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["build"]["title"], "explicit 😀 title");
+}
+
+// ---- builds: ownership inside the store calls --------------------------------------
+
+#[tokio::test]
+async fn store_build_calls_refuse_another_users_build() {
+    let h = harness();
+    let build_id = oid(0xe5);
+    h.store.insert_build(build_record(
+        &build_id,
+        "record-a",
+        "mine",
+        "p",
+        "auto",
+        vec![file_record("a.html", "x")],
+        1_700_000_000_000,
+        1_700_000_000_000,
+    ));
+    let store = h.store.clone() as Arc<dyn ChatStore>;
+
+    assert!(
+        store
+            .find_build("record-b", &build_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .delete_build("record-b", &build_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        h.store.build(&build_id).is_some(),
+        "B must not delete A's build"
+    );
+    assert!(store.list_builds("record-b").await.unwrap().is_empty());
+    assert_eq!(store.list_builds("record-a").await.unwrap().len(), 1);
+
+    let found = store
+        .find_build("record-a", &build_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.id, build_id);
+    let removed = store
+        .delete_build("record-a", &build_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(removed.id, build_id);
+    assert!(h.store.build(&build_id).is_none());
+    assert!(
+        store
+            .delete_build("record-a", &build_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn duplicate_user_headers_join_like_node_for_builds() {
+    let h = harness();
+    let mut app = h.app.clone();
+    let mut headers = key_headers();
+    headers.push(("x-user-id".into(), "record-a".into()));
+    headers.push(("x-user-id".into(), "record-b".into()));
+    headers.push(("content-type".into(), "application/json".into()));
+    let (status, _, body) = send(
+        &mut app,
+        Method::POST,
+        "/builds",
+        &headers,
+        br#"{"prompt":"joined build"}"#.to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["build"]["userId"], "record-a, record-b");
+
+    let (_, _, text) = send(
+        &mut app,
+        Method::GET,
+        "/builds",
+        &user_headers("record-a, record-b"),
+        vec![],
+    )
+    .await;
+    let joined: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(joined["builds"].as_array().unwrap().len(), 1);
+
+    let (_, _, text) = send(
+        &mut app,
+        Method::GET,
+        "/builds",
+        &user_headers("record-a"),
+        vec![],
+    )
+    .await;
+    let first_only: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(first_only["builds"].as_array().unwrap().len(), 0);
+}
+
+// ---- every build oracle entry through the real router -------------------------------
+
+fn js_slice_lossy(text: &str, end: usize) -> String {
+    let units: Vec<u16> = text.encode_utf16().take(end).collect();
+    String::from_utf16_lossy(&units)
+}
+
+#[tokio::test]
+async fn every_build_oracle_entry_matches() {
+    let entries: Vec<Value> = serde_json::from_str(FIXTURES).unwrap();
+    let selected: Vec<&Value> = entries
+        .iter()
+        .filter(|e| {
+            e["service"] == "chat"
+                && matches!(
+                    e["route"].as_str().unwrap(),
+                    "/chat/builds" | "/chat/builds/:id"
+                )
+        })
+        .collect();
+    assert_eq!(selected.len(), 28, "build oracle entries");
+
+    let mut passed = 0usize;
+    let mut router_bytes = 0usize;
+    let mut valid_checked = 0usize;
+    for entry in &selected {
+        let name = entry["name"].as_str().unwrap();
+        let method = Method::from_bytes(entry["method"].as_str().unwrap().as_bytes()).unwrap();
+        let route = entry["route"].as_str().unwrap();
+        let request = &entry["request"];
+        let expected_status = entry["status"].as_u64().unwrap() as u16;
+        let is_id_route = route.contains(":id");
+
+        // Params a URL path segment cannot express (none occur in the
+        // build fixtures, but the check mirrors the message entries):
+        // only the validator can see them, so it is checked directly.
+        let params_impossible = is_id_route
+            && match request.get("params").and_then(|p| p.get("id")) {
+                None => true,
+                Some(Value::String(s)) => s.is_empty(),
+                Some(_) => true,
+            };
+        if params_impossible {
+            let issues = validate::params_id(request.get("params")).expect_err(name);
+            let direct = errors::invalid_input(issues);
+            assert_eq!(direct.status().as_u16(), expected_status, "{name}");
+            let bytes = to_bytes(direct.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(
+                String::from_utf8(bytes.to_vec()).unwrap(),
+                serde_json::to_string(&entry["response"]).unwrap(),
+                "{name}"
+            );
+            passed += 1;
+            continue;
+        }
+
+        let h = harness();
+        let mut app = h.app.clone();
+        let headers = json_user_headers("record-a");
+
+        let param_id = request
+            .get("params")
+            .and_then(|p| p.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if let Some(id) = &param_id {
+            h.store.insert_build(build_record(
+                id,
+                "record-a",
+                "seeded",
+                "seeded prompt",
+                "auto",
+                vec![],
+                1_700_000_000_000,
+                1_700_000_000_000,
+            ));
+        }
+
+        let path = route
+            .strip_prefix("/chat")
+            .unwrap()
+            .replace(":id", param_id.as_deref().unwrap_or(""));
+        let raw = request
+            .get("body")
+            .map(oracle_request_body)
+            .unwrap_or_default();
+
+        // Unreachable roots (a JSON null body): Express's strict parser
+        // answers parse-failed through the real router; the validator
+        // applied directly must still give the fixture's own bytes.
+        if entry["reachable"] == Value::Bool(false) {
+            let (status, _, text) = send(&mut app, method.clone(), &path, &headers, raw).await;
+            assert_eq!(status.as_u16(), 400, "{name}");
+            assert_eq!(text, PARSE_FAILED, "{name}");
+            assert_eq!(h.store.calls(), 0, "{name}");
+            let issues = validate::create_build(Some(&request["body"])).expect_err(name);
+            let direct = errors::invalid_input(issues);
+            assert_eq!(direct.status().as_u16(), expected_status, "{name}");
+            let bytes = to_bytes(direct.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(
+                String::from_utf8(bytes.to_vec()).unwrap(),
+                serde_json::to_string(&entry["response"]).unwrap(),
+                "{name}"
+            );
+            passed += 1;
+            continue;
+        }
+
+        let (status, _, text) = send(&mut app, method.clone(), &path, &headers, raw).await;
+
+        if let Some(valid) = entry["response"].get("valid") {
+            // Validation passed: the real handler ran with exactly the
+            // validated values. The fixture's "valid" body is the
+            // validator pipeline's synthetic answer, not an HTTP body,
+            // so the handler's 201 response and stored effects are
+            // checked instead (key order, field values, date format).
+            assert_eq!(status, StatusCode::CREATED, "{name}: {text}");
+            let parsed: Value = serde_json::from_str(&text).unwrap();
+            let build = &parsed["build"];
+            assert_increasing(&positions(
+                &text,
+                &[
+                    "userId",
+                    "title",
+                    "prompt",
+                    "modelUsed",
+                    "files",
+                    "_id",
+                    "createdAt",
+                    "updatedAt",
+                    "__v",
+                ],
+            ));
+            let expected_title = valid["body"]
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|t| !t.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| js_slice_lossy(valid["body"]["prompt"].as_str().unwrap(), 60));
+            let expected_model = valid["body"]
+                .get("modelUsed")
+                .and_then(Value::as_str)
+                .filter(|m| !m.is_empty())
+                .unwrap_or("auto");
+            let expected_files = valid["body"]
+                .get("files")
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            assert_eq!(build["userId"], "record-a", "{name}");
+            assert_eq!(build["title"], expected_title, "{name}");
+            assert_eq!(build["prompt"], valid["body"]["prompt"], "{name}");
+            assert_eq!(build["modelUsed"], expected_model, "{name}");
+            assert_eq!(build["files"], expected_files, "{name}");
+            assert_eq!(build["__v"], 0, "{name}");
+            for key in ["createdAt", "updatedAt"] {
+                let date = build[key].as_str().unwrap();
+                assert_eq!(date.len(), 24, "{name} {key}={date}");
+                assert_eq!(date.as_bytes()[19], b'.', "{name} {key}={date}");
+                assert!(date.ends_with('Z'), "{name} {key}={date}");
+            }
+            let build_id = build["_id"].as_str().unwrap();
+            let stored = h.store.build(build_id).expect(name);
+            assert_eq!(stored.user_id, "record-a", "{name}");
+            assert_eq!(stored.title, expected_title, "{name}");
+            assert_eq!(
+                stored.prompt,
+                valid["body"]["prompt"].as_str().unwrap(),
+                "{name}"
+            );
+            assert_eq!(stored.model_used, expected_model, "{name}");
+            assert_eq!(
+                stored.files.len(),
+                expected_files.as_array().unwrap().len(),
+                "{name}"
+            );
+            valid_checked += 1;
+        } else {
+            // A real HTTP error response: status and bytes, byte for
+            // byte against the fixture's compact text, through the
+            // real router, with the handler never reaching the store.
+            assert_eq!(status.as_u16(), expected_status, "{name}: {text}");
+            assert_eq!(
+                text,
+                serde_json::to_string(&entry["response"]).unwrap(),
+                "{name}"
+            );
+            assert_eq!(h.store.calls(), 0, "{name}");
+            router_bytes += 1;
+        }
+        passed += 1;
+    }
+    println!(
+        "chat build oracle entries passing: {passed}/{} ({} byte-compared through the router, {} valid checked structurally)",
+        selected.len(),
+        router_bytes,
+        valid_checked
+    );
+    assert_eq!(passed, selected.len());
 }

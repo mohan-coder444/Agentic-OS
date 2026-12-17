@@ -56,6 +56,10 @@ pub struct ChatState {
     pub service_key: Secret,
 }
 
+/// The boxed future a message read resolves to: Ok(None) when the user does not own the conversation.
+type MessagesFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<Vec<MessageRecord>>, DbError>> + Send + 'a>>;
+
 /// The chat persistence contract. Task 6 adds the build-session
 /// methods to this same trait.
 pub trait ChatStore: Send + Sync {
@@ -86,20 +90,22 @@ pub trait ChatStore: Send + Sync {
         id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Option<ConversationRecord>, DbError>> + Send + 'a>>;
 
-    fn list_messages<'a>(
-        &'a self,
-        conversation_id: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<MessageRecord>, DbError>> + Send + 'a>>;
+    /// The conversation's messages in order. Ownership is checked in
+    /// the same call: `Ok(None)` when no such conversation belongs to
+    /// the user, and nothing is read in that case.
+    fn list_messages<'a>(&'a self, user: &'a str, conversation_id: &'a str) -> MessagesFuture<'a>;
 
     /// Insert the message, then touch the conversation: `updatedAt`
-    /// moves to now and the retitle rule applies.
+    /// moves to now and the retitle rule applies. `Ok(None)` when no
+    /// such conversation belongs to the user, and nothing is written.
     fn add_message<'a>(
         &'a self,
-        conv: &'a ConversationRecord,
+        user: &'a str,
+        conversation_id: &'a str,
         role: &'a str,
         content: &'a str,
         artifacts: &'a [ArtifactRecord],
-    ) -> Pin<Box<dyn Future<Output = Result<MessageRecord, DbError>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<Option<MessageRecord>, DbError>> + Send + 'a>>;
 }
 
 // ---- MongoDB store -------------------------------------------------------------
@@ -145,6 +151,9 @@ impl ChatStore for MongoChatStore {
         user: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<ConversationRecord>, DbError>> + Send + 'a>> {
         Box::pin(async move {
+            // Ties on `updatedAt` come back in natural order, as
+            // Mongoose returns them for a sort with no secondary key.
+            // Task 7's replay seeds equal timestamps to compare with Node.
             let documents = collect_sorted(
                 &self.db.conversations(),
                 doc! { "userId": user },
@@ -239,32 +248,54 @@ impl ChatStore for MongoChatStore {
         })
     }
 
-    fn list_messages<'a>(
-        &'a self,
-        conversation_id: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<MessageRecord>, DbError>> + Send + 'a>> {
+    fn list_messages<'a>(&'a self, user: &'a str, conversation_id: &'a str) -> MessagesFuture<'a> {
         Box::pin(async move {
             let Some(oid) = parse_object_id(conversation_id) else {
-                return Ok(Vec::new());
+                return Ok(None);
             };
+            let owned = unavailable(
+                self.db
+                    .conversations()
+                    .find_one(doc! { "_id": oid, "userId": user })
+                    .await,
+            )?;
+            if owned.is_none() {
+                return Ok(None);
+            }
             let documents = collect_sorted(
                 &self.db.messages(),
                 doc! { "conversationId": oid },
                 doc! { "createdAt": 1 },
             )
             .await?;
-            Ok(documents.iter().map(record_from_message_document).collect())
+            Ok(Some(
+                documents.iter().map(record_from_message_document).collect(),
+            ))
         })
     }
 
     fn add_message<'a>(
         &'a self,
-        conv: &'a ConversationRecord,
+        user: &'a str,
+        conversation_id: &'a str,
         role: &'a str,
         content: &'a str,
         artifacts: &'a [ArtifactRecord],
-    ) -> Pin<Box<dyn Future<Output = Result<MessageRecord, DbError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Option<MessageRecord>, DbError>> + Send + 'a>> {
         Box::pin(async move {
+            let Some(oid) = parse_object_id(conversation_id) else {
+                return Ok(None);
+            };
+            let found = unavailable(
+                self.db
+                    .conversations()
+                    .find_one(doc! { "_id": oid, "userId": user })
+                    .await,
+            )?;
+            let Some(found) = found else {
+                return Ok(None);
+            };
+            let conv = record_from_conversation_document(&found);
             let message = new_message(&conv.id, role, content, artifacts.to_vec());
             unavailable(
                 self.db
@@ -272,9 +303,6 @@ impl ChatStore for MongoChatStore {
                     .insert_one(message_document(&message))
                     .await,
             )?;
-            let Some(oid) = parse_object_id(&conv.id) else {
-                return Err(DbError::Unavailable);
-            };
             let now = SystemTime::now();
             let title = retitled_title(&conv.title, content, role);
             unavailable(
@@ -286,7 +314,7 @@ impl ChatStore for MongoChatStore {
                     )
                     .await,
             )?;
-            Ok(message)
+            Ok(Some(message))
         })
     }
 }
@@ -459,46 +487,57 @@ impl ChatStore for FakeChatStore {
         })
     }
 
-    fn list_messages<'a>(
-        &'a self,
-        conversation_id: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<MessageRecord>, DbError>> + Send + 'a>> {
+    fn list_messages<'a>(&'a self, user: &'a str, conversation_id: &'a str) -> MessagesFuture<'a> {
         Box::pin(async move {
             self.enter()?;
             let inner = self.inner.lock().unwrap();
+            let owned = inner.conversations.iter().any(|(_, conv)| {
+                conv.user_id == user && conv.id.eq_ignore_ascii_case(conversation_id)
+            });
+            if !owned {
+                return Ok(None);
+            }
             let mut messages: Vec<&(u64, MessageRecord)> = inner
                 .messages
                 .iter()
                 .filter(|(_, msg)| msg.conversation_id.eq_ignore_ascii_case(conversation_id))
                 .collect();
             messages.sort_by(|a, b| a.1.created_at.cmp(&b.1.created_at).then(a.0.cmp(&b.0)));
-            Ok(messages.into_iter().map(|(_, msg)| msg.clone()).collect())
+            Ok(Some(
+                messages.into_iter().map(|(_, msg)| msg.clone()).collect(),
+            ))
         })
     }
 
     fn add_message<'a>(
         &'a self,
-        conv: &'a ConversationRecord,
+        user: &'a str,
+        conversation_id: &'a str,
         role: &'a str,
         content: &'a str,
         artifacts: &'a [ArtifactRecord],
-    ) -> Pin<Box<dyn Future<Output = Result<MessageRecord, DbError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Option<MessageRecord>, DbError>> + Send + 'a>> {
         Box::pin(async move {
             self.enter()?;
-            let message = new_message(&conv.id, role, content, artifacts.to_vec());
             let mut inner = self.inner.lock().unwrap();
+            let Some(index) = inner.conversations.iter().position(|(_, conv)| {
+                conv.user_id == user && conv.id.eq_ignore_ascii_case(conversation_id)
+            }) else {
+                return Ok(None);
+            };
+            let message = new_message(
+                &inner.conversations[index].1.id,
+                role,
+                content,
+                artifacts.to_vec(),
+            );
             inner.seq += 1;
             let seq = inner.seq;
             inner.messages.push((seq, message.clone()));
-            if let Some((_, stored)) = inner
-                .conversations
-                .iter_mut()
-                .find(|(_, c)| c.id.eq_ignore_ascii_case(&conv.id))
-            {
-                stored.updated_at = SystemTime::now();
-                stored.title = retitled_title(&stored.title, content, role);
-            }
-            Ok(message)
+            let stored = &mut inner.conversations[index].1;
+            stored.updated_at = SystemTime::now();
+            stored.title = retitled_title(&stored.title, content, role);
+            Ok(Some(message))
         })
     }
 }
@@ -537,18 +576,26 @@ fn mount(router: Router<Arc<Inner>>, method: &str, path: &str) -> Router<Arc<Inn
 
 /// RC3's global body parsers run before every route; draining through
 /// the shared reader here keeps their 400/413 answers on every route.
+/// Known difference: serde_json rejects a lone surrogate escape such as
+/// `\ud83d` that `JSON.parse` accepts (Node then stores U+FFFD). Left
+/// as is in this task; the build-title case is handled in Task 6.
 async fn drain_body(headers: &HeaderMap, body: Body) -> Result<(), Response> {
     read_body(body, CHAT_JSON_LIMIT, headers).await.map(|_| ())
 }
 
 /// Identity comes only from the gateway's `x-user-id` header; an
 /// absent or empty value is unauthenticated, as RC3's falsy check is.
+/// Repeated headers join with ", " in order, as Node's `req.headers`
+/// does, so duplicates name a different user, never the first value.
+/// Known difference: Node reads header bytes as latin-1, so a non-UTF-8
+/// value is accepted there. Here it is unauthenticated.
 fn session_user(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get("x-user-id")
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
+    let mut values = Vec::new();
+    for value in headers.get_all("x-user-id") {
+        values.push(value.to_str().ok()?);
+    }
+    let joined = values.join(", ");
+    (!joined.is_empty()).then_some(joined)
 }
 
 /// A store failure in any handler: RC3's handlers do not catch, so
@@ -651,16 +698,12 @@ async fn get_messages(
     let Some(user) = session_user(&headers) else {
         return not_authenticated();
     };
-    let conv = match inner.store.find_conversation(&user, &id).await {
-        Ok(Some(conv)) => conv,
-        Ok(None) => return conversation_not_found(),
-        Err(error) => return store_failed(error),
-    };
-    match inner.store.list_messages(&conv.id).await {
-        Ok(messages) => {
+    match inner.store.list_messages(&user, &id).await {
+        Ok(Some(messages)) => {
             let values: Vec<Value> = messages.iter().map(message_stored_json).collect();
             json_response(StatusCode::OK, &json!({"messages": values}))
         }
+        Ok(None) => conversation_not_found(),
         Err(error) => store_failed(error),
     }
 }
@@ -754,22 +797,18 @@ async fn add_message(
             }),
         );
     }
-    let conv = match inner.store.find_conversation(&user, &id).await {
-        Ok(Some(conv)) => conv,
-        Ok(None) => return conversation_not_found(),
-        Err(error) => return store_failed(error),
-    };
     let content = valid["content"].as_str().unwrap_or_default();
     let artifacts = artifacts_from_value(valid.get("artifacts"));
     match inner
         .store
-        .add_message(&conv, role, content, &artifacts)
+        .add_message(&user, &id, role, content, &artifacts)
         .await
     {
-        Ok(message) => json_response(
+        Ok(Some(message)) => json_response(
             StatusCode::CREATED,
             &json!({"userMsg": message_created_json(&message)}),
         ),
+        Ok(None) => conversation_not_found(),
         Err(error) => store_failed(error),
     }
 }

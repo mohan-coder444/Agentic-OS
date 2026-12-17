@@ -1615,3 +1615,129 @@ async fn every_conversation_and_message_oracle_entry_matches() {
     );
     assert_eq!(passed, selected.len());
 }
+
+// ---- ownership is part of every message store call -----------------------------
+
+#[tokio::test]
+async fn store_message_calls_refuse_another_users_conversation() {
+    let h = harness();
+    let conv_id = oid(0xa2);
+    h.store.insert_conversation(conv_record(
+        &conv_id,
+        "record-a",
+        "New chat",
+        1_700_000_000_000,
+        1_700_000_000_000,
+    ));
+    let store = h.store.clone() as Arc<dyn ChatStore>;
+
+    assert!(
+        store
+            .list_messages("record-b", &conv_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let added = store
+        .add_message("record-b", &conv_id, "user", "hi", &[])
+        .await
+        .unwrap();
+    assert!(added.is_none());
+    assert_eq!(h.store.messages_of(&conv_id).len(), 0);
+    assert_eq!(h.store.conversation(&conv_id).unwrap().title, "New chat");
+
+    let owned = store
+        .list_messages("record-a", &conv_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(owned.is_empty());
+}
+
+#[tokio::test]
+async fn other_users_cannot_read_or_write_messages_through_the_router() {
+    let h = harness();
+    let mut app = h.app.clone();
+    let conv_id = oid(0xa3);
+    h.store.insert_conversation(conv_record(
+        &conv_id,
+        "record-a",
+        "New chat",
+        1_700_000_000_000,
+        1_700_000_000_000,
+    ));
+    h.store.insert_message(msg_record(
+        &oid(0xb1),
+        &conv_id,
+        "user",
+        "secret",
+        vec![],
+        1_700_000_000_000,
+    ));
+
+    let (status, _, text) = send(
+        &mut app,
+        Method::GET,
+        &format!("/conversations/{conv_id}/messages"),
+        &user_headers("record-b"),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(text, CONVERSATION_NOT_FOUND);
+
+    let (status, _, text) = send(
+        &mut app,
+        Method::POST,
+        &format!("/conversations/{conv_id}/messages"),
+        &agent_headers("record-b", None),
+        br#"{"content":"injected"}"#.to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(text, CONVERSATION_NOT_FOUND);
+    assert_eq!(h.store.messages_of(&conv_id).len(), 1);
+}
+
+// ---- duplicate x-user-id headers join like Node's req.headers ------------------
+
+#[tokio::test]
+async fn duplicate_user_headers_join_like_node() {
+    let h = harness();
+    let mut app = h.app.clone();
+    let mut headers = key_headers();
+    headers.push(("x-user-id".into(), "record-a".into()));
+    headers.push(("x-user-id".into(), "record-b".into()));
+    headers.push(("content-type".into(), "application/json".into()));
+    let (status, _, _) = send(
+        &mut app,
+        Method::POST,
+        "/conversations",
+        &headers,
+        b"{}".to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (_, _, text) = send(
+        &mut app,
+        Method::GET,
+        "/conversations",
+        &user_headers("record-a, record-b"),
+        vec![],
+    )
+    .await;
+    let joined: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(joined["conversations"].as_array().unwrap().len(), 1);
+
+    let (_, _, text) = send(
+        &mut app,
+        Method::GET,
+        "/conversations",
+        &user_headers("record-a"),
+        vec![],
+    )
+    .await;
+    let first_only: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(first_only["conversations"].as_array().unwrap().len(), 0);
+}

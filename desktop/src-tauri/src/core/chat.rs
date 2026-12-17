@@ -143,14 +143,14 @@ pub trait ChatStore: Send + Sync {
         id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Option<BuildRecord>, DbError>> + Send + 'a>>;
 
-    /// Delete the user's build, returning the deleted record so the
-    /// handler answers with its canonical id. `Ok(None)` when no such
+    /// Delete the user's build in one step, returning its canonical
+    /// id so the handler answers with it. `Ok(None)` when no such
     /// build belongs to the user, and nothing is deleted.
     fn delete_build<'a>(
         &'a self,
         user: &'a str,
         id: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<BuildRecord>, DbError>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, DbError>> + Send + 'a>>;
 }
 
 // ---- MongoDB store -------------------------------------------------------------
@@ -426,22 +426,18 @@ impl ChatStore for MongoChatStore {
         &'a self,
         user: &'a str,
         id: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<BuildRecord>, DbError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, DbError>> + Send + 'a>> {
         Box::pin(async move {
             let Some(oid) = parse_object_id(id) else {
                 return Ok(None);
             };
-            let found = unavailable(
+            let result = unavailable(
                 self.db
                     .builds()
-                    .find_one(doc! { "_id": oid, "userId": user })
+                    .delete_one(doc! { "_id": oid, "userId": user })
                     .await,
             )?;
-            let Some(found) = found else {
-                return Ok(None);
-            };
-            unavailable(self.db.builds().delete_one(doc! { "_id": oid }).await)?;
-            Ok(Some(record_from_build_document(&found)))
+            Ok((result.deleted_count == 1).then(|| oid.to_hex()))
         })
     }
 }
@@ -556,7 +552,7 @@ impl ChatStore for FakeChatStore {
                 .iter()
                 .filter(|(_, conv)| conv.user_id == user)
                 .collect();
-            conversations.sort_by(|a, b| b.1.updated_at.cmp(&a.1.updated_at).then(b.0.cmp(&a.0)));
+            conversations.sort_by_key(|conv| std::cmp::Reverse(conv.1.updated_at));
             Ok(conversations
                 .into_iter()
                 .map(|(_, conv)| conv.clone())
@@ -698,7 +694,7 @@ impl ChatStore for FakeChatStore {
                 .iter()
                 .filter(|(_, build)| build.user_id == user)
                 .collect();
-            builds.sort_by(|a, b| b.1.updated_at.cmp(&a.1.updated_at).then(b.0.cmp(&a.0)));
+            builds.sort_by_key(|build| std::cmp::Reverse(build.1.updated_at));
             // The projection drops files, as the Mongo query does.
             Ok(builds
                 .into_iter()
@@ -749,7 +745,7 @@ impl ChatStore for FakeChatStore {
         &'a self,
         user: &'a str,
         id: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<Option<BuildRecord>, DbError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, DbError>> + Send + 'a>> {
         Box::pin(async move {
             self.enter()?;
             let mut inner = self.inner.lock().unwrap();
@@ -757,13 +753,13 @@ impl ChatStore for FakeChatStore {
                 .builds
                 .iter()
                 .find(|(_, build)| build.user_id == user && build.id.eq_ignore_ascii_case(id))
-                .map(|(_, build)| build.clone());
+                .map(|(_, build)| build.id.clone());
             let Some(owned) = owned else {
                 return Ok(None);
             };
             inner
                 .builds
-                .retain(|(_, build)| !build.id.eq_ignore_ascii_case(id));
+                .retain(|(_, build)| !build.id.eq_ignore_ascii_case(&owned));
             Ok(Some(owned))
         })
     }
@@ -1148,9 +1144,9 @@ async fn delete_build(
     match inner.store.delete_build(&user, &id).await {
         // RC3 answers with the deleted document's `_id` — canonical
         // lowercase hex even when the request id was uppercase.
-        Ok(Some(deleted)) => json_response(
+        Ok(Some(deleted_id)) => json_response(
             StatusCode::OK,
-            &json!({"message": "Deleted", "buildId": deleted.id}),
+            &json!({"message": "Deleted", "buildId": deleted_id}),
         ),
         Ok(None) => build_not_found(),
         Err(error) => store_failed(error),

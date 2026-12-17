@@ -357,6 +357,25 @@ fn titles_count_code_points_and_slices_count_utf16_units() {
     );
 }
 
+// Expected strings are `JSON.stringify` output from Node 22.
+#[test]
+fn js_json_string_matches_json_stringify() {
+    let cases = [
+        ("a\"b", r#""a\"b""#),
+        ("a\\b", r#""a\\b""#),
+        ("\n\r\t\u{8}\u{c}", r#""\n\r\t\b\f""#),
+        ("\u{1}\u{1f}", r#""\u0001\u001f""#),
+        ("\u{2028}\u{2029}", "\"\u{2028}\u{2029}\""),
+        ("\u{7f}", "\"\u{7f}\""),
+        ("😀", "\"😀\""),
+    ];
+    for (text, expected) in cases {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        assert_eq!(http::js_json_string(&units), expected, "{text:?}");
+    }
+    assert_eq!(http::js_json_string(&[0xD83D]), r#""\ud83d""#);
+}
+
 #[test]
 fn null_and_string_roots_fail_as_objects() {
     let issues = validate::create_conversation(Some(&Value::Null)).unwrap_err();

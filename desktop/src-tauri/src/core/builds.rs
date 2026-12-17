@@ -179,7 +179,8 @@ fn file_document(file: &FileRecord) -> Document {
 /// The BSON document Mongoose stores for a build, in stored order:
 /// `_id`, schema fields, timestamps, `__v` (Int32 0 on create).
 pub fn build_document(build: &BuildRecord) -> Document {
-    let oid = parse_object_id(&build.id).unwrap_or_default();
+    let oid = parse_object_id(&build.id)
+        .expect("build id must be a 24-hex ObjectId; new_build always sets one");
     doc! {
         "_id": oid,
         "userId": build.user_id.clone(),
@@ -377,6 +378,14 @@ mod tests {
         // The normal created JSON carries the stored form instead.
         let normal = serde_json::to_string(&build_created_json(&build)).unwrap();
         assert!(normal.contains('\u{FFFD}'), "{normal}");
+    }
+
+    #[test]
+    #[should_panic(expected = "build id")]
+    fn document_refuses_a_build_id_that_is_not_an_object_id() {
+        let mut build = sample();
+        build.id = "not-an-object-id".into();
+        build_document(&build);
     }
 
     #[test]

@@ -2399,6 +2399,36 @@ async fn builds_list_is_ordered_by_updated_at_descending() {
     assert_eq!(titles, vec!["newest", "middle", "oldest"]);
 }
 
+// ---- builds: a derived title with characters that need escaping -------------------
+
+#[tokio::test]
+async fn build_title_with_quote_backslash_newline_echoes_json_stringify() {
+    let h = harness();
+    let mut app = h.app.clone();
+    let user = "record-a";
+
+    // First 60 units: q, ", \, LF, then 56 letters. Node's
+    // JSON.stringify({title: prompt.slice(0, 60)}) gives this literal.
+    let prompt = format!("q\"\\\n{}tail", "a".repeat(60));
+    let payload = serde_json::to_vec(&json!({"prompt": prompt})).unwrap();
+    let (status, _, body) = send(
+        &mut app,
+        Method::POST,
+        "/builds",
+        &json_user_headers(user),
+        payload,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let expected = format!("\"title\":\"q\\\"\\\\\\n{}\"", "a".repeat(56));
+    assert!(body.contains(&expected), "create body: {body}");
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        parsed["build"]["title"],
+        format!("q\"\\\n{}", "a".repeat(56))
+    );
+}
+
 // ---- builds: an emoji cut by the 60-unit title slice ------------------------------
 
 #[tokio::test]
@@ -2549,7 +2579,7 @@ async fn store_build_calls_refuse_another_users_build() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(removed.id, build_id);
+    assert_eq!(removed, build_id);
     assert!(h.store.build(&build_id).is_none());
     assert!(
         store

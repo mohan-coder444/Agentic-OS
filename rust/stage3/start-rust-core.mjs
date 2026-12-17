@@ -183,20 +183,42 @@ export function childSecrets(composeEnvValues) {
   ];
 }
 
+// The strings that must never survive redaction: each secret value
+// of 8+ characters and its `encodeURIComponent` form. Short strings
+// are left alone so ordinary words are never mangled.
+function secretNeedles(secrets) {
+  const needles = [];
+  for (const secret of secrets) {
+    if (typeof secret !== "string" || secret.length < 8) continue;
+    needles.push(secret);
+    const encoded = encodeURIComponent(secret);
+    if (encoded !== secret) needles.push(encoded);
+  }
+  return needles;
+}
+
+// How much trailing text must be held back wherever a cut could
+// otherwise slice through a secret: at least the longest needle
+// (exact or encoded), and never less than 64 characters.
+function holdbackLength(secrets) {
+  let longest = 64;
+  for (const needle of secretNeedles(secrets)) {
+    longest = Math.max(longest, needle.length);
+  }
+  return longest;
+}
+
 // Redacts before anything a child writes is forwarded or embedded in
 // an error: every MongoDB URI token up to the next whitespace (so
 // multi-host lists and passwords containing `,`/`'`/`"` go entirely),
-// and every secret value of 8+ characters in both its exact and its
-// `encodeURIComponent` form. Short strings are left alone so ordinary
-// words are never mangled.
+// and every secret needle, longest first across exact and encoded
+// forms alike, so a shorter secret that is a substring of a longer
+// one cannot leave the longer one's residue behind.
 export function redactSecrets(text, secrets = []) {
   let out = String(text).replace(/mongodb(?:\+srv)?:\/\/\S+/gi, "mongodb://[redacted]");
-  for (const secret of secrets) {
-    if (typeof secret === "string" && secret.length >= 8) {
-      out = out.split(secret).join("[redacted]");
-      const encoded = encodeURIComponent(secret);
-      if (encoded !== secret) out = out.split(encoded).join("[redacted]");
-    }
+  const needles = secretNeedles(secrets).sort((a, b) => b.length - a.length);
+  for (const needle of needles) {
+    out = out.split(needle).join("[redacted]");
   }
   return out;
 }
@@ -323,15 +345,29 @@ async function waitForRedis() {
 // complete lines are redacted and forwarded, the trailing partial
 // line stays buffered (so a secret split across chunks is never
 // forwarded in pieces) and is flushed, redacted, when the child
-// exits. Any tail embedded in an error is redacted on the full
-// accumulated text.
+// exits. The partial line is capped: past 8192 characters the whole
+// buffer is redacted and all but a holdback tail (at least the
+// longest secret needle) is forwarded, so the work per chunk stays
+// bounded and no secret can be cut at a flush point. Any tail
+// embedded in an error is cut from already-redacted text.
+const PARTIAL_LINE_CAP = 8192;
+const ERROR_TAIL_LENGTH = 500;
+
 export function startBinary(label, exePath, args, options = {}) {
   const { env, secrets = [], timeoutMs = READY_BUDGET_MS } = options;
   const child = spawn(exePath, args, { stdio: ["pipe", "pipe", "pipe"], env });
+  const holdback = holdbackLength(secrets);
+  const tailWindow = ERROR_TAIL_LENGTH + holdback;
   let stdout = "";
-  let stderrTail = "";
+  let tailRaw = "";
   let pendingLine = "";
   let settled = false;
+  // The error tail: redact the accumulated text first, then cut the
+  // last 500 characters of the REDACTED text. Cutting first could
+  // slice a secret into a fragment redaction no longer recognises;
+  // the raw window kept is 500 + holdback, so any needle crossing
+  // the cut is still whole when redaction runs.
+  const errorTail = () => redactSecrets(tailRaw, secrets).slice(-ERROR_TAIL_LENGTH).trim();
   const ready = new Promise((resolvePromise, rejectPromise) => {
     const fail = (message) => {
       if (settled) return;
@@ -341,8 +377,9 @@ export function startBinary(label, exePath, args, options = {}) {
     };
     const timer = setTimeout(() => {
       child.kill();
+      const tail = errorTail();
       fail(
-        `${label} did not print ready within ${timeoutMs / 1000} s${stderrTail ? `: ${stderrTail.trim()}` : ""}`,
+        `${label} did not print ready within ${timeoutMs / 1000} s${tail ? `: ${tail}` : ""}`,
       );
     }, timeoutMs);
     child.stdout.setEncoding("utf8");
@@ -360,15 +397,32 @@ export function startBinary(label, exePath, args, options = {}) {
       pendingLine = "";
       process.stderr.write(redactSecrets(line, secrets));
     };
+    // Past the cap, redact the whole held partial line and forward
+    // everything except a holdback tail of the redacted text. Any
+    // needle fully inside the buffer is already replaced; any needle
+    // still crossing into future chunks starts within the retained
+    // tail, so no fragment of it is forwarded.
+    const flushOverflow = () => {
+      const hold = Math.min(holdback, PARTIAL_LINE_CAP);
+      const redacted = redactSecrets(pendingLine, secrets);
+      if (redacted.length <= hold) return;
+      const cut = redacted.length - hold;
+      process.stderr.write(redacted.slice(0, cut));
+      pendingLine = redacted.slice(cut);
+    };
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk) => {
-      stderrTail = (stderrTail + chunk).slice(-500);
-      pendingLine += chunk;
-      const lines = pendingLine.split("\n");
-      pendingLine = lines.pop();
-      for (const line of lines) {
+      tailRaw = (tailRaw + chunk).slice(-tailWindow);
+      // Split only the new text for newlines; the held partial line
+      // is prepended only when a line actually completes.
+      const segments = chunk.split("\n");
+      for (let i = 0; i < segments.length - 1; i++) {
+        const line = pendingLine + segments[i];
+        pendingLine = "";
         process.stderr.write(redactSecrets(line + "\n", secrets));
       }
+      pendingLine += segments[segments.length - 1];
+      if (pendingLine.length > PARTIAL_LINE_CAP) flushOverflow();
     });
     child.on("error", (error) => {
       flushPendingLine();
@@ -376,7 +430,8 @@ export function startBinary(label, exePath, args, options = {}) {
     });
     child.on("exit", (code) => {
       flushPendingLine();
-      fail(`${label} exited with ${code} before ready${stderrTail ? `: ${stderrTail.trim()}` : ""}`);
+      const tail = errorTail();
+      fail(`${label} exited with ${code} before ready${tail ? `: ${tail}` : ""}`);
     });
     child.on("close", () => {
       flushPendingLine();

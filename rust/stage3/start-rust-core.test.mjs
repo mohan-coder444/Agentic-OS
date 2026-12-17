@@ -444,3 +444,95 @@ test("the production child secret list matches exactly what each child is entrus
     assert.ok(!Object.values(gatewayEnv).includes(secret), `gateway env leaked ${secret.slice(0, 12)}...`);
   }
 });
+
+test("overlapping secrets redact longest first, exact and encoded forms alike", () => {
+  const short = "SECRETVALUE-123";
+  const long = "SECRETVALUE-1234567";
+  // Short-first would leave "[redacted]4567" behind; longest-first
+  // removes the whole value.
+  assert.equal(redactSecrets(`x ${long} y`, [short, long]), "x [redacted] y");
+  assert.equal(redactSecrets(`x ${long} y`, [long, short]), "x [redacted] y");
+  assert.equal(redactSecrets(`x ${short} y`, [short, long]), "x [redacted] y");
+  const spaced = "SECRET VALUE-1234567";
+  assert.equal(
+    redactSecrets(`x ${encodeURIComponent(spaced)} y`, ["SECRET V", spaced]),
+    "x [redacted] y",
+  );
+});
+
+test("a 100 KB single line is forwarded in bounded pieces and a secret split at the cap never leaks", async () => {
+  const secret = SYNTHETIC_SECRET;
+  const script = [
+    `for (let i = 0; i < 100; i++) process.stderr.write("a".repeat(1000));`,
+    `process.stderr.write(${JSON.stringify(secret.slice(0, 9))});`,
+    `setTimeout(() => {`,
+    `  process.stderr.write(${JSON.stringify(secret.slice(9) + "\n")});`,
+    `  process.exit(3);`,
+    `}, 400);`,
+  ].join("\n");
+  const captured = captureStderr();
+  let error;
+  const started = Date.now();
+  try {
+    const { ready } = startBinary("fake-huge-line", process.execPath, ["-e", script], {
+      timeoutMs: 10000,
+      secrets: [secret],
+    });
+    // Mid-run, while the child still holds its one huge line open
+    // (first secret half written, newline 400 ms away), a bounded
+    // buffer has already forwarded a prefix. The old unbounded
+    // whole-line buffer forwards nothing until the newline arrives.
+    await new Promise((r) => setTimeout(r, 200));
+    const midRun = captured.text();
+    assert.ok(midRun.length > 0, "over-cap output must be forwarded before the line ends");
+    assert.ok(midRun.includes("aaaa"), "the forwarded prefix must carry the line's data");
+    await assert.rejects(ready, (e) => {
+      error = e;
+      return true;
+    });
+  } finally {
+    captured.restore();
+  }
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 2000, `bounded handling must stay fast, took ${elapsed} ms`);
+  const forwarded = captured.text();
+  assert.ok(forwarded.length > 90000, `the line's data must still be forwarded, got ${forwarded.length} chars`);
+  assert.ok(!forwarded.includes(secret), "the secret leaked");
+  assert.ok(!error.message.includes(secret), "the secret leaked into the error");
+  for (let i = 0; i + 5 <= secret.length; i++) {
+    const fragment = secret.slice(i, i + 5);
+    assert.ok(!forwarded.includes(fragment), `secret fragment ${JSON.stringify(fragment)} was forwarded`);
+    assert.ok(!error.message.includes(fragment), `secret fragment ${JSON.stringify(fragment)} reached the error`);
+  }
+  assert.ok(forwarded.includes("[redacted]"), "the final partial text must be forwarded redacted");
+});
+
+test("the error tail is cut from redacted text, so a secret straddling the 500-char boundary cannot leak", async () => {
+  const secret = SYNTHETIC_SECRET;
+  // 300 padding chars, the secret, then 480 more: the last-500 cut of
+  // the RAW text lands inside the secret, leaving a >4-char fragment
+  // that per-chunk redaction cannot recognise. Redacting the
+  // accumulated text first, then cutting, removes it whole.
+  const script =
+    `process.stderr.write("x".repeat(300) + ${JSON.stringify(secret)} + "y".repeat(480) + "\\n");` +
+    `process.exit(3);`;
+  const captured = captureStderr();
+  let error;
+  try {
+    const { ready } = startBinary("fake-tail", process.execPath, ["-e", script], {
+      timeoutMs: 5000,
+      secrets: [secret],
+    });
+    await assert.rejects(ready, (e) => {
+      error = e;
+      return true;
+    });
+  } finally {
+    captured.restore();
+  }
+  assert.ok(error.message.includes("[redacted]"), `expected the redacted marker in the tail: ${error.message}`);
+  for (let i = 0; i + 5 <= secret.length; i++) {
+    const fragment = secret.slice(i, i + 5);
+    assert.ok(!error.message.includes(fragment), `secret fragment ${JSON.stringify(fragment)} reached the error: ${error.message}`);
+  }
+});

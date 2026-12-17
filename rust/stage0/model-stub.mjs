@@ -1,6 +1,6 @@
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
-import { pathToFileURL } from "node:url";
+import { isMainScript } from "../stage3/is-main.mjs";
 
 const MODELS = ["qwen2.5-coder:3b", "nomic-embed-text:latest"];
 const EMBEDDING_SIZE = 768;
@@ -86,7 +86,7 @@ export async function createModelStub({ port }) {
   };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isMainScript(import.meta.url)) {
   const flag = process.argv.indexOf("--port");
   const port = flag === -1 ? 18434 : Number(process.argv[flag + 1]);
   const stub = await createModelStub({ port });

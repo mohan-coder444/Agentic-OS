@@ -5,8 +5,7 @@
 // in order of first appearance across the whole dump; createdAt/updatedAt
 // become "<date>". Only the dump goes to stdout; no URI or secret is printed.
 import dns from "node:dns/promises";
-import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { isMainScript } from "../stage3/is-main.mjs";
 import { TEST_DB, assertTestDb, recordEnv } from "./record-env.mjs";
 import { loadMongoose, testRoot } from "./sessions.mjs";
 
@@ -127,7 +126,7 @@ async function main() {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMainScript(import.meta.url)) {
   main().catch((error) => {
     process.stderr.write(`[dump-test-db] failed: ${error.message}\n`);
     process.exit(1);

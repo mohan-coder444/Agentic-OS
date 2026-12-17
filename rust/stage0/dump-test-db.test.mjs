@@ -1,5 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { dumpLines, seedListUri } from "./dump-test-db.mjs";
 import { loadMongoose } from "./sessions.mjs";
 
@@ -93,4 +98,43 @@ test("an SRV target outside the parent domain is rejected without naming the URI
 
 test("an empty database dumps nothing", () => {
   assert.deepEqual(dumpLines({}), []);
+});
+
+// Regression (Task 7d): through a directory junction the old string-compare
+// entry-point check was false, main() never ran, and the script exited 0 in
+// silence — that is how the 25 Stage 3 extras were recorded with 3-byte
+// `db` effects. The script must run main() through a junction: with an
+// invalid MONGO_URI in a fake NEXUS_TEST_ROOT it fails fast, prints its own
+// message to stderr and exits non-zero. No database is touched.
+test("invoked through a directory junction, main runs and fails loudly on a bad MONGO_URI", (t) => {
+  const stage0Dir = dirname(fileURLToPath(import.meta.url));
+  const tmp = mkdtempSync(join(tmpdir(), "dump-junction-"));
+  const linkDir = join(tmp, "link-stage0");
+  try {
+    try {
+      symlinkSync(stage0Dir, linkDir, "junction");
+    } catch (error) {
+      if (["EPERM", "EACCES", "ENOTSUP"].includes(error?.code)) {
+        return t.skip(`junctions not permitted: ${error.code}`);
+      }
+      throw error;
+    }
+    const fakeRoot = join(tmp, "fake-root");
+    const authDir = join(fakeRoot, "backend", "services", "auth");
+    mkdirSync(authDir, { recursive: true });
+    writeFileSync(join(authDir, ".env"), "MONGO_URI=not-a-mongo-uri\n");
+    const viaJunction = join(linkDir, "dump-test-db.mjs");
+    const result = spawnSync(process.execPath, [viaJunction], {
+      encoding: "utf8",
+      timeout: 30_000,
+      env: { ...process.env, NEXUS_TEST_ROOT: fakeRoot },
+    });
+    assert.notEqual(result.status, 0, `expected non-zero exit, got ${result.status} (silent no-op?)`);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /\[dump-test-db\] failed: .*MongoDB URI/);
+  } finally {
+    // Remove the junction itself first; never recurse through it.
+    try { rmdirSync(linkDir); } catch { /* already gone or skipped */ }
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

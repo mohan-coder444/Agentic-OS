@@ -5,8 +5,10 @@
 // Tokens are HS256-signed here with synthetic secrets only.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,6 +18,11 @@ use axum::http::{HeaderValue, Uri};
 use axum::response::Response;
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
+use nexus_desktop::core::Db;
+use nexus_desktop::core::auth::{AuthState, InMemoryUserStore, UserStore, auth_router};
+use nexus_desktop::core::chat::{ChatState, ChatStore, FakeChatStore, chat_router};
+use nexus_desktop::core::firebase::{IdTokenVerifier, VerifiedToken, VerifyError};
+use nexus_desktop::gateway::session::RedisClient;
 use nexus_desktop::gateway::{
     Gateway, GatewayConfig, RedisTarget, Secret, Upstreams, serve_gateway,
 };
@@ -75,7 +82,10 @@ impl Resp {
     }
 }
 
-async fn read_response(mut reader: BufReader<TcpStream>, method: &str) -> Resp {
+async fn read_response<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: BufReader<R>,
+    method: &str,
+) -> Resp {
     let mut status_line = String::new();
     reader
         .read_line(&mut status_line)
@@ -2077,5 +2087,368 @@ async fn slow_upstream_headers_are_not_timed_out_by_the_gateway() {
         started.elapsed() >= Duration::from_millis(1100),
         "the gateway waited for the slow headers"
     );
+    server.shutdown().await;
+}
+
+// ---- oversized bodies: gateway -> real chat/auth over real sockets --------
+// Recorded case 216 streams a real 5,242,881-byte body to POST /chat/builds
+// through the gateway and expects 413 on an open connection. The client
+// below writes the body from a spawned task while reading the response on
+// the split read half, like a real HTTP client: a sequential write-then-read
+// would deadlock against an early upstream answer.
+
+const BODY_413: &str =
+    r#"{"message":"Request body is too large","code":"PAYLOAD_TOO_LARGE","retryable":false}"#;
+
+struct RejectingVerifier;
+
+impl IdTokenVerifier for RejectingVerifier {
+    fn verify<'a>(
+        &'a self,
+        _id_token: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<VerifiedToken, VerifyError>> + Send + 'a>> {
+        Box::pin(async move { Err(VerifyError::Rejected) })
+    }
+}
+
+async fn serve_on_loopback(app: Router) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind real service");
+    let addr = listener.local_addr().expect("real service addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    addr
+}
+
+async fn start_real_chat() -> SocketAddr {
+    let store = Arc::new(FakeChatStore::new());
+    let app = chat_router(ChatState {
+        store: store as Arc<dyn ChatStore>,
+        service_key: Secret::new(SERVICE_KEY),
+    });
+    serve_on_loopback(app).await
+}
+
+async fn start_real_auth(redis_port: u16) -> SocketAddr {
+    let db = Db::connect(&Secret::new("mongodb://127.0.0.1:27017/test"), false)
+        .await
+        .expect("lazy db handle");
+    let users = Arc::new(InMemoryUserStore::new());
+    let state = AuthState::new(
+        db,
+        users as Arc<dyn UserStore>,
+        RedisClient::new(RedisTarget {
+            host: "127.0.0.1".into(),
+            port: redis_port,
+            password: None,
+        }),
+        Secret::new("test-auth-jwt-secret"),
+        Secret::new(SERVICE_KEY),
+        Arc::new(RejectingVerifier),
+        "test-project".to_string(),
+    );
+    serve_on_loopback(auth_router(state)).await
+}
+
+async fn real_gateway() -> (Server, SocketAddr) {
+    let redis = start_redis(RedisMode::Map(session_map(&[(
+        "session:sid-1",
+        r#"{"userId":"user-1"}"#,
+    )])))
+    .await;
+    let chat_addr = start_real_chat().await;
+    let auth_addr = start_real_auth(redis.port()).await;
+    let (agent_addr, _g) = start_stub(200, vec![], b"g".to_vec()).await;
+    let (cook_addr, _c) = start_stub(200, vec![], b"c".to_vec()).await;
+    let cfg = GatewayConfig {
+        jwt_secret: Secret::new(JWT_SECRET),
+        redis: RedisTarget {
+            host: "127.0.0.1".into(),
+            port: redis.port(),
+            password: Some(Secret::new(REDIS_PASSWORD)),
+        },
+        service_key: Secret::new(SERVICE_KEY),
+        upstreams: Upstreams {
+            auth: uri_for(auth_addr),
+            chat: uri_for(chat_addr),
+            agent: uri_for(agent_addr),
+            cookbook: uri_for(cook_addr),
+        },
+        allowed_origins: vec!["http://localhost:5173".into()],
+    };
+    let gateway = Gateway::new();
+    gateway.configure(cfg);
+    let server = serve_gateway(gateway, 0).await.expect("serve real gateway");
+    let addr = SocketAddr::from(([127, 0, 0, 1], server.port()));
+    (server, addr)
+}
+
+async fn call_streaming_cl(
+    addr: SocketAddr,
+    method: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+) -> Resp {
+    tokio::time::timeout(Duration::from_secs(30), async move {
+        let stream = TcpStream::connect(addr).await.expect("connect to gateway");
+        let (read_half, mut write_half) = stream.into_split();
+        let mut head = format!("{method} {target} HTTP/1.1\r\nhost: {addr}\r\n");
+        for (name, value) in headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str(&format!("content-length: {}\r\n\r\n", body.len()));
+        let writer = tokio::spawn(async move {
+            let _ = write_half.write_all(head.as_bytes()).await;
+            let _ = write_half.write_all(&body).await;
+            // Keep the write half open until the response has been read,
+            // like a real HTTP client: half-closing sends a FIN the server
+            // may treat as a disconnect before answering.
+            std::future::pending::<()>().await;
+        });
+        let resp = read_response(BufReader::new(read_half), method).await;
+        writer.abort();
+        resp
+    })
+    .await
+    .expect("gateway answered in time")
+}
+
+async fn call_streaming_chunked(
+    addr: SocketAddr,
+    method: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+) -> Resp {
+    tokio::time::timeout(Duration::from_secs(30), async move {
+        let stream = TcpStream::connect(addr).await.expect("connect to gateway");
+        let (read_half, mut write_half) = stream.into_split();
+        let mut head =
+            format!("{method} {target} HTTP/1.1\r\nhost: {addr}\r\ntransfer-encoding: chunked\r\n");
+        for (name, value) in headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        let writer = tokio::spawn(async move {
+            let _ = write_half.write_all(head.as_bytes()).await;
+            for chunk in body.chunks(64 * 1024) {
+                if write_half
+                    .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+                if write_half.write_all(chunk).await.is_err() {
+                    return;
+                }
+                if write_half.write_all(b"\r\n").await.is_err() {
+                    return;
+                }
+            }
+            let _ = write_half.write_all(b"0\r\n\r\n").await;
+            std::future::pending::<()>().await;
+        });
+        let resp = read_response(BufReader::new(read_half), method).await;
+        writer.abort();
+        resp
+    })
+    .await
+    .expect("gateway answered in time")
+}
+
+fn chat_oversized_body() -> Vec<u8> {
+    let mut body = br#"{"prompt":""#.to_vec();
+    body.resize(5_242_881 - 2, b'x');
+    body.extend_from_slice(br#""}"#);
+    assert_eq!(body.len(), 5_242_881);
+    body
+}
+
+fn auth_oversized_body() -> Vec<u8> {
+    let mut body = br#"{"idToken":""#.to_vec();
+    body.resize(64 * 1024 + 1 - 2, b'x');
+    body.extend_from_slice(br#""}"#);
+    assert_eq!(body.len(), 64 * 1024 + 1);
+    body
+}
+
+#[tokio::test]
+async fn oversized_chat_body_content_length_answers_413_through_gateway() {
+    let (server, addr) = real_gateway().await;
+    let ck = cookie(&valid_token());
+    let resp = call_streaming_cl(
+        addr,
+        "POST",
+        "/chat/builds",
+        &[
+            ("cookie", ck.as_str()),
+            ("content-type", "application/json"),
+        ],
+        chat_oversized_body(),
+    )
+    .await;
+    assert_eq!(resp.status, 413, "body: {}", resp.text());
+    assert_eq!(resp.text(), BODY_413);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn oversized_chat_body_chunked_answers_413_through_gateway() {
+    let (server, addr) = real_gateway().await;
+    let ck = cookie(&valid_token());
+    let resp = call_streaming_chunked(
+        addr,
+        "POST",
+        "/chat/builds",
+        &[
+            ("cookie", ck.as_str()),
+            ("content-type", "application/json"),
+        ],
+        chat_oversized_body(),
+    )
+    .await;
+    assert_eq!(resp.status, 413, "body: {}", resp.text());
+    assert_eq!(resp.text(), BODY_413);
+    // A chunked body well past the limit takes the counted-overflow path:
+    // the remainder past the limit is drained before the 413 is answered.
+    let mut big = br#"{"prompt":""#.to_vec();
+    big.resize(11 * 1024 * 1024 - 2, b'x');
+    big.extend_from_slice(br#""}"#);
+    let resp = call_streaming_chunked(
+        addr,
+        "POST",
+        "/chat/builds",
+        &[
+            ("cookie", ck.as_str()),
+            ("content-type", "application/json"),
+        ],
+        big,
+    )
+    .await;
+    assert_eq!(resp.status, 413, "11 MiB chunked body: {}", resp.text());
+    assert_eq!(resp.text(), BODY_413);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn oversized_auth_body_answers_413_through_gateway() {
+    let (server, addr) = real_gateway().await;
+    let resp = call_streaming_cl(
+        addr,
+        "POST",
+        "/auth/google",
+        &[("content-type", "application/json")],
+        auth_oversized_body(),
+    )
+    .await;
+    assert_eq!(resp.status, 413, "content-length body: {}", resp.text());
+    assert_eq!(resp.text(), BODY_413);
+    let resp = call_streaming_chunked(
+        addr,
+        "POST",
+        "/auth/google",
+        &[("content-type", "application/json")],
+        auth_oversized_body(),
+    )
+    .await;
+    assert_eq!(resp.status, 413, "chunked body: {}", resp.text());
+    assert_eq!(resp.text(), BODY_413);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn unkeyed_oversized_chat_body_is_refused_before_the_body_is_read() {
+    let chat_addr = start_real_chat().await;
+    let stream = TcpStream::connect(chat_addr).await.expect("connect chat");
+    let (read_half, mut write_half) = stream.into_split();
+    let head = format!(
+        "POST /chat/builds HTTP/1.1\r\nhost: {chat_addr}\r\ncontent-type: application/json\r\ncontent-length: 2000000000\r\n\r\n"
+    );
+    write_half
+        .write_all(head.as_bytes())
+        .await
+        .expect("send head");
+    let resp = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_response(BufReader::new(read_half), "POST"),
+    )
+    .await
+    .expect("refused without waiting for the body");
+    assert_eq!(resp.status, 403, "body: {}", resp.text());
+}
+
+#[tokio::test]
+async fn chat_body_at_exactly_the_limit_is_not_too_large() {
+    let (server, addr) = real_gateway().await;
+    let ck = cookie(&valid_token());
+    let limit = 5 * 1024 * 1024;
+    let mut body = br#"{"prompt":""#.to_vec();
+    body.resize(limit - 2, b'x');
+    body.extend_from_slice(br#""}"#);
+    assert_eq!(body.len(), limit);
+    let resp = call_streaming_cl(
+        addr,
+        "POST",
+        "/chat/builds",
+        &[
+            ("cookie", ck.as_str()),
+            ("content-type", "application/json"),
+        ],
+        body,
+    )
+    .await;
+    assert_ne!(resp.status, 413, "body: {}", resp.text());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn auth_body_at_exactly_the_limit_is_not_too_large() {
+    let (server, addr) = real_gateway().await;
+    let mut body = br#"{"idToken":""#.to_vec();
+    body.resize(64 * 1024 - 2, b'x');
+    body.extend_from_slice(br#""}"#);
+    assert_eq!(body.len(), 64 * 1024);
+    let resp = call_streaming_cl(
+        addr,
+        "POST",
+        "/auth/google",
+        &[("content-type", "application/json")],
+        body,
+    )
+    .await;
+    assert_ne!(resp.status, 413, "body: {}", resp.text());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn absurd_declared_length_answers_413_quickly() {
+    let (server, addr) = real_gateway().await;
+    let ck = cookie(&valid_token());
+    let started = Instant::now();
+    let stream = TcpStream::connect(addr).await.expect("connect gateway");
+    let (read_half, mut write_half) = stream.into_split();
+    let head = format!(
+        "POST /chat/builds HTTP/1.1\r\nhost: {addr}\r\ncookie: {ck}\r\ncontent-type: application/json\r\ncontent-length: 2000000000\r\n\r\n"
+    );
+    write_half
+        .write_all(head.as_bytes())
+        .await
+        .expect("send head");
+    write_half
+        .write_all(&[b'{'; 1024])
+        .await
+        .expect("send short body");
+    let resp = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_response(BufReader::new(read_half), "POST"),
+    )
+    .await
+    .expect("answered in time");
+    assert_eq!(resp.status, 413, "body: {}", resp.text());
+    assert!(started.elapsed() < Duration::from_secs(2));
     server.shutdown().await;
 }

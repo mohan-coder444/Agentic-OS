@@ -3,9 +3,12 @@
 // Express's `res.json`, and the UTF-16 helpers that match JavaScript
 // string lengths for derived titles.
 
-use axum::body::{Body, to_bytes};
+use std::time::{Duration, Instant};
+
+use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
+use futures_util::StreamExt;
 use serde_json::{Map, Value};
 
 use super::errors;
@@ -13,6 +16,51 @@ use crate::gateway::errors::etag;
 
 pub const AUTH_JSON_LIMIT: usize = 64 * 1024;
 pub const CHAT_JSON_LIMIT: usize = 5 * 1024 * 1024;
+
+/// Past this many bytes over the limit, a body is refused at once: a
+/// declared length this large is never a real client, and draining it
+/// would hold the connection open for no purpose.
+const OVERSIZE_HARD_EXTRA: usize = 16 * 1024 * 1024;
+
+/// How an oversize body is drained before its 413 is answered. Express's
+/// body-parser consumes the oversize body on an open connection; answering
+/// with megabytes unread makes hyper close the socket with data in flight,
+/// the gateway's body write fails on the reset, and it answers a generic
+/// 504 instead of this 413.
+#[derive(Clone, Copy)]
+struct DrainPolicy {
+    /// Longest wait for the next frame before the drain gives up.
+    idle: Duration,
+    /// Longest the whole drain may take.
+    total: Duration,
+}
+
+const OVERSIZE_DRAIN: DrainPolicy = DrainPolicy {
+    idle: Duration::from_secs(5),
+    total: Duration::from_secs(10),
+};
+
+/// Reads and drops frames until `cap` bytes were seen, the body ends, the
+/// stream errors, or the policy's idle or total time runs out. `seen`
+/// counts bytes already read by the caller.
+async fn discard_oversize<S, E>(stream: &mut S, mut seen: usize, cap: usize, policy: DrainPolicy)
+where
+    S: StreamExt<Item = Result<Bytes, E>> + Unpin,
+{
+    let deadline = Instant::now() + policy.total;
+    while seen < cap {
+        let wait = policy
+            .idle
+            .min(deadline.saturating_duration_since(Instant::now()));
+        if wait.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(wait, stream.next()).await {
+            Ok(Some(Ok(frame))) => seen = seen.saturating_add(frame.len()),
+            Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
+        }
+    }
+}
 
 pub fn json_response(status: StatusCode, value: &Value) -> Response {
     let body = serde_json::to_vec(value).expect("json value serializes");
@@ -51,6 +99,15 @@ pub async fn read_body(
     limit: usize,
     headers: &HeaderMap,
 ) -> Result<Option<Value>, Response> {
+    read_body_with(body, limit, headers, OVERSIZE_DRAIN).await
+}
+
+async fn read_body_with(
+    body: Body,
+    limit: usize,
+    headers: &HeaderMap,
+    drain: DrainPolicy,
+) -> Result<Option<Value>, Response> {
     let media = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -77,12 +134,25 @@ pub async fn read_body(
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<usize>().ok());
-    if declared.is_some_and(|len| len > limit) {
+    let hard_cap = limit.saturating_add(OVERSIZE_HARD_EXTRA);
+    let mut stream = body.into_data_stream();
+    if let Some(len) = declared.filter(|len| *len > limit) {
+        if len > hard_cap {
+            return Err(errors::payload_too_large());
+        }
+        discard_oversize(&mut stream, 0, hard_cap, drain).await;
         return Err(errors::payload_too_large());
     }
-    let bytes = to_bytes(body, limit)
-        .await
-        .map_err(|_| errors::payload_too_large())?;
+    let mut bytes = Vec::new();
+    while let Some(frame) = stream.next().await {
+        let frame = frame.map_err(|_| errors::payload_too_large())?;
+        if frame.len() > limit - bytes.len() {
+            let seen = bytes.len().saturating_add(frame.len());
+            discard_oversize(&mut stream, seen, hard_cap, drain).await;
+            return Err(errors::payload_too_large());
+        }
+        bytes.extend_from_slice(&frame);
+    }
     if bytes.is_empty() {
         return Ok(Some(Value::Object(Map::new())));
     }
@@ -166,4 +236,84 @@ pub fn js_json_string(units: &[u16]) -> String {
     }
     out.push('"');
     out
+}
+
+#[cfg(test)]
+mod oversize_tests {
+    use super::*;
+    use axum::http::HeaderValue;
+    use std::convert::Infallible;
+
+    const FAST: DrainPolicy = DrainPolicy {
+        idle: Duration::from_millis(300),
+        total: Duration::from_millis(1500),
+    };
+
+    fn json_headers(declared: Option<usize>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        if let Some(len) = declared {
+            headers.insert(
+                header::CONTENT_LENGTH,
+                HeaderValue::try_from(len.to_string()).expect("length header"),
+            );
+        }
+        headers
+    }
+
+    fn stalled_body(first: usize) -> Body {
+        let frames =
+            futures_util::stream::iter(vec![Ok::<_, Infallible>(Bytes::from(vec![b'x'; first]))]);
+        Body::from_stream(frames.chain(futures_util::stream::pending()))
+    }
+
+    #[tokio::test]
+    async fn hard_cap_refuses_at_once_without_reading() {
+        let limit = 64;
+        let declared = limit + OVERSIZE_HARD_EXTRA + 1;
+        let started = Instant::now();
+        let refused = read_body_with(
+            stalled_body(8),
+            limit,
+            &json_headers(Some(declared)),
+            OVERSIZE_DRAIN,
+        )
+        .await;
+        assert!(refused.is_err());
+        assert!(started.elapsed() < Duration::from_millis(200));
+    }
+
+    #[tokio::test]
+    async fn stalled_drain_gives_up_after_the_idle_wait() {
+        let started = Instant::now();
+        let refused =
+            read_body_with(stalled_body(1024), 64, &json_headers(Some(5_242_881)), FAST).await;
+        assert!(refused.is_err());
+        let took = started.elapsed();
+        assert!(took >= FAST.idle, "gave up before the idle wait: {took:?}");
+        assert!(took < FAST.total, "idle wait exceeded the total: {took:?}");
+    }
+
+    #[tokio::test]
+    async fn steady_drain_is_cut_off_at_the_total_deadline() {
+        let trickle = futures_util::stream::unfold((), |()| async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Some((Ok::<_, Infallible>(Bytes::from_static(b"xxxx")), ()))
+        });
+        let started = Instant::now();
+        let refused = read_body_with(
+            Body::from_stream(trickle),
+            64,
+            &json_headers(Some(5_242_881)),
+            FAST,
+        )
+        .await;
+        assert!(refused.is_err());
+        let took = started.elapsed();
+        assert!(took >= FAST.total, "stopped before the total: {took:?}");
+        assert!(took < FAST.total + Duration::from_millis(500), "{took:?}");
+    }
 }

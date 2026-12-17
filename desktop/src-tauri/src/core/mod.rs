@@ -1,11 +1,14 @@
 // The Rust core's shared services: auth and chat in-process (Stage 3),
 // behind the Stage 2 gateway. `db` is the one MongoDB client both use.
 
+pub mod auth;
 pub mod cookies;
 pub mod db;
 pub mod errors;
+pub mod firebase;
 pub mod http;
 pub mod key;
+pub mod sessions;
 pub mod validate;
 
 pub use db::{

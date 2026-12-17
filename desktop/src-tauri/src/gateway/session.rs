@@ -273,6 +273,63 @@ impl RedisClient {
         }
     }
 
+    /// `SET <key> <value> EX <seconds>` (Stage 3 sessions). Same writer,
+    /// timeouts and connection-drop-on-failure as `get_session`: every
+    /// argument is sent as a length-prefixed bulk string, so CR/LF bytes
+    /// inside a key or value are data, never a second command.
+    pub async fn set_ex(&self, key: &str, value: &str, seconds: u64) -> Result<(), RedisError> {
+        let ttl = seconds.to_string();
+        match tokio::time::timeout(COMMAND_ENVELOPE, self.set_inner(key, value, &ttl)).await {
+            Ok(result) => result,
+            Err(_elapsed) => {
+                *self.conn.lock().await = None;
+                Err(RedisError)
+            }
+        }
+    }
+
+    /// `DEL <key>`. `Ok(())` whether or not the key existed (an integer
+    /// reply counts as success, as ioredis resolving `0` does in RC3).
+    pub async fn del(&self, key: &str) -> Result<(), RedisError> {
+        match tokio::time::timeout(COMMAND_ENVELOPE, self.del_inner(key)).await {
+            Ok(result) => result,
+            Err(_elapsed) => {
+                *self.conn.lock().await = None;
+                Err(RedisError)
+            }
+        }
+    }
+
+    async fn set_inner(&self, key: &str, value: &str, ttl: &str) -> Result<(), RedisError> {
+        let mut guard = self.conn.lock().await;
+        if guard.is_none() {
+            *guard = Some(self.connect().await?);
+        }
+        let conn = guard.as_mut().expect("just connected");
+        match conn_command(conn, &["SET", key, value, "EX", ttl]).await {
+            Ok(Resp::Simple) => Ok(()),
+            Ok(Resp::Bulk(_) | Resp::Int) | Err(()) => {
+                *guard = None;
+                Err(RedisError)
+            }
+        }
+    }
+
+    async fn del_inner(&self, key: &str) -> Result<(), RedisError> {
+        let mut guard = self.conn.lock().await;
+        if guard.is_none() {
+            *guard = Some(self.connect().await?);
+        }
+        let conn = guard.as_mut().expect("just connected");
+        match conn_command(conn, &["DEL", key]).await {
+            Ok(Resp::Int) => Ok(()),
+            Ok(Resp::Simple | Resp::Bulk(_)) | Err(()) => {
+                *guard = None;
+                Err(RedisError)
+            }
+        }
+    }
+
     async fn connect(&self) -> Result<Conn, RedisError> {
         let stream = tokio::time::timeout(
             CONNECT_TIMEOUT,

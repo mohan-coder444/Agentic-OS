@@ -10,6 +10,7 @@
 // source, so neither `Display` nor `Debug` can leak credentials.
 
 use std::fmt;
+use std::future::Future;
 use std::time::Duration;
 
 use bson::{Bson, Document, doc};
@@ -30,9 +31,11 @@ const INDEXED_COLLECTIONS: [&str; 4] = ["users", "conversations", "messages", "b
 /// The database named by a MongoDB URI: the path segment after the
 /// authority, or `"test"` (Mongoose's default) when there is none.
 pub fn database_name(uri: &str) -> String {
-    let after_scheme = uri.split_once("://").map_or(uri, |(_, rest)| rest);
-    let path = after_scheme.split_once('/').map_or("", |(_, rest)| rest);
-    let name = path.split('?').next().unwrap_or("");
+    let without_query = uri.split_once('?').map_or(uri, |(before, _)| before);
+    let after_scheme = without_query
+        .split_once("://")
+        .map_or(without_query, |(_, rest)| rest);
+    let name = after_scheme.split_once('/').map_or("", |(_, path)| path);
     if name.is_empty() {
         "test".to_string()
     } else {
@@ -200,6 +203,93 @@ impl fmt::Debug for Db {
     }
 }
 
+/// A failed `ensure_indexes`: the indexes created before the failure
+/// are kept, and the failing index is named. Neither the driver error
+/// nor the URI is carried.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexError {
+    pub created: Vec<String>,
+    pub failed: String,
+    pub kind: DbError,
+}
+
+impl fmt::Display for IndexError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "index {} could not be created ({}); {} created before",
+            self.failed,
+            self.kind,
+            self.created.len()
+        )
+    }
+}
+
+impl std::error::Error for IndexError {}
+
+/// The warning logged for an existing index whose key matches a
+/// desired index but whose options differ. Names the collection and
+/// index only.
+pub fn mismatch_warning(collection: &str, index: &ExistingIndex) -> String {
+    format!(
+        "index {collection}.{} has the desired key with different options; left alone",
+        index.name
+    )
+}
+
+/// The index-ensuring path with the server behind two seams: `list`
+/// returns one collection's existing indexes, `create` creates one
+/// desired index and returns its name, `warn` receives each warning.
+/// `Db::ensure_indexes` passes the real driver; tests pass fakes.
+/// Creation stops at the first failure, and the error carries the
+/// names created so far.
+pub async fn ensure_indexes_with<L, LF, C, CF, W>(
+    mut list: L,
+    mut create: C,
+    warn: W,
+) -> Result<IndexReport, IndexError>
+where
+    L: FnMut(&'static str) -> LF,
+    LF: Future<Output = Result<Vec<ExistingIndex>, DbError>>,
+    C: FnMut(&'static str, DesiredIndex) -> CF,
+    CF: Future<Output = Result<String, DbError>>,
+    W: Fn(&str),
+{
+    let mut report = IndexReport::default();
+    for collection_name in INDEXED_COLLECTIONS {
+        let existing = list(collection_name).await.map_err(|kind| IndexError {
+            created: report.created.clone(),
+            failed: format!("{collection_name} (listIndexes)"),
+            kind,
+        })?;
+        let decision = decide_indexes(collection_name, &existing);
+        for desired in &decision.to_create {
+            match create(collection_name, desired.clone()).await {
+                Ok(name) => report.created.push(format!("{collection_name}.{name}")),
+                Err(kind) => {
+                    return Err(IndexError {
+                        created: report.created,
+                        failed: format!("{collection_name}.{}", desired.name),
+                        kind,
+                    });
+                }
+            }
+        }
+        for index in &existing {
+            if decision.mismatched.contains(&index.name) {
+                warn(&mismatch_warning(collection_name, index));
+            }
+        }
+        for name in &decision.mismatched {
+            report.mismatched.push(format!("{collection_name}.{name}"));
+        }
+        for name in &decision.existing_ok {
+            report.existing_ok.push(format!("{collection_name}.{name}"));
+        }
+    }
+    Ok(report)
+}
+
 impl Db {
     /// Parses `uri` and builds the client. For `mongodb+srv` URIs the
     /// SRV/TXT lookups are part of parsing. No server selection happens
@@ -282,29 +372,25 @@ impl Db {
     /// A collection that does not exist yet (`NamespaceNotFound` on
     /// `listIndexes`) simply has no indexes: they are created, which
     /// creates the collection.
-    pub async fn ensure_indexes(&self) -> Result<IndexReport, DbError> {
-        let mut report = IndexReport::default();
-        for collection_name in INDEXED_COLLECTIONS {
-            let collection = self.collection(collection_name);
-            let existing = existing_indexes(&collection).await?;
-            let decision = decide_indexes(collection_name, &existing);
-            for desired in &decision.to_create {
-                let created = collection
-                    .create_index(desired.model())
-                    .await
-                    .map_err(DbError::unavailable)?;
-                report
-                    .created
-                    .push(format!("{collection_name}.{}", created.index_name));
-            }
-            for name in &decision.mismatched {
-                report.mismatched.push(format!("{collection_name}.{name}"));
-            }
-            for name in &decision.existing_ok {
-                report.existing_ok.push(format!("{collection_name}.{name}"));
-            }
-        }
-        Ok(report)
+    pub async fn ensure_indexes(&self) -> Result<IndexReport, IndexError> {
+        ensure_indexes_with(
+            |collection| {
+                let collection = self.collection(collection);
+                async move { existing_indexes(&collection).await }
+            },
+            |collection, desired: DesiredIndex| {
+                let collection = self.collection(collection);
+                async move {
+                    collection
+                        .create_index(desired.model())
+                        .await
+                        .map(|created| created.index_name)
+                        .map_err(DbError::unavailable)
+                }
+            },
+            |message| eprintln!("nexus-core: {message}"),
+        )
+        .await
     }
 }
 

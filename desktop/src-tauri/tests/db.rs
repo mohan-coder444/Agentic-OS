@@ -1,14 +1,18 @@
 // Shared MongoDB layer (`core::db`): database-name parsing, secret
-// hygiene, the replay database guard, and the pure index-decision
-// logic. No test here talks to a server: `Db::connect` is lazy (it
-// parses options and builds the client), so a loopback URI with a
-// synthetic password is enough to construct a `Db`.
+// hygiene, the replay database guard, the pure index-decision logic,
+// and the index-ensuring path through a fake lister and creator. No
+// test here talks to a server: `Db::connect` is lazy (it parses
+// options and builds the client), so a loopback URI with a synthetic
+// password is enough to construct a `Db`.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use bson::doc;
 use nexus_desktop::core::{
-    Db, DbError, ExistingIndex, database_name, decide_indexes, desired_indexes,
+    Db, DbError, DesiredIndex, ExistingIndex, IndexError, IndexReport, database_name,
+    decide_indexes, desired_indexes, ensure_indexes_with, mismatch_warning,
 };
 use nexus_desktop::gateway::config::Secret;
 
@@ -21,6 +25,16 @@ fn database_name_uses_uri_path() {
         "nexus_rust_record"
     );
     assert_eq!(database_name("mongodb://h1:27017,h2:27017/mydb"), "mydb");
+}
+
+#[test]
+fn database_name_is_taken_before_the_query() {
+    assert_eq!(database_name("mongodb://h?authSource=a/b"), "test");
+    assert_eq!(database_name("mongodb://h/db?x=a/b"), "db");
+    assert_eq!(
+        database_name("mongodb+srv://u:p%2Fq@h/nexus_rust_record"),
+        "nexus_rust_record"
+    );
 }
 
 #[test]
@@ -187,4 +201,164 @@ fn index_decision_reports_a_same_key_different_options_index_by_name() {
     );
     assert_eq!(decision.mismatched, vec!["firebaseUID_1".to_string()]);
     assert!(decision.existing_ok.is_empty());
+}
+
+#[test]
+fn mismatch_warning_names_the_collection_and_index_only() {
+    let index = ExistingIndex {
+        name: "firebaseUID_1".to_string(),
+        key: doc! { "firebaseUID": 1 },
+        unique: false,
+    };
+    assert_eq!(
+        mismatch_warning("users", &index),
+        "index users.firebaseUID_1 has the desired key with different options; left alone"
+    );
+}
+
+fn correct_indexes(collection: &str) -> Vec<ExistingIndex> {
+    desired_indexes(collection)
+        .into_iter()
+        .map(|index| ExistingIndex {
+            name: index.name.to_string(),
+            key: index.key_document(),
+            unique: index.unique,
+        })
+        .collect()
+}
+
+fn users_missing(collection: &'static str) -> Vec<ExistingIndex> {
+    if collection == "users" {
+        Vec::new()
+    } else {
+        correct_indexes(collection)
+    }
+}
+
+fn users_different_options(collection: &'static str) -> Vec<ExistingIndex> {
+    if collection == "users" {
+        vec![ExistingIndex {
+            name: "firebaseUID_1".to_string(),
+            key: doc! { "firebaseUID": 1 },
+            unique: false,
+        }]
+    } else {
+        correct_indexes(collection)
+    }
+}
+
+fn none_exist(_collection: &'static str) -> Vec<ExistingIndex> {
+    Vec::new()
+}
+
+type Created = Rc<RefCell<Vec<(&'static str, DesiredIndex)>>>;
+type Warnings = Rc<RefCell<Vec<String>>>;
+
+/// Runs `ensure_indexes_with` against a fake server. `fail_on` makes
+/// the create for that collection fail. Returns the result, every
+/// create attempted, and every warning emitted.
+async fn run_ensure(
+    existing: fn(&'static str) -> Vec<ExistingIndex>,
+    fail_on: Option<&'static str>,
+) -> (Result<IndexReport, IndexError>, Created, Warnings) {
+    let created: Created = Rc::default();
+    let warnings: Warnings = Rc::default();
+    let created_seen = Rc::clone(&created);
+    let warnings_seen = Rc::clone(&warnings);
+    let result = ensure_indexes_with(
+        move |collection| {
+            let indexes = existing(collection);
+            async move { Ok::<Vec<ExistingIndex>, DbError>(indexes) }
+        },
+        move |collection, desired: DesiredIndex| {
+            let name = desired.name.to_string();
+            let fails = fail_on == Some(collection);
+            created_seen.borrow_mut().push((collection, desired));
+            async move {
+                if fails {
+                    Err(DbError::Unavailable)
+                } else {
+                    Ok(name)
+                }
+            }
+        },
+        move |message: &str| warnings_seen.borrow_mut().push(message.to_string()),
+    )
+    .await;
+    (result, created, warnings)
+}
+
+#[tokio::test]
+async fn ensure_indexes_creates_nothing_when_all_four_exist() {
+    let (result, created, warnings) = run_ensure(correct_indexes, None).await;
+    let report = result.expect("all four indexes present");
+    assert!(created.borrow().is_empty(), "no create may run");
+    assert!(warnings.borrow().is_empty());
+    assert!(report.created.is_empty());
+    assert_eq!(report.existing_ok.len(), 4);
+}
+
+#[tokio::test]
+async fn ensure_indexes_creates_only_the_missing_index_with_mongoose_options() {
+    let (result, created, _) = run_ensure(users_missing, None).await;
+    let report = result.expect("one index missing");
+    let created = created.borrow();
+    assert_eq!(created.len(), 1, "only the missing index may be created");
+    assert_eq!(created[0].0, "users");
+    assert_eq!(created[0].1.name, "firebaseUID_1");
+    assert_eq!(created[0].1.key_field, "firebaseUID");
+    assert!(created[0].1.unique);
+    assert_eq!(report.created, vec!["users.firebaseUID_1".to_string()]);
+}
+
+#[tokio::test]
+async fn ensure_indexes_leaves_a_same_key_mismatch_alone_and_warns_once() {
+    let (result, created, warnings) = run_ensure(users_different_options, None).await;
+    let report = result.expect("a mismatch is reported, not an error");
+    assert!(
+        created
+            .borrow()
+            .iter()
+            .all(|(collection, _)| *collection != "users"),
+        "a same-key index must not be recreated"
+    );
+    assert_eq!(report.mismatched, vec!["users.firebaseUID_1".to_string()]);
+    let warnings = warnings.borrow();
+    assert_eq!(warnings.len(), 1, "one warning per mismatched index");
+    assert_eq!(
+        warnings[0],
+        mismatch_warning(
+            "users",
+            &ExistingIndex {
+                name: "firebaseUID_1".to_string(),
+                key: doc! { "firebaseUID": 1 },
+                unique: false,
+            }
+        )
+    );
+    assert!(
+        !warnings[0].contains("mongodb"),
+        "warning must not carry the URI"
+    );
+}
+
+#[tokio::test]
+async fn ensure_indexes_keeps_progress_when_a_later_create_fails() {
+    let (result, created, _) = run_ensure(none_exist, Some("conversations")).await;
+    let error = result.expect_err("the second create fails");
+    assert_eq!(error.created, vec!["users.firebaseUID_1".to_string()]);
+    assert_eq!(error.failed, "conversations.userId_1");
+    assert_eq!(error.kind, DbError::Unavailable);
+    let calls: Vec<&str> = created
+        .borrow()
+        .iter()
+        .map(|(collection, _)| *collection)
+        .collect();
+    assert_eq!(
+        calls,
+        vec!["users", "conversations"],
+        "creates after the first failure must not be attempted"
+    );
+    let shown = format!("{error} {error:?}");
+    assert!(!shown.contains("mongodb"), "error leaked the URI: {shown}");
 }

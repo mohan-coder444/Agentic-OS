@@ -4,6 +4,6 @@
 pub mod db;
 
 pub use db::{
-    Db, DbError, ExistingIndex, IndexDecision, IndexReport, database_name, decide_indexes,
-    desired_indexes,
+    Db, DbError, DesiredIndex, ExistingIndex, IndexDecision, IndexError, IndexReport,
+    database_name, decide_indexes, desired_indexes, ensure_indexes_with, mismatch_warning,
 };

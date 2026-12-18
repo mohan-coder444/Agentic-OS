@@ -226,11 +226,14 @@ export function redactSecrets(text, secrets = []) {
 // Drops a trailing fragment that is a proper prefix of a needle: an
 // incomplete secret whose remaining bytes will never arrive (the
 // stream ended, or its writer was killed, mid-value). Exact
-// replacement cannot recognise such a fragment, so final-emission
-// points strip it instead of forwarding a piece of the secret.
-// Deliberately NOT part of `redactSecrets`: mid-stream buffer
-// management must keep fragments intact so a needle split across
-// chunks can still be recognised whole when its rest arrives.
+// replacement cannot recognise such a fragment, so the two
+// uncompleted boundaries strip it instead of forwarding a piece of
+// the secret: the forwarder's end-of-stream flush and the error
+// tail. Completed lines are never stripped (a whole line ending in
+// a needle-prefix character is ordinary diagnostics, e.g.
+// "progress"). Deliberately NOT part of `redactSecrets`: mid-stream
+// buffer management must keep fragments intact so a needle split
+// across chunks can still be recognised whole when its rest arrives.
 function stripPartialNeedleSuffix(text, secrets) {
   let end = text.length;
   for (const needle of secretNeedles(secrets)) {
@@ -454,7 +457,10 @@ export function makeRedactingForwarder(secrets = [], write = (text) => process.s
       for (let i = 0; i < segments.length - 1; i++) {
         const line = pendingLine + segments[i];
         pendingLine = "";
-        write(stripPartialNeedleSuffix(redactSecrets(line, secrets), secrets) + "\n");
+        // Completed lines forward intact apart from redaction:
+        // partial-needle stripping applies only at uncompleted
+        // boundaries (flush / error tail), never to whole lines.
+        write(redactSecrets(line + "\n", secrets));
       }
       pendingLine += segments[segments.length - 1];
       if (pendingLine.length > PARTIAL_LINE_CAP) flushOverflow();
@@ -491,9 +497,18 @@ export function startBinary(label, exePath, args, options = {}) {
   const errorTail = () =>
     stripPartialNeedleSuffix(redactSecrets(tailRaw, secrets).slice(-ERROR_TAIL_LENGTH), secrets).trim();
   let timedOut = false;
+  let exited = false;
   let exitCode = null;
+  let exitSignal = null;
   let spawnError = null;
   let graceTimer = null;
+  // Once a failure has settled (in particular when the timeout grace
+  // expires before `close`), the child's stream is discarded: any
+  // bytes arriving afterwards are suppressed, never forwarded. The
+  // held partial line was already flushed, stripped, at failure
+  // time; forwarding a late suffix would print the rest of a split
+  // secret in clear.
+  let suppressed = false;
   const ready = new Promise((resolvePromise, rejectPromise) => {
     const failNow = (message) => {
       if (settled) return;
@@ -501,6 +516,7 @@ export function startBinary(label, exePath, args, options = {}) {
       clearTimeout(timer);
       if (graceTimer) clearTimeout(graceTimer);
       forwarder.flush();
+      suppressed = true;
       rejectPromise(new Error(redactSecrets(message, secrets)));
     };
     const failAtClose = () => {
@@ -512,7 +528,8 @@ export function startBinary(label, exePath, args, options = {}) {
       if (timedOut) {
         failNow(`${label} did not print ready within ${timeoutMs / 1000} s${tail ? `: ${tail}` : ""}`);
       } else {
-        failNow(`${label} exited with ${exitCode} before ready${tail ? `: ${tail}` : ""}`);
+        const how = exitCode !== null ? `exited with ${exitCode}` : `exited by signal ${exitSignal}`;
+        failNow(`${label} ${how} before ready${tail ? `: ${tail}` : ""}`);
       }
     };
     const timer = setTimeout(() => {
@@ -526,11 +543,12 @@ export function startBinary(label, exePath, args, options = {}) {
     }, timeoutMs);
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
+      if (suppressed) return;
       stdout += chunk;
       const readyNow =
         !settled &&
         !timedOut &&
-        exitCode === null &&
+        !exited &&
         !spawnError &&
         stdout.split(/\r?\n/).includes("ready");
       if (readyNow) {
@@ -542,6 +560,7 @@ export function startBinary(label, exePath, args, options = {}) {
     });
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk) => {
+      if (suppressed) return;
       tailRaw += chunk;
       if (tailRaw.length > tailWindow) {
         tailRaw = redactSecrets(tailRaw, secrets).slice(-tailWindow);
@@ -554,12 +573,20 @@ export function startBinary(label, exePath, args, options = {}) {
       if (child.pid === undefined) failAtClose();
     });
     // Recorded only: `exit` can precede the final stdio data, so
-    // nothing is flushed and nothing settles here.
-    child.on("exit", (code) => {
+    // nothing is flushed and nothing settles here. `exited` is
+    // tracked separately from the code because a signal exit
+    // reports `code === null` just like "not exited yet".
+    child.on("exit", (code, signal) => {
+      exited = true;
       exitCode = code;
+      exitSignal = signal ?? null;
     });
-    child.on("close", (code) => {
-      if (exitCode === null) exitCode = code;
+    child.on("close", (code, signal) => {
+      if (!exited) {
+        exitCode = code;
+        exitSignal = signal ?? null;
+      }
+      exited = true;
       if (graceTimer) {
         clearTimeout(graceTimer);
         graceTimer = null;

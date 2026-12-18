@@ -29,6 +29,7 @@ import {
   coreChildEnv,
   gatewayArgs,
   gatewayChildEnv,
+  makeRedactingForwarder,
   minimalChildEnv,
   missingBinaries,
   missingBinaryMessage,
@@ -781,4 +782,61 @@ test("a timeout kill cannot expose the incomplete secret fragment in forwarded o
   assert.match(error.message, /fake-timeout-fragment did not print ready/);
   assertNoSecretFragment(captured.text(), secret, "timeout forwarded output");
   assertNoSecretFragment(error.message, secret, "timeout error");
+});
+
+test("after timeout grace failure, late stderr data is suppressed entirely", async () => {
+  const canary = "stub-for-late-final-write";
+  const child = fakeChild();
+  child.pid = 1;
+  const captured = captureStderr();
+  let error;
+  try {
+    const { ready } = startBinary("fake-grace", "fake-exe", [], {
+      timeoutMs: 5,
+      secrets: [canary],
+      spawnImpl: () => child,
+    });
+    child.stderr.write(canary.slice(0, 10));
+    // Rejects only when the post-kill grace expires (~1 s): close never comes.
+    await assert.rejects(ready, (e) => {
+      error = e;
+      return true;
+    });
+    // The stream finally drains after the failure has settled.
+    child.stderr.end(canary.slice(10) + "\n");
+    child.emit("close", null, "SIGTERM");
+    await tick();
+    await tick();
+  } finally {
+    captured.restore();
+  }
+  assert.match(error.message, /fake-grace did not print ready/);
+  assertNoSecretFragment(captured.text(), canary, "post-grace forwarded output");
+  assertNoSecretFragment(error.message, canary, "post-grace error");
+});
+
+test("a signal exit (code null) counts as exited: a late ready does not resolve a dead child", async () => {
+  const child = fakeChild();
+  child.pid = 1;
+  const { ready } = startBinary("fake-signal", "fake-exe", [], {
+    timeoutMs: 5000,
+    spawnImpl: () => child,
+  });
+  child.emit("exit", null, "SIGTERM");
+  child.stdout.end("ready\n");
+  await tick();
+  child.emit("close", null, "SIGTERM");
+  await assert.rejects(ready, /fake-signal exited by signal SIGTERM before ready/);
+});
+
+test("completed lines are forwarded intact (no partial-needle stripping on full lines)", () => {
+  const canary = "stub-for-late-final-write";
+  const forwarded = [];
+  const forwarder = makeRedactingForwarder([canary], (text) => forwarded.push(text));
+  // "progress" ends with "s", a proper prefix of the canary: stripping
+  // partial needles from completed lines would corrupt it to "progres".
+  forwarder.push("progress\n");
+  forwarder.push(`value ${canary} end\n`);
+  forwarder.flush();
+  assert.equal(forwarded.join(""), "progress\nvalue [redacted] end\n");
 });

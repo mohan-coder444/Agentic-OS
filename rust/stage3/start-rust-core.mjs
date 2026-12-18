@@ -231,19 +231,41 @@ function log(message) {
   process.stderr.write(`[start-rust-core] ${message}\n`);
 }
 
-function compose(args) {
+// Runs one compose command with both output streams forwarded
+// through redacting, line-buffered forwarders. Compose holds the
+// secrets in its environment, so its raw output is never inherited:
+// operation and exit diagnostics still reach the starter's stderr,
+// with Mongo URIs and every secret value replaced first. The exit
+// error itself carries only the operation and code.
+export function composeCommand(args, options = {}) {
+  const { env, secrets = [], cwd = REPO, spawnImpl = spawn } = options;
   return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn("docker", composeArgs(args), {
-      cwd: REPO,
-      env: composeEnv,
-      // Compose output goes to stderr so stdout carries only "ready".
-      stdio: ["ignore", 2, 2],
+    const child = spawnImpl("docker", composeArgs(args), {
+      cwd,
+      env,
+      // Piped (not inherited) so both streams pass the redactor;
+      // this script's stdout still carries only "ready".
+      stdio: ["ignore", "pipe", "pipe"],
     });
+    const stdoutForwarder = makeRedactingForwarder(secrets);
+    const stderrForwarder = makeRedactingForwarder(secrets);
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => stdoutForwarder.push(chunk));
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk) => stderrForwarder.push(chunk));
     child.on("error", rejectPromise);
-    child.on("exit", (code) =>
-      code === 0 ? resolvePromise() : rejectPromise(new Error(`docker compose ${args[0]} exited with ${code}`)),
-    );
+    child.on("exit", (code) => {
+      stdoutForwarder.flush();
+      stderrForwarder.flush();
+      code === 0
+        ? resolvePromise()
+        : rejectPromise(new Error(`docker compose ${args[0]} exited with ${code}`));
+    });
   });
+}
+
+function compose(args) {
+  return composeCommand(args, { env: composeEnv, secrets: childSecrets(composeEnv ?? {}) });
 }
 
 // Like compose(), but returns stdout. Used only for `ps`, which prints no secrets.
@@ -341,32 +363,78 @@ async function waitForRedis() {
 // rejects on timeout, spawn failure, or any exit before ready. The
 // child's stdin pipe stays open (both binaries stop when stdin
 // closes); its stdout never reaches this script's stdout, which
-// carries only the final `ready`. Stderr is forwarded LINE BY LINE:
-// complete lines are redacted and forwarded, the trailing partial
-// line stays buffered (so a secret split across chunks is never
-// forwarded in pieces) and is flushed, redacted, when the child
-// exits. The partial line is capped: past 8192 characters the whole
-// buffer is redacted and all but a holdback tail (at least the
-// longest secret needle) is forwarded, so the work per chunk stays
-// bounded and no secret can be cut at a flush point. Any tail
-// embedded in an error is cut from already-redacted text.
-const PARTIAL_LINE_CAP = 8192;
+// carries only the final `ready`. Stderr is forwarded through a
+// `makeRedactingForwarder` (line-buffered, capped, redacted) and any
+// tail embedded in an error is cut from already-redacted text. The
+// same forwarder guards Compose's own output in `composeCommand`.
 const ERROR_TAIL_LENGTH = 500;
+
+// Forwards a text stream line by line, redacted. Complete lines are
+// redacted and written immediately; the trailing partial line stays
+// buffered so a secret split across chunks is never forwarded in
+// pieces, and `flush` writes it (redacted) at end of stream. The
+// partial line is capped at 8192 characters: past the cap the whole
+// buffer is redacted and adopted as the new pending text — a single
+// over-cap URI token collapses to its `mongodb://[redacted]` marker
+// instead of growing the buffer without bound, and following chunks
+// keep appending to that marker token so they re-collapse instead of
+// forwarding raw continuations — then all but a holdback tail (at
+// least the longest secret needle) is forwarded. The pending text is
+// therefore bounded by cap + one chunk, the work per chunk stays
+// bounded, and no secret can be cut at a flush point.
+const PARTIAL_LINE_CAP = 8192;
+
+export function makeRedactingForwarder(secrets = [], write = (text) => process.stderr.write(text)) {
+  const holdback = Math.min(holdbackLength(secrets), PARTIAL_LINE_CAP);
+  let pendingLine = "";
+  const flushOverflow = () => {
+    const redacted = redactSecrets(pendingLine, secrets);
+    pendingLine = redacted;
+    if (redacted.length <= holdback) return;
+    const cut = redacted.length - holdback;
+    write(redacted.slice(0, cut));
+    pendingLine = redacted.slice(cut);
+  };
+  return {
+    push(chunk) {
+      // Split only the new text for newlines; the held partial line
+      // is prepended only when a line actually completes.
+      const segments = String(chunk).split("\n");
+      for (let i = 0; i < segments.length - 1; i++) {
+        const line = pendingLine + segments[i];
+        pendingLine = "";
+        write(redactSecrets(line + "\n", secrets));
+      }
+      pendingLine += segments[segments.length - 1];
+      if (pendingLine.length > PARTIAL_LINE_CAP) flushOverflow();
+    },
+    flush() {
+      if (!pendingLine) return;
+      const line = pendingLine;
+      pendingLine = "";
+      write(redactSecrets(line, secrets));
+    },
+  };
+}
 
 export function startBinary(label, exePath, args, options = {}) {
   const { env, secrets = [], timeoutMs = READY_BUDGET_MS } = options;
   const child = spawn(exePath, args, { stdio: ["pipe", "pipe", "pipe"], env });
   const holdback = holdbackLength(secrets);
   const tailWindow = ERROR_TAIL_LENGTH + holdback;
+  const forwarder = makeRedactingForwarder(secrets);
   let stdout = "";
   let tailRaw = "";
-  let pendingLine = "";
   let settled = false;
   // The error tail: redact the accumulated text first, then cut the
   // last 500 characters of the REDACTED text. Cutting first could
   // slice a secret into a fragment redaction no longer recognises;
-  // the raw window kept is 500 + holdback, so any needle crossing
-  // the cut is still whole when redaction runs.
+  // the window kept is 500 + holdback, so any needle crossing the
+  // final cut is still whole when redaction runs. The window itself
+  // is kept collapsed the same way: past the window the accumulated
+  // text is redacted before trimming, so a cut that loses a URI's
+  // `mongodb://` prefix cannot leave its password/host fragments in
+  // the tail either.
   const errorTail = () => redactSecrets(tailRaw, secrets).slice(-ERROR_TAIL_LENGTH).trim();
   const ready = new Promise((resolvePromise, rejectPromise) => {
     const fail = (message) => {
@@ -391,50 +459,25 @@ export function startBinary(label, exePath, args, options = {}) {
         resolvePromise(child);
       }
     });
-    const flushPendingLine = () => {
-      if (!pendingLine) return;
-      const line = pendingLine;
-      pendingLine = "";
-      process.stderr.write(redactSecrets(line, secrets));
-    };
-    // Past the cap, redact the whole held partial line and forward
-    // everything except a holdback tail of the redacted text. Any
-    // needle fully inside the buffer is already replaced; any needle
-    // still crossing into future chunks starts within the retained
-    // tail, so no fragment of it is forwarded.
-    const flushOverflow = () => {
-      const hold = Math.min(holdback, PARTIAL_LINE_CAP);
-      const redacted = redactSecrets(pendingLine, secrets);
-      if (redacted.length <= hold) return;
-      const cut = redacted.length - hold;
-      process.stderr.write(redacted.slice(0, cut));
-      pendingLine = redacted.slice(cut);
-    };
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk) => {
-      tailRaw = (tailRaw + chunk).slice(-tailWindow);
-      // Split only the new text for newlines; the held partial line
-      // is prepended only when a line actually completes.
-      const segments = chunk.split("\n");
-      for (let i = 0; i < segments.length - 1; i++) {
-        const line = pendingLine + segments[i];
-        pendingLine = "";
-        process.stderr.write(redactSecrets(line + "\n", secrets));
+      tailRaw += chunk;
+      if (tailRaw.length > tailWindow) {
+        tailRaw = redactSecrets(tailRaw, secrets).slice(-tailWindow);
       }
-      pendingLine += segments[segments.length - 1];
-      if (pendingLine.length > PARTIAL_LINE_CAP) flushOverflow();
+      forwarder.push(chunk);
     });
     child.on("error", (error) => {
-      flushPendingLine();
+      forwarder.flush();
       fail(`${label} could not start: ${error.message}`);
     });
     child.on("exit", (code) => {
-      flushPendingLine();
+      forwarder.flush();
       const tail = errorTail();
       fail(`${label} exited with ${code} before ready${tail ? `: ${tail}` : ""}`);
     });
     child.on("close", () => {
-      flushPendingLine();
+      forwarder.flush();
     });
   });
   return { child, ready };

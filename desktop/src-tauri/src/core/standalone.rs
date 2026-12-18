@@ -229,12 +229,17 @@ pub fn load_core_config(
 }
 
 /// Resolves the Firebase project id (Decision 6): the `--project-id`
-/// flag, else the `FIREBASE_PROJECT_ID` environment variable, else
-/// the `project_id` field of
+/// flag, else the `FIREBASE_PROJECT_ID` process environment variable
+/// (the explicit standalone overrides), else the selected project's
+/// `backend/services/auth/.env` `FIREBASE_PROJECT_ID`, else the
+/// `project_id` field of
 /// `<root>/backend/services/auth/serviceAccountKey.json`, where the
-/// root is the folder holding the root env file. Empty strings count
-/// as absent. Of the key file only `project_id` survives; errors
-/// name the file and the field and carry nothing from the file.
+/// root is the folder holding the root env file. A missing auth env
+/// file, or an absent/blank value in it, falls through; an existing
+/// but unreadable auth env fails safely instead of silently falling
+/// through to a disagreeing key file. Empty strings count as absent
+/// at every step. Of the key file only `project_id` survives; errors
+/// name the file and the variable/field and carry no values.
 pub fn resolve_project_id(
     flag: Option<&str>,
     env: Option<&str>,
@@ -258,6 +263,29 @@ pub fn resolve_project_id(
             root_env.display()
         )));
     };
+    let auth_env = root
+        .join("backend")
+        .join("services")
+        .join("auth")
+        .join(".env");
+    match read_env_file(&auth_env) {
+        Ok(values) => {
+            if let Some(value) = values
+                .get("FIREBASE_PROJECT_ID")
+                .filter(|value| !value.is_empty())
+            {
+                return Ok(value.clone());
+            }
+        }
+        Err(_) if auth_env.exists() => {
+            return Err(CoreConfigError::new(format!(
+                "FIREBASE_PROJECT_ID could not be read from {}; \
+                 set FIREBASE_PROJECT_ID or pass --project-id",
+                auth_env.display()
+            )));
+        }
+        Err(_) => {}
+    }
     let key_file = root
         .join("backend")
         .join("services")

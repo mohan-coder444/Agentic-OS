@@ -5,6 +5,7 @@
 // start anything.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { join } from "node:path";
 import {
   AUTH_PORT,
@@ -20,6 +21,7 @@ import {
   binaryPath,
   childSecrets,
   composeArgs,
+  composeCommand,
   composeUpArgs,
   coreArgs,
   coreChildEnv,
@@ -401,9 +403,11 @@ test("a partial last line is flushed, redacted, when the child exits", async () 
 test("no project id reaches nexus-core from the starter: the record root's key file supplies it", () => {
   // Deliberate: the starter passes neither `--project-id` nor
   // FIREBASE_PROJECT_ID. nexus-core resolves the Firebase project id
-  // itself from `backend/services/auth/serviceAccountKey.json` under
-  // the record root (verified present there, holding `project_id`),
-  // and if that ever fails its error names the file and the variable,
+  // itself from the selected project's
+  // `backend/services/auth/.env` (`FIREBASE_PROJECT_ID`), falling
+  // back to `backend/services/auth/serviceAccountKey.json` under the
+  // record root (verified present there, holding `project_id`), and
+  // if that ever fails its error names the file and the variable,
   // never a value (covered on the Rust side in tests/nexus_core.rs).
   const base = { PATH: "P", FIREBASE_PROJECT_ID: "must-not-pass-through" };
   const env = coreChildEnv({ MONGO_URI_RECORD: "mongodb://h.invalid/nexus_rust_record" }, base);
@@ -535,4 +539,126 @@ test("the error tail is cut from redacted text, so a secret straddling the 500-c
     const fragment = secret.slice(i, i + 5);
     assert.ok(!error.message.includes(fragment), `secret fragment ${JSON.stringify(fragment)} reached the error: ${error.message}`);
   }
+});
+
+test("a single URI token far beyond the cap stays bounded and leaks nothing, stream or error tail", async () => {
+  const secret = SYNTHETIC_SECRET;
+  const uriPrefix = "mongodb+srv://user:TOPSECRET@h1.invalid:27017,h2.invalid:27017/db?x=";
+  // One whitespace-free token of ~20 MB: with the old early-return
+  // overflow path the raw pending line grows with every chunk and
+  // each chunk re-redacts the whole accumulated token (quadratic).
+  const script = [
+    `process.stderr.write(${JSON.stringify(uriPrefix)});`,
+    `for (let i = 0; i < 20000; i++) process.stderr.write("x".repeat(1000));`,
+    `process.stderr.write(" " + ${JSON.stringify(secret.slice(0, 9))});`,
+    `setTimeout(() => {`,
+    `  process.stderr.write(${JSON.stringify(secret.slice(9) + "\n")});`,
+    `  process.exit(3);`,
+    `}, 60);`,
+  ].join("\n");
+  const captured = captureStderr();
+  let error;
+  const started = Date.now();
+  try {
+    const { ready } = startBinary("fake-huge-token", process.execPath, ["-e", script], {
+      timeoutMs: 30000,
+      secrets: [secret],
+    });
+    await assert.rejects(ready, (e) => {
+      error = e;
+      return true;
+    });
+  } finally {
+    captured.restore();
+  }
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 2000, `bounded handling must stay fast, took ${elapsed} ms`);
+  const forwarded = captured.text();
+  assert.ok(forwarded.length < 100000, `forwarded output must stay bounded, got ${forwarded.length} chars`);
+  for (const text of [forwarded, error.message]) {
+    assert.ok(!text.includes("TOPSECRET"), `password leaked: ${text.slice(0, 200)}`);
+    assert.ok(!text.includes("h1.invalid"), `first host leaked: ${text.slice(0, 200)}`);
+    assert.ok(!text.includes("h2.invalid"), `second host leaked: ${text.slice(0, 200)}`);
+    assert.ok(!text.includes(secret), `secret leaked: ${text.slice(0, 200)}`);
+    assert.ok(text.includes("[redacted]"), `expected redaction markers: ${text.slice(0, 200)}`);
+  }
+  for (let i = 0; i + 5 <= secret.length; i++) {
+    const fragment = secret.slice(i, i + 5);
+    assert.ok(!forwarded.includes(fragment), `secret fragment ${JSON.stringify(fragment)} was forwarded`);
+  }
+});
+
+test("an error tail whose window lost the URI prefix still cannot leak URI fragments", async () => {
+  // Token sized so the raw 500+holdback window starts INSIDE the
+  // password: cutting first would leave "OPSECRET@h1.invalid..."
+  // fragments that scheme-anchored redaction cannot recognise.
+  const prefix = "mongodb+srv://user:TOPSECRET@h1.invalid:27017/db?pad=";
+  const token = prefix + "p".repeat(590 - prefix.length);
+  const script = `process.stderr.write(${JSON.stringify(token)}); process.exit(3);`;
+  const captured = captureStderr();
+  let error;
+  try {
+    const { ready } = startBinary("fake-tail-prefix", process.execPath, ["-e", script], {
+      timeoutMs: 5000,
+      secrets: [SYNTHETIC_SECRET],
+    });
+    await assert.rejects(ready, (e) => {
+      error = e;
+      return true;
+    });
+  } finally {
+    captured.restore();
+  }
+  for (const text of [captured.text(), error.message]) {
+    assert.ok(!text.includes("TOPSECRET"), `password leaked: ${text.slice(0, 200)}`);
+    assert.ok(!text.includes("OPSECRET"), `password fragment leaked: ${text.slice(0, 200)}`);
+    assert.ok(!text.includes("h1.invalid"), `host leaked: ${text.slice(0, 200)}`);
+    assert.ok(text.includes("[redacted]"), `expected redaction markers: ${text.slice(0, 200)}`);
+  }
+});
+
+test("compose output is forwarded redacted on both streams, never raw", async () => {
+  const secret = SYNTHETIC_SECRET;
+  const uri = "mongodb+srv://user:TOPSECRET@h1.invalid,h2.invalid/db";
+  const script =
+    `process.stdout.write("out " + ${JSON.stringify(uri)} + " " + ${JSON.stringify(secret)} + "\\n");` +
+    `process.stderr.write("err " + ${JSON.stringify(secret)} + " plain\\n");` +
+    `process.exit(2);`;
+  const fakeSpawn = (_cmd, _args, opts) => spawn(process.execPath, ["-e", script], opts);
+  const captured = captureStderr();
+  let error;
+  try {
+    await assert.rejects(
+      composeCommand(["up", "-d", "--build"], { env: {}, secrets: [secret, uri], spawnImpl: fakeSpawn }),
+      (e) => {
+        error = e;
+        return true;
+      },
+    );
+  } finally {
+    captured.restore();
+  }
+  assert.match(error.message, /docker compose up exited with 2/);
+  const forwarded = captured.text();
+  for (const text of [forwarded, error.message]) {
+    assert.ok(!text.includes("TOPSECRET"), `password leaked: ${text.slice(0, 200)}`);
+    assert.ok(!text.includes(secret), `secret leaked: ${text.slice(0, 200)}`);
+    assert.ok(!text.includes("h1.invalid"), `host leaked: ${text.slice(0, 200)}`);
+    assert.ok(!text.includes("mongodb+srv://"), `raw URI leaked: ${text.slice(0, 200)}`);
+  }
+  assert.ok(forwarded.includes("[redacted]"), `expected redaction markers: ${forwarded.slice(0, 200)}`);
+  assert.ok(forwarded.includes("plain"), "benign compose diagnostics must still be forwarded");
+
+  // A successful compose run resolves and forwards its output.
+  const okScript = `process.stderr.write("compose benign progress\\n");`;
+  const captured2 = captureStderr();
+  try {
+    await composeCommand(["ps"], {
+      env: {},
+      spawnImpl: (_cmd, _args, opts) => spawn(process.execPath, ["-e", okScript], opts),
+    });
+  } finally {
+    captured2.restore();
+  }
+  assert.ok(captured2.text().includes("compose benign progress"));
 });

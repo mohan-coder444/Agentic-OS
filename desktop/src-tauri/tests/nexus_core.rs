@@ -374,6 +374,90 @@ fn project_id_order_is_flag_then_env_then_key_file() {
 }
 
 #[test]
+fn project_id_uses_the_auth_env_before_the_key_file() {
+    let (root, key_file) = project_folder("project-auth-env");
+    let root_env = root.join(".env");
+    let auth_env = root
+        .join("backend")
+        .join("services")
+        .join("auth")
+        .join(".env");
+
+    // Decision 6 order with the standalone overrides preserved:
+    // flag, then process env, then the selected project's
+    // `backend/services/auth/.env`, then the key file. The auth env
+    // disagrees with the key file (`proj-from-file`) here.
+    std::fs::write(&auth_env, "FIREBASE_PROJECT_ID=proj-from-auth-env\n").unwrap();
+    assert_eq!(
+        resolve_project_id(None, None, &root_env).unwrap(),
+        "proj-from-auth-env"
+    );
+    // Explicit standalone overrides still win over the auth env.
+    assert_eq!(
+        resolve_project_id(None, Some("env-proj"), &root_env).unwrap(),
+        "env-proj"
+    );
+    assert_eq!(
+        resolve_project_id(Some("flag-proj"), Some("env-proj"), &root_env).unwrap(),
+        "flag-proj"
+    );
+    // The loader picks it up the same way.
+    let config = load_core_config(
+        &root.join("backend").join("gateway").join(".env"),
+        &root_env,
+        ("127.0.0.1", 16379),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(config.project_id, "proj-from-auth-env");
+
+    // Blank or absent auth-env values fall through to the key file.
+    std::fs::write(&auth_env, "FIREBASE_PROJECT_ID=\n").unwrap();
+    assert_eq!(
+        resolve_project_id(None, None, &root_env).unwrap(),
+        "proj-from-file"
+    );
+    std::fs::write(&auth_env, "OTHER_VALUE=1\n").unwrap();
+    assert_eq!(
+        resolve_project_id(None, None, &root_env).unwrap(),
+        "proj-from-file"
+    );
+
+    // With an auth-env ID set the key file is not read at all: it may
+    // be absent without failing.
+    std::fs::write(&auth_env, "FIREBASE_PROJECT_ID=proj-from-auth-env\n").unwrap();
+    std::fs::remove_file(&key_file).unwrap();
+    assert_eq!(
+        resolve_project_id(None, None, &root_env).unwrap(),
+        "proj-from-auth-env"
+    );
+}
+
+#[test]
+fn project_id_unreadable_auth_env_fails_safely_without_leaking() {
+    let (root, _key_file) = project_folder("project-auth-env-unreadable");
+    let root_env = root.join(".env");
+    // An existing but unreadable auth env (a directory where the file
+    // belongs) must fail closed rather than silently fall through to
+    // a disagreeing key file, and the error must name the file and
+    // the variable only.
+    let auth_env = root
+        .join("backend")
+        .join("services")
+        .join("auth")
+        .join(".env");
+    std::fs::create_dir_all(&auth_env).unwrap();
+    let error = resolve_project_id(None, None, &root_env)
+        .expect_err("an unreadable existing auth env must fail");
+    let shown = format!("{error}");
+    assert!(shown.contains("FIREBASE_PROJECT_ID"), "{shown}");
+    assert!(shown.contains(".env"), "{shown}");
+    assert!(!shown.contains("proj-from-file"), "{shown}");
+    assert!(!shown.contains("DO-NOT-LEAK"), "{shown}");
+}
+
+#[test]
 fn a_missing_or_projectless_key_file_errors_without_leaking_contents() {
     let root = temp_root("project-missing");
     let root_env = root.join(".env");

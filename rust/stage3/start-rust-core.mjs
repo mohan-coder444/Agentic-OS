@@ -223,6 +223,28 @@ export function redactSecrets(text, secrets = []) {
   return out;
 }
 
+// Drops a trailing fragment that is a proper prefix of a needle: an
+// incomplete secret whose remaining bytes will never arrive (the
+// stream ended, or its writer was killed, mid-value). Exact
+// replacement cannot recognise such a fragment, so final-emission
+// points strip it instead of forwarding a piece of the secret.
+// Deliberately NOT part of `redactSecrets`: mid-stream buffer
+// management must keep fragments intact so a needle split across
+// chunks can still be recognised whole when its rest arrives.
+function stripPartialNeedleSuffix(text, secrets) {
+  let end = text.length;
+  for (const needle of secretNeedles(secrets)) {
+    const maxK = Math.min(needle.length - 1, end);
+    for (let k = maxK; k >= 1; k--) {
+      if (text.endsWith(needle.slice(0, k), end)) {
+        end -= k;
+        break;
+      }
+    }
+  }
+  return text.slice(0, end);
+}
+
 let composeEnv;
 let coreChild;
 let gatewayChild;
@@ -235,8 +257,11 @@ function log(message) {
 // through redacting, line-buffered forwarders. Compose holds the
 // secrets in its environment, so its raw output is never inherited:
 // operation and exit diagnostics still reach the starter's stderr,
-// with Mongo URIs and every secret value replaced first. The exit
-// error itself carries only the operation and code.
+// with Mongo URIs and every secret value replaced first. Settlement
+// waits for `close`, not `exit`: `exit` can fire while stdio is
+// still draining, and flushing or resolving then would forward a
+// secret split across the exit and the final data events in pieces.
+// The error itself carries only the operation and code.
 export function composeCommand(args, options = {}) {
   const { env, secrets = [], cwd = REPO, spawnImpl = spawn } = options;
   return new Promise((resolvePromise, rejectPromise) => {
@@ -253,13 +278,33 @@ export function composeCommand(args, options = {}) {
     child.stdout.on("data", (chunk) => stdoutForwarder.push(chunk));
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk) => stderrForwarder.push(chunk));
-    child.on("error", rejectPromise);
-    child.on("exit", (code) => {
+    let spawnError = null;
+    let exitCode = null;
+    let settled = false;
+    const settle = () => {
+      if (settled) return;
+      settled = true;
       stdoutForwarder.flush();
       stderrForwarder.flush();
-      code === 0
-        ? resolvePromise()
-        : rejectPromise(new Error(`docker compose ${args[0]} exited with ${code}`));
+      if (spawnError) {
+        rejectPromise(spawnError);
+      } else if (exitCode === 0) {
+        resolvePromise();
+      } else {
+        rejectPromise(new Error(`docker compose ${args[0]} exited with ${exitCode}`));
+      }
+    };
+    child.on("error", (error) => {
+      spawnError = error;
+      // A child that never started has no streams to drain.
+      if (child.pid === undefined) settle();
+    });
+    child.on("exit", (code) => {
+      exitCode = code;
+    });
+    child.on("close", (code) => {
+      if (exitCode === null) exitCode = code;
+      settle();
     });
   });
 }
@@ -363,10 +408,16 @@ async function waitForRedis() {
 // rejects on timeout, spawn failure, or any exit before ready. The
 // child's stdin pipe stays open (both binaries stop when stdin
 // closes); its stdout never reaches this script's stdout, which
-// carries only the final `ready`. Stderr is forwarded through a
-// `makeRedactingForwarder` (line-buffered, capped, redacted) and any
-// tail embedded in an error is cut from already-redacted text. The
-// same forwarder guards Compose's own output in `composeCommand`.
+// carries only the final `ready`. Settlement waits for `close`, not
+// `exit` (`exit` can precede the final stdio data): flushing or
+// building the error tail at `exit` would forward a secret split
+// across exit and the last data event in clear pieces, and a
+// `ready` arriving after exit must not resolve. On timeout the
+// child is killed and given a bounded grace period to close; the
+// rejection is built only then, from the completed, redacted tail.
+// Stderr is forwarded through a `makeRedactingForwarder`
+// (line-buffered, capped, redacted). The same forwarder guards
+// Compose's own output in `composeCommand`.
 const ERROR_TAIL_LENGTH = 500;
 
 // Forwards a text stream line by line, redacted. Complete lines are
@@ -403,7 +454,7 @@ export function makeRedactingForwarder(secrets = [], write = (text) => process.s
       for (let i = 0; i < segments.length - 1; i++) {
         const line = pendingLine + segments[i];
         pendingLine = "";
-        write(redactSecrets(line + "\n", secrets));
+        write(stripPartialNeedleSuffix(redactSecrets(line, secrets), secrets) + "\n");
       }
       pendingLine += segments[segments.length - 1];
       if (pendingLine.length > PARTIAL_LINE_CAP) flushOverflow();
@@ -412,14 +463,16 @@ export function makeRedactingForwarder(secrets = [], write = (text) => process.s
       if (!pendingLine) return;
       const line = pendingLine;
       pendingLine = "";
-      write(redactSecrets(line, secrets));
+      write(stripPartialNeedleSuffix(redactSecrets(line, secrets), secrets));
     },
   };
 }
 
+const CLOSE_GRACE_MS = 1000;
+
 export function startBinary(label, exePath, args, options = {}) {
-  const { env, secrets = [], timeoutMs = READY_BUDGET_MS } = options;
-  const child = spawn(exePath, args, { stdio: ["pipe", "pipe", "pipe"], env });
+  const { env, secrets = [], timeoutMs = READY_BUDGET_MS, spawnImpl = spawn } = options;
+  const child = spawnImpl(exePath, args, { stdio: ["pipe", "pipe", "pipe"], env });
   const holdback = holdbackLength(secrets);
   const tailWindow = ERROR_TAIL_LENGTH + holdback;
   const forwarder = makeRedactingForwarder(secrets);
@@ -435,27 +488,55 @@ export function startBinary(label, exePath, args, options = {}) {
   // text is redacted before trimming, so a cut that loses a URI's
   // `mongodb://` prefix cannot leave its password/host fragments in
   // the tail either.
-  const errorTail = () => redactSecrets(tailRaw, secrets).slice(-ERROR_TAIL_LENGTH).trim();
+  const errorTail = () =>
+    stripPartialNeedleSuffix(redactSecrets(tailRaw, secrets).slice(-ERROR_TAIL_LENGTH), secrets).trim();
+  let timedOut = false;
+  let exitCode = null;
+  let spawnError = null;
+  let graceTimer = null;
   const ready = new Promise((resolvePromise, rejectPromise) => {
-    const fail = (message) => {
+    const failNow = (message) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (graceTimer) clearTimeout(graceTimer);
+      forwarder.flush();
       rejectPromise(new Error(redactSecrets(message, secrets)));
     };
-    const timer = setTimeout(() => {
-      child.kill();
+    const failAtClose = () => {
+      if (spawnError) {
+        failNow(`${label} could not start: ${spawnError.message}`);
+        return;
+      }
       const tail = errorTail();
-      fail(
-        `${label} did not print ready within ${timeoutMs / 1000} s${tail ? `: ${tail}` : ""}`,
-      );
+      if (timedOut) {
+        failNow(`${label} did not print ready within ${timeoutMs / 1000} s${tail ? `: ${tail}` : ""}`);
+      } else {
+        failNow(`${label} exited with ${exitCode} before ready${tail ? `: ${tail}` : ""}`);
+      }
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill();
+      // Bounded wait for the killed child's streams to drain and
+      // `close` to fire; the rejection is built only after that, so
+      // its tail is the completed, redacted text — never the
+      // incomplete fragment visible at the moment of the kill.
+      graceTimer = setTimeout(() => failAtClose(), CLOSE_GRACE_MS);
     }, timeoutMs);
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => {
       stdout += chunk;
-      if (!settled && stdout.split(/\r?\n/).includes("ready")) {
+      const readyNow =
+        !settled &&
+        !timedOut &&
+        exitCode === null &&
+        !spawnError &&
+        stdout.split(/\r?\n/).includes("ready");
+      if (readyNow) {
         settled = true;
         clearTimeout(timer);
+        if (graceTimer) clearTimeout(graceTimer);
         resolvePromise(child);
       }
     });
@@ -468,16 +549,26 @@ export function startBinary(label, exePath, args, options = {}) {
       forwarder.push(chunk);
     });
     child.on("error", (error) => {
-      forwarder.flush();
-      fail(`${label} could not start: ${error.message}`);
+      spawnError = error;
+      // A child that never started has no streams to drain.
+      if (child.pid === undefined) failAtClose();
     });
+    // Recorded only: `exit` can precede the final stdio data, so
+    // nothing is flushed and nothing settles here.
     child.on("exit", (code) => {
-      forwarder.flush();
-      const tail = errorTail();
-      fail(`${label} exited with ${code} before ready${tail ? `: ${tail}` : ""}`);
+      exitCode = code;
     });
-    child.on("close", () => {
-      forwarder.flush();
+    child.on("close", (code) => {
+      if (exitCode === null) exitCode = code;
+      if (graceTimer) {
+        clearTimeout(graceTimer);
+        graceTimer = null;
+      }
+      if (settled) {
+        forwarder.flush();
+      } else {
+        failAtClose();
+      }
     });
   });
   return { child, ready };

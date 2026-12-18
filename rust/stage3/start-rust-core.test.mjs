@@ -6,6 +6,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
 import { join } from "node:path";
 import {
   AUTH_PORT,
@@ -661,4 +663,122 @@ test("compose output is forwarded redacted on both streams, never raw", async ()
     captured2.restore();
   }
   assert.ok(captured2.text().includes("compose benign progress"));
+});
+
+// ---- settle-on-close lifecycle (fake emitter children, no real processes) -----------
+
+function fakeChild() {
+  const child = new EventEmitter();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.kill = () => true;
+  return child;
+}
+
+const tick = () => new Promise((r) => setImmediate(r));
+
+function assertNoSecretFragment(text, secret, label) {
+  assert.ok(!text.includes(secret), `${label} leaked the whole secret: ${text.slice(0, 200)}`);
+  for (let i = 0; i + 5 <= secret.length; i++) {
+    const fragment = secret.slice(i, i + 5);
+    assert.ok(!text.includes(fragment), `${label} leaked secret fragment ${JSON.stringify(fragment)}: ${text.slice(0, 200)}`);
+  }
+}
+
+test("composeCommand settles on close: a secret split across exit and the final data event is redacted whole", async () => {
+  const canary = "stub-for-late-final-write";
+  const child = fakeChild();
+  const captured = captureStderr();
+  try {
+    const promise = composeCommand(["up"], {
+      env: {},
+      secrets: [canary],
+      spawnImpl: () => child,
+    });
+    child.stderr.write(canary.slice(0, 10));
+    await tick(); // first data event lands in the forwarder's pending line
+    child.emit("exit", 0); // exit fires while stdio is still draining
+    child.stderr.end(canary.slice(10) + "\n");
+    child.stdout.end();
+    await tick();
+    child.emit("close", 0);
+    await promise;
+    await tick();
+  } finally {
+    captured.restore();
+  }
+  const forwarded = captured.text();
+  assertNoSecretFragment(forwarded, canary, "compose forwarded output");
+  assert.ok(forwarded.includes("[redacted]"), `expected the completed line to be forwarded redacted: ${forwarded.slice(0, 200)}`);
+});
+
+test("startBinary settles on close: a secret split across exit and the final data event is redacted whole", async () => {
+  const canary = "stub-for-late-final-write";
+  const child = fakeChild();
+  const captured = captureStderr();
+  let error;
+  try {
+    const { ready } = startBinary("fake-stub", "fake-exe", [], {
+      timeoutMs: 5000,
+      secrets: [canary],
+      spawnImpl: () => child,
+    });
+    child.stderr.write(canary.slice(0, 10));
+    await tick();
+    child.emit("exit", 3);
+    child.stderr.end(canary.slice(10) + "\n");
+    child.stdout.end();
+    await tick();
+    child.emit("close", 3);
+    await assert.rejects(ready, (e) => {
+      error = e;
+      return true;
+    });
+    await tick();
+  } finally {
+    captured.restore();
+  }
+  assert.match(error.message, /fake-stub exited with 3 before ready/);
+  assertNoSecretFragment(captured.text(), canary, "startBinary forwarded output");
+  assertNoSecretFragment(error.message, canary, "startBinary error");
+  assert.ok(captured.text().includes("[redacted]"), "expected the completed line forwarded redacted");
+});
+
+test("a ready printed after exit does not resolve startBinary", async () => {
+  const child = fakeChild();
+  const { ready } = startBinary("fake-late-ready", "fake-exe", [], {
+    timeoutMs: 5000,
+    spawnImpl: () => child,
+  });
+  child.emit("exit", 3);
+  child.stdout.end("ready\n");
+  await tick();
+  child.emit("close", 3);
+  await assert.rejects(ready, /fake-late-ready exited with 3 before ready/);
+});
+
+test("a timeout kill cannot expose the incomplete secret fragment in forwarded output or the error", async () => {
+  const secret = SYNTHETIC_SECRET;
+  const script = `process.stderr.write(${JSON.stringify(secret.slice(0, 17))}); setInterval(() => {}, 1000);`;
+  const captured = captureStderr();
+  let error;
+  let child;
+  try {
+    const started = startBinary("fake-timeout-fragment", process.execPath, ["-e", script], {
+      timeoutMs: 300,
+      secrets: [secret],
+    });
+    child = started.child;
+    await assert.rejects(started.ready, (e) => {
+      error = e;
+      return true;
+    });
+    assert.ok(await waitForExit(child), "the timed-out child must be killed");
+    await tick();
+  } finally {
+    captured.restore();
+  }
+  assert.match(error.message, /fake-timeout-fragment did not print ready/);
+  assertNoSecretFragment(captured.text(), secret, "timeout forwarded output");
+  assertNoSecretFragment(error.message, secret, "timeout error");
 });

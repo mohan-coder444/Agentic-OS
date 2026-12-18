@@ -840,3 +840,76 @@ test("completed lines are forwarded intact (no partial-needle stripping on full 
   forwarder.flush();
   assert.equal(forwarded.join(""), "progress\nvalue [redacted] end\n");
 });
+
+const PREFIX_CANARY = "synthetic-prefix-test-only-0123456789";
+
+function prefixFragments(prefix) {
+  const fragments = [];
+  for (let i = 0; i + 5 <= prefix.length; i++) fragments.push(prefix.slice(i, i + 5));
+  return fragments;
+}
+
+test("a completed line ending in a long secret prefix is masked; shorter coincidences and benign lines are kept", () => {
+  const forwarded = [];
+  const forwarder = makeRedactingForwarder([PREFIX_CANARY], (text) => forwarded.push(text));
+  forwarder.push("progress\n");
+  forwarder.push(`key=${PREFIX_CANARY.slice(0, 25)}\n`);
+  forwarder.push(`short=${PREFIX_CANARY.slice(0, 4)}\n`);
+  forwarder.push(`five=${PREFIX_CANARY.slice(0, 5)}\n`);
+  forwarder.flush();
+  assert.equal(forwarded.join(""), "progress\nkey=[redacted]\nshort=synt\nfive=[redacted]\n");
+});
+
+test("a completed CRLF line ending in a long secret prefix is masked and keeps its CRLF", () => {
+  const forwarded = [];
+  const forwarder = makeRedactingForwarder([PREFIX_CANARY], (text) => forwarded.push(text));
+  forwarder.push(`key=${PREFIX_CANARY.slice(0, 25)}\r\n`);
+  forwarder.push("progress\r\n");
+  forwarder.flush();
+  assert.equal(forwarded.join(""), "key=[redacted]\r\nprogress\r\n");
+});
+
+test("a long secret prefix split across chunks before the line completes is masked once whole", () => {
+  const forwarded = [];
+  const forwarder = makeRedactingForwarder([PREFIX_CANARY], (text) => forwarded.push(text));
+  forwarder.push(`key=${PREFIX_CANARY.slice(0, 10)}`);
+  forwarder.push(`${PREFIX_CANARY.slice(10, 25)}\r`);
+  forwarder.push("\n");
+  forwarder.flush();
+  assert.equal(forwarded.join(""), "key=[redacted]\r\n");
+});
+
+test("a completed line masks the longest matching secret prefix across all needles, not the first needle found", () => {
+  const short = "abcdefghij9876";
+  const long = "fghij-very-long-unrelated-canary";
+  const forwarded = [];
+  const forwarder = makeRedactingForwarder([short, long], (text) => forwarded.push(text));
+  forwarder.push("key=abcdefghij\n");
+  forwarder.flush();
+  assert.equal(forwarded.join(""), "key=[redacted]\n");
+});
+
+test("an error tail masks a completed long secret prefix even when more lines follow it", async () => {
+  const script = `process.stderr.write(${JSON.stringify(`key=${PREFIX_CANARY.slice(0, 25)}\nafter line\n`)}); process.exit(3);`;
+  const captured = captureStderr();
+  let error;
+  try {
+    const { ready } = startBinary("fake-tail-lines", process.execPath, ["-e", script], {
+      timeoutMs: 5000,
+      secrets: [PREFIX_CANARY],
+    });
+    await assert.rejects(ready, (e) => {
+      error = e;
+      return true;
+    });
+  } finally {
+    captured.restore();
+  }
+  assert.ok(error.message.includes("after line"), `the tail must keep later lines: ${error.message}`);
+  assert.ok(error.message.includes("[redacted]"), `expected the masked prefix in the tail: ${error.message}`);
+  for (const text of [captured.text(), error.message]) {
+    for (const fragment of prefixFragments(PREFIX_CANARY.slice(0, 25))) {
+      assert.ok(!text.includes(fragment), `prefix fragment ${JSON.stringify(fragment)} leaked: ${text}`);
+    }
+  }
+});

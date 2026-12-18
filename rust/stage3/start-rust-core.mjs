@@ -248,6 +248,34 @@ function stripPartialNeedleSuffix(text, secrets) {
   return text.slice(0, end);
 }
 
+// A completed line ending in a secret prefix of at least 5 characters
+// (the child printed the first part of a secret, then a newline) gets
+// that prefix masked. Shorter coincidences, like "synt" at the end of
+// "short=synt", and ordinary words are left alone.
+const PREFIX_MASK_MIN = 5;
+
+function maskLinePrefix(line, secrets) {
+  const cr = line.endsWith("\r") ? "\r" : "";
+  const body = cr ? line.slice(0, -1) : line;
+  let longest = 0;
+  for (const needle of secretNeedles(secrets)) {
+    const maxK = Math.min(needle.length - 1, body.length);
+    for (let k = maxK; k > longest && k >= PREFIX_MASK_MIN; k--) {
+      if (body.endsWith(needle.slice(0, k))) {
+        longest = k;
+        break;
+      }
+    }
+  }
+  return longest ? `${body.slice(0, -longest)}[redacted]${cr}` : line;
+}
+
+function maskCompletedLines(text, secrets) {
+  const parts = text.split("\n");
+  for (let i = 0; i < parts.length - 1; i++) parts[i] = maskLinePrefix(parts[i], secrets);
+  return parts.join("\n");
+}
+
 let composeEnv;
 let coreChild;
 let gatewayChild;
@@ -457,10 +485,11 @@ export function makeRedactingForwarder(secrets = [], write = (text) => process.s
       for (let i = 0; i < segments.length - 1; i++) {
         const line = pendingLine + segments[i];
         pendingLine = "";
-        // Completed lines forward intact apart from redaction:
-        // partial-needle stripping applies only at uncompleted
-        // boundaries (flush / error tail), never to whole lines.
-        write(redactSecrets(line + "\n", secrets));
+        // Completed lines forward intact apart from redaction and
+        // masking of a long secret prefix at line end. Partial-needle
+        // stripping applies only at uncompleted boundaries (flush /
+        // error tail), never to whole lines.
+        write(maskLinePrefix(redactSecrets(line, secrets), secrets) + "\n");
       }
       pendingLine += segments[segments.length - 1];
       if (pendingLine.length > PARTIAL_LINE_CAP) flushOverflow();
@@ -495,7 +524,10 @@ export function startBinary(label, exePath, args, options = {}) {
   // `mongodb://` prefix cannot leave its password/host fragments in
   // the tail either.
   const errorTail = () =>
-    stripPartialNeedleSuffix(redactSecrets(tailRaw, secrets).slice(-ERROR_TAIL_LENGTH), secrets).trim();
+    stripPartialNeedleSuffix(
+      maskCompletedLines(redactSecrets(tailRaw, secrets), secrets).slice(-ERROR_TAIL_LENGTH),
+      secrets,
+    ).trim();
   let timedOut = false;
   let exited = false;
   let exitCode = null;

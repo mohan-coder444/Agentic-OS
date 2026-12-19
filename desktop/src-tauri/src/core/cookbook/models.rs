@@ -192,12 +192,16 @@ pub fn quant_value(table: &[(&str, f64)], quant: &str) -> Option<f64> {
 /// Python's `round()` for a float. `round(x, n)` rounds the exact binary value
 /// to `n` decimal places, ties to even, and returns a float again, so
 /// `round(2.675, 2) == 2.67` and `round(0.5) == 0.0`. CPython returns `x`
-/// unchanged above 22 digits and `0.0 * x` below -22.
+/// unchanged for `ndigits > 22` and `0.0 * x` for `ndigits < -23`.
+///
+/// Digits 0..=22 are exact. Negative digits (-23..=-1) use power-of-ten
+/// scaling instead of CPython's decimal rounding: only -23 and |x| above about
+/// 1e20 can differ there, and no call site uses negative digits.
 pub fn py_round(x: f64, ndigits: i32) -> f64 {
     if ndigits > 22 {
         return x;
     }
-    if ndigits < -22 {
+    if ndigits < -23 {
         return 0.0 * x;
     }
     if ndigits >= 0 {
@@ -272,6 +276,12 @@ pub fn estimate_memory_gb(model: &Value, quant: &str, ctx: i64) -> f64 {
 
 /// Best quant that fits `budget_gb`, halving the context down to 1024 when the
 /// full context does not fit. Pre-quantized models keep their native quant.
+///
+/// Returns only the quant: Python also returned the possibly halved context
+/// and the memory estimate, so a caller that needs those must recompute them.
+/// A null `quantization` maps to the Q4_K_M default here where Python's
+/// `dict.get` yields None; both fall back to the same 0.58 BPP, and no Python
+/// caller reaches that shape today.
 pub fn best_quant_for_budget(model: &Value, budget_gb: f64, ctx: i64) -> Option<String> {
     if is_prequantized(model) {
         let quant = model
@@ -393,8 +403,10 @@ pub fn is_prequantized(model: &Value) -> bool {
     let is_gguf = truthy(model.get("is_gguf")) || truthy(model.get("gguf_sources"));
 
     text.contains("nvfp4")
-        || has_bounded(&text, "fp8")
-        || (!is_gguf && (has_bounded(&text, "8bit") || has_bounded(&text, "int8bit")))
+        || has_bounded(&text, "fp8", Boundary::WithSpace)
+        || (!is_gguf
+            && (has_bounded(&text, "8bit", Boundary::WithSpace)
+                || has_bounded(&text, "int8bit", Boundary::WithSpace)))
         || ["awq", "gptq", "mlx"]
             .iter()
             .any(|marker| text.contains(marker))
@@ -430,7 +442,7 @@ fn normalize_model_entry(mut model: Value) -> Value {
 
 /// `infer_quantization_from_name`, including the check order (NVFP4/MXFP4
 /// before the bounded tokens, `is8` before the family checks).
-fn infer_quantization_from_name(name: &str) -> &'static str {
+pub fn infer_quantization_from_name(name: &str) -> &'static str {
     let n = name.to_lowercase();
     if n.contains("nvfp4") {
         return "NVFP4";
@@ -438,19 +450,19 @@ fn infer_quantization_from_name(name: &str) -> &'static str {
     if n.contains("mxfp4") {
         return "MXFP4";
     }
-    if has_bounded(&n, "nf4") {
+    if has_bounded(&n, "nf4", Boundary::Strict) {
         return "NF4";
     }
-    if has_bounded(&n, "fp4") {
+    if has_bounded(&n, "fp4", Boundary::Strict) {
         return "FP4";
     }
-    if has_bounded(&n, "w4a16") {
+    if has_bounded(&n, "w4a16", Boundary::Strict) {
         return "W4A16";
     }
-    if has_bounded(&n, "w8a8") {
+    if has_bounded(&n, "w8a8", Boundary::Strict) {
         return "W8A8";
     }
-    if has_bounded(&n, "w8a16") {
+    if has_bounded(&n, "w8a16", Boundary::Strict) {
         return "W8A16";
     }
     let is8 = n.contains("8bit") || n.contains("8-bit") || n.contains("int8");
@@ -478,8 +490,19 @@ fn infer_quantization_from_name(name: &str) -> &'static str {
     ""
 }
 
-/// Python `re` token match `(^|[-_/])token($|[-_/\s])`.
-fn has_bounded(text: &str, token: &str) -> bool {
+/// Boundary rules for Python `re` token matches. Python uses two classes:
+/// quantization inference (`models.py:86-95`) accepts only `-`, `_`, `/`, start
+/// and end, while the prequantized checks (`models.py:130-131`) also accept
+/// whitespace on the trailing side.
+#[derive(Clone, Copy)]
+enum Boundary {
+    Strict,
+    WithSpace,
+}
+
+/// Python `re` token match: `(^|[-_/])token($|[-_/])` for [`Boundary::Strict`],
+/// with `\s` added to the trailing class for [`Boundary::WithSpace`].
+fn has_bounded(text: &str, token: &str, boundary: Boundary) -> bool {
     let mut from = 0;
     while let Some(pos) = text[from..].find(token) {
         let start = from + pos;
@@ -488,10 +511,16 @@ fn has_bounded(text: &str, token: &str) -> bool {
             .chars()
             .next_back()
             .is_none_or(|c| matches!(c, '-' | '_' | '/'));
-        let after_ok = text[end..]
-            .chars()
-            .next()
-            .is_none_or(|c| c == '-' || c == '_' || c == '/' || c.is_whitespace());
+        let after_ok = match boundary {
+            Boundary::Strict => text[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| matches!(c, '-' | '_' | '/')),
+            Boundary::WithSpace => text[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| c == '-' || c == '_' || c == '/' || c.is_whitespace()),
+        };
         if before_ok && after_ok {
             return true;
         }

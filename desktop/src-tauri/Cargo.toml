@@ -39,8 +39,9 @@ sha1 = "0.10"
 getrandom = "0.3"
 rfd = { version = "0.15", default-features = false }
 serde = { version = "1", features = ["derive"] }
-# float_roundtrip: parse every JSON float to the nearest f64, so oracle values
-# captured from Python compare bit for bit (default serde_json is off by 1 ulp).
+# float_roundtrip: crate-wide on purpose; parse every JSON float to the nearest
+# f64. Moves JSON parsing closer to Node's and lets the Python-captured oracle
+# compare bit for bit (default serde_json is 1 ulp off).
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.10"
 socket2 = "0.6"

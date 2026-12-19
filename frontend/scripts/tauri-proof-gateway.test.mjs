@@ -88,58 +88,53 @@ function fakeFetch(downByPort, calls) {
   };
 }
 
-test("Tauri probe passes when all four services answer /api and port 8005 is free", async () => {
+test("Tauri preflight needs only agent and cookbook online before the app starts", async () => {
   const calls = [];
-  let checkedPort = null;
+  const checked = [];
   const result = await checkTauriGatewayPrerequisite({
-    fetchImpl: fakeFetch({}, calls),
-    isPortFree: async (port) => {
-      checkedPort = port;
+    fetchImpl: fakeFetch({ 8001: "throw", 8002: "throw" }, calls),
+    isPortFree: async (port, host) => {
+      checked.push([port, host]);
       return true;
     },
   });
   assert.equal(result.ok, true);
-  assert.equal(checkedPort, 8005);
+  for (const port of [8001, 8002, 8005]) {
+    for (const host of ["127.0.0.1", "::1"]) {
+      assert.ok(checked.some(([p, h]) => p === port && h === host));
+    }
+  }
   assert.deepEqual(
     calls.map((url) => new URL(url).port).sort(),
-    ["8001", "8002", "8003", "8004"],
+    ["8003", "8004"],
   );
   for (const url of calls) assert.equal(new URL(url).pathname, "/api");
 });
 
-test("Tauri probe names the first down service in auth, chat, agent, cookbook order", async () => {
-  const portFree = async () => true;
-  const chatAndCookbookDown = await checkTauriGatewayPrerequisite({
-    fetchImpl: fakeFetch({ 8002: "throw", 8004: 500 }, []),
-    isPortFree: portFree,
-  });
-  assert.equal(chatAndCookbookDown.ok, false);
-  assert.equal(chatAndCookbookDown.reason, "service-down");
-  assert.equal(chatAndCookbookDown.service.name, "chat");
-  assert.equal(chatAndCookbookDown.service.port, 8002);
-  assert.equal(chatAndCookbookDown.detail, "chat service is not answering on 127.0.0.1:8002");
-
-  const authDown = await checkTauriGatewayPrerequisite({
-    fetchImpl: fakeFetch({ 8001: 500, 8003: "throw" }, []),
-    isPortFree: portFree,
-  });
-  assert.equal(authDown.ok, false);
-  assert.equal(authDown.service.name, "auth");
-  assert.equal(authDown.detail, "auth service is not answering on 127.0.0.1:8001");
+test("Tauri preflight reports unavailable external services in agent, cookbook order", async () => {
+  for (const [down, expected] of [[{ 8003: "throw", 8004: 500 }, "agent"], [{ 8004: 500 }, "cookbook"]]) {
+    const result = await checkTauriGatewayPrerequisite({
+      fetchImpl: fakeFetch(down, []),
+      isPortFree: async () => true,
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.reason, "service-down");
+    assert.equal(result.service.name, expected);
+  }
 });
 
-test("Tauri probe blocks when port 8005 is already held", async () => {
-  const result = await checkTauriGatewayPrerequisite({
-    fetchImpl: fakeFetch({}, []),
-    isPortFree: async () => false,
-  });
-  assert.equal(result.ok, false);
-  assert.equal(result.reason, "port-held");
-  assert.equal(result.port, 8005);
-  assert.equal(
-    result.detail,
-    "port 8005 is already in use; close the running app or the old Docker gateway",
-  );
+test("a listener on either loopback blocks each embedded service port", async () => {
+  for (const heldPort of [8001, 8002, 8005]) {
+    for (const heldHost of ["127.0.0.1", "::1"]) {
+      const result = await checkTauriGatewayPrerequisite({
+        fetchImpl: fakeFetch({}, []),
+        isPortFree: async (port, host) => port !== heldPort || host !== heldHost,
+      });
+      assert.equal(result.ok, false);
+      assert.equal(result.reason, "port-held");
+      assert.equal(result.port, heldPort);
+    }
+  }
 });
 
 test("defaultPortFree detects a real 127.0.0.1 holder and a free port", async () => {
@@ -181,12 +176,26 @@ test("Electron path is not affected: the Tauri probe is never invoked", async ()
   assert.equal(portChecks, 0);
 });
 
-test("waitForEmbeddedGateway succeeds when /auth/me eventually answers 401", async () => {
+test("a responding gateway cannot mask unavailable embedded auth or chat", async () => {
+  for (const down of ["/auth/api", "/chat/api"]) {
+    const ok = await waitForEmbeddedGateway({
+      timeoutMs: 0,
+      fetchImpl: async (url) => {
+        const path = new URL(url).pathname;
+        return { status: path === down ? 503 : path === "/auth/me" ? 401 : 200 };
+      },
+    });
+    assert.equal(ok, false, down);
+  }
+});
+
+test("waitForEmbeddedGateway succeeds when both services are up and /auth/me eventually answers 401", async () => {
   let attempts = 0;
   const ok = await waitForEmbeddedGateway({
     timeoutMs: 5000,
     intervalMs: 1,
-    fetchImpl: async () => {
+    fetchImpl: async (url) => {
+      if (new URL(url).pathname !== "/auth/me") return { status: 200 };
       attempts += 1;
       if (attempts === 1) throw new Error("not up yet");
       if (attempts === 2) return { status: 500 };
@@ -201,7 +210,7 @@ test("waitForEmbeddedGateway fails after the timeout when /auth/me never answers
   const ok = await waitForEmbeddedGateway({
     timeoutMs: 40,
     intervalMs: 5,
-    fetchImpl: async () => ({ status: 503 }),
+    fetchImpl: async (url) => ({ status: new URL(url).pathname === "/auth/me" ? 503 : 200 }),
   });
   assert.equal(ok, false);
 });

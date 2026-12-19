@@ -560,9 +560,8 @@ async function main() {
     summary.prerequisites.firebaseWebConfig = true;
     pass("firebase web configuration", "public desktop build values read from the configured root");
 
-    // Tauri mode: nothing listens on 8005 until the app launches (it owns
-    // the embedded gateway), so probe the four services directly and
-    // require 8005 free. Electron mode keeps checkGateway() unchanged.
+    // Tauri starts auth, chat and the gateway itself. Only the agent
+    // and cookbook should already be serving before launch.
     const gatewayResult = await runGatewayPrerequisite({
       tauriMode,
       checkElectronGateway: checkGateway,
@@ -652,7 +651,7 @@ async function main() {
       if (!embeddedUp) {
         fail(
           "embedded gateway answers",
-          `${GATEWAY}/auth/me did not answer 401 or 200 within 30 s of the first launch`,
+          `${GATEWAY} did not answer /auth/me (401 or 200), /auth/api and /chat/api (200) within 30 s of launch`,
         );
         throw new Error("embedded-gateway-missing");
       }

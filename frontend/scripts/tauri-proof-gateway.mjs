@@ -1,21 +1,14 @@
 // Pure helpers for running the desktop attendance proof (Tauri mode)
 // against the gateway embedded in the app (port 8005, owned by the app).
 //
-// In Tauri mode nothing listens on 8005 before the app launches, so the
-// old Docker-gateway prerequisite cannot apply. Instead the proof checks
-// the four backend services directly, requires 8005 to be free for the
-// app, seeds each disposable profile with the project folder, and after
-// the first launch waits for the embedded gateway to answer. Electron
-// mode keeps its original gateway check untouched (see
-// runGatewayPrerequisite).
+// Only agent and cookbook run before launch. Auth, chat and the gateway
+// bind both loopbacks in the desktop process. Check them after launch.
 
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import net from "node:net";
 import { join, resolve } from "node:path";
 
 export const TAURI_SERVICES = Object.freeze([
-  { name: "auth", port: 8001 },
-  { name: "chat", port: 8002 },
   { name: "agent", port: 8003 },
   { name: "cookbook", port: 8004 },
 ]);
@@ -56,22 +49,16 @@ export async function seedProfileSettings(profileDir, folder) {
   return { file, written: true };
 }
 
-// The embedded gateway binds 127.0.0.1:8005, so probe that address: a
-// holder on any other stack must not let the check pass either way, and
-// a 127.0.0.1 holder must not be missed.
-export function defaultPortFree(port) {
+export function defaultPortFree(port, host = "127.0.0.1") {
   return new Promise((done) => {
     const server = net.createServer();
     server.once("error", () => done(false));
     server.once("listening", () => server.close(() => done(true)));
-    server.listen(port, "127.0.0.1");
+    server.listen(port, host);
   });
 }
 
-// Tauri prerequisite: all four services answer GET /api with 200
-// (concurrently, 3 s timeout each) and nothing holds port 8005, so the
-// app can own it. The first down service is reported in the fixed
-// auth, chat, agent, cookbook order.
+// A legacy auth/chat listener would leave the proof on the Start screen.
 export async function checkTauriGatewayPrerequisite({
   fetchImpl = globalThis.fetch,
   isPortFree = defaultPortFree,
@@ -102,19 +89,22 @@ export async function checkTauriGatewayPrerequisite({
       detail: `${service.name} service is not answering on 127.0.0.1:${service.port}`,
     };
   }
-  if (!(await isPortFree(gatewayPort))) {
-    return {
-      ok: false,
-      reason: "port-held",
-      port: gatewayPort,
-      detail: `port ${gatewayPort} is already in use; close the running app or the old Docker gateway`,
-    };
+  for (const port of [8001, 8002, gatewayPort]) {
+    for (const host of ["127.0.0.1", "::1"]) {
+      if (!(await isPortFree(port, host))) {
+        return {
+          ok: false,
+          reason: "port-held",
+          port,
+          detail: `port ${port} is unavailable on ${host}; check for a running app or legacy Docker service`,
+        };
+      }
+    }
   }
   return {
     ok: true,
     reason: "ok",
-    detail:
-      "all four services answer on 127.0.0.1:8001-8004; port 8005 is free for the in-app gateway",
+    detail: "agent and cookbook answer; both loopbacks are free for auth, chat and the gateway",
   };
 }
 
@@ -134,8 +124,8 @@ export async function runGatewayPrerequisite({
   return { mode: "tauri", ...result };
 }
 
-// After the first Tauri launch the app binds its embedded gateway in the
-// background. Poll /auth/me until it answers 401 (anonymous) or 200.
+// An anonymous /auth/me can return 401 from the gateway alone. Require
+// successful proxying to both embedded services in the same attempt.
 export async function waitForEmbeddedGateway({
   fetchImpl = globalThis.fetch,
   url = EMBEDDED_GATEWAY_URL,
@@ -145,11 +135,15 @@ export async function waitForEmbeddedGateway({
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     try {
-      const response = await fetchImpl(url, {
-        signal: AbortSignal.timeout(3000),
-        redirect: "error",
-      });
-      if (response.status === 401 || response.status === 200) return true;
+      const options = { signal: AbortSignal.timeout(3000), redirect: "error" };
+      const [me, auth, chat] = await Promise.all([
+        fetchImpl(url, options),
+        fetchImpl(new URL("/auth/api", url).href, options),
+        fetchImpl(new URL("/chat/api", url).href, options),
+      ]);
+      if ((me.status === 401 || me.status === 200) && auth.status === 200 && chat.status === 200) {
+        return true;
+      }
     } catch {
       // Not up yet.
     }

@@ -15,9 +15,10 @@
 // verifier before any database use, and the key check still runs
 // before any body. A background loop retries the connection every
 // 3 s (RC3's `connectDB.js` pattern) and swaps in the real stores
-// when it answers; superseded generations are discarded under the
-// slots lock, so a late result from a previous folder can never
-// become current again.
+// when it answers; superseded generations are cancelled (init token
+// plus task abort, checked before the index phase) and discarded
+// under the slots lock, so a late result from a previous folder can
+// never become current again — nor reach index creation at all.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -39,17 +40,20 @@ use super::db::Db;
 use super::errors::{Code, fail};
 use super::firebase::{GoogleVerifier, IdTokenVerifier};
 use super::http::json_response;
-use crate::gateway::config::Secret;
 use crate::gateway::session::RedisClient;
 use crate::server::Server;
 
 #[cfg(test)]
-use crate::gateway::config::RedisTarget;
+use crate::gateway::config::{RedisTarget, Secret};
 
 /// How often the bind loop retries a failed pair bind.
 const BIND_RETRY: Duration = Duration::from_secs(2);
 /// How often the database init loop retries until MongoDB answers.
 const CONNECT_RETRY: Duration = Duration::from_secs(3);
+/// Bound for releasing a just-bound listener whose pair failed (or
+/// whose publication lost the race with stop): a graceful shutdown
+/// must never wait unbounded on a connection.
+const ROLLBACK_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How one of the core's ports stands. `Starting` is transient by
 /// construction (the first bind attempt settles it within
@@ -87,6 +91,18 @@ impl CoreState {
             CoreState::Failed => Some(format!("The {service} service could not start.")),
         }
     }
+
+    /// Whether the gateway may forward this service's traffic: only
+    /// while the port is known to be ours (listening) or known to be
+    /// the corresponding legacy Docker service (confirmed publish
+    /// mapping). Unknown, starting, failed and foreign holders are
+    /// never forwarded to.
+    pub fn forwarding_allowed(&self) -> bool {
+        matches!(
+            self,
+            CoreState::Listening | CoreState::PortBusy { by_docker: true }
+        )
+    }
 }
 
 /// Who holds a port, asked once per failed bind-retry cycle (never on
@@ -101,21 +117,58 @@ pub trait PortHolderChecker: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
 }
 
-/// One successful database connection: the shared client plus the two
-/// stores built over it.
+/// Who may receive traffic is told every time a port state changes,
+/// so forwarding authorization is revoked the moment a listener is
+/// lost, retired or stopped — not at the next status poll. The desktop
+/// passes a gateway adapter; tests pass recorders.
+pub trait OwnershipSink: Send + Sync {
+    fn set_core_states(&self, auth: CoreState, chat: CoreState);
+}
+
+/// Cancellation for one database-init generation. Replacement, clear
+/// and stop cancel the token (and abort the init task); the connector
+/// checks it between phases so obsolete work — above all index
+/// creation — never starts after supersession.
+#[derive(Clone, Default)]
+pub struct InitCancel {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl InitCancel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+}
+
+/// One successful database connection: the two stores over the one
+/// shared client. No client handle travels further: the auth router
+/// never queries one directly (its store does), so no second pool is
+/// ever created for the degraded phase.
 #[derive(Clone)]
 pub(crate) struct ConnectedCore {
-    pub db: Db,
     pub users: Arc<dyn UserStore>,
     pub chat: Arc<dyn ChatStore>,
 }
 
 /// Connects to MongoDB and builds the real stores. One attempt: the
-/// lifecycle owns the retry loop. The default implementation pings
-/// (bounded by the client's 3 s server-selection timeout) and verifies
-/// the indexes (Decision 12) before reporting success.
+/// lifecycle owns the retry loop and passes the generation's
+/// cancellation token, which the connector checks between phases.
+/// The default implementation pings (bounded by the client's 3 s
+/// server-selection timeout) and verifies the indexes (Decision 12)
+/// before reporting success.
 pub(crate) type Connector = Arc<
-    dyn Fn(&CoreConfig) -> Pin<Box<dyn Future<Output = Result<ConnectedCore, ()>> + Send>>
+    dyn Fn(
+            &CoreConfig,
+            &InitCancel,
+        ) -> Pin<Box<dyn Future<Output = Result<ConnectedCore, ()>> + Send>>
         + Send
         + Sync,
 >;
@@ -167,6 +220,9 @@ struct Inner {
     verifier_factory: VerifierFactory,
     connect_retry: Duration,
     bind_retry: Duration,
+    init_cancel: Mutex<Option<InitCancel>>,
+    init_task: Mutex<Option<tokio::task::AbortHandle>>,
+    ownership: Mutex<Option<Arc<dyn OwnershipSink>>>,
 }
 
 async fn dispatch(slots: &Arc<Mutex<Slots>>, kind: Kind, request: Request) -> Response {
@@ -207,20 +263,29 @@ async fn chat_dispatch(State(slots): State<Arc<Mutex<Slots>>>, request: Request)
 
 fn default_connector(
     config: &CoreConfig,
+    cancel: &InitCancel,
 ) -> Pin<Box<dyn Future<Output = Result<ConnectedCore, ()>> + Send>> {
     let config = config.clone();
+    let cancel = cancel.clone();
     Box::pin(async move {
         // Replay is refused here by construction: the desktop app never
         // passes `replay = true`, and the loader has no such hook.
         let db = Db::connect(&config.mongo_uri, false)
             .await
             .map_err(|_| ())?;
+        if cancel.is_cancelled() {
+            return Err(());
+        }
         db.ping().await.map_err(|_| ())?;
+        // The write phase starts only while this generation is current:
+        // a superseded attempt must never reach index creation.
+        if cancel.is_cancelled() {
+            return Err(());
+        }
         db.ensure_indexes().await.map_err(|_| ())?;
         Ok(ConnectedCore {
             users: Arc::new(MongoUserStore::new(db.clone())),
-            chat: Arc::new(MongoChatStore::new(db.clone())),
-            db,
+            chat: Arc::new(MongoChatStore::new(db)),
         })
     })
 }
@@ -231,17 +296,16 @@ fn default_verifier(config: &CoreConfig) -> Arc<dyn IdTokenVerifier> {
 
 /// Builds the two inner routers for one configuration phase: `users`
 /// and `chat` are the stores in force (failing ones while the database
-/// connection is pending, the real ones after). `db` fills the auth
-/// state's client slot, which the handlers never query directly.
+/// connection is pending, the real ones after). The same protected
+/// builders as the standalone binary — stores only, no client: the
+/// degraded phase needs no second MongoDB pool.
 fn build_routers(
     config: &CoreConfig,
-    db: Db,
     users: Arc<dyn UserStore>,
     chat: Arc<dyn ChatStore>,
     verifier: Arc<dyn IdTokenVerifier>,
 ) -> (Router, Router) {
     let auth = auth_router(AuthState::new(
-        db,
         users,
         RedisClient::new(config.redis.clone()),
         config.jwt_secret.clone(),
@@ -264,17 +328,11 @@ fn failing_stores() -> (Arc<dyn UserStore>, Arc<dyn ChatStore>) {
     (Arc::new(users), Arc::new(chat))
 }
 
-/// A parse-only handle for the auth state's unused client slot while
-/// the real connection is pending (the same lazy handle the auth
-/// tests build). Connecting is lazy in the driver, so this never
-/// waits on the network.
-async fn placeholder_db() -> Result<Db, ()> {
-    Db::connect(
-        &Secret::new("mongodb://127.0.0.1:1/nexus-core-placeholder"),
-        false,
-    )
-    .await
-    .map_err(|_| ())
+/// Releases a just-bound listener within a fixed bound (pair rollback
+/// and lost publication races): graceful shutdown of a socket with a
+/// dying connection must never wait unbounded.
+async fn shutdown_bounded(server: Server) {
+    let _ = tokio::time::timeout(ROLLBACK_TIMEOUT, server.shutdown()).await;
 }
 
 /// The in-app core handle. Clone it freely: clones share one pair of
@@ -328,6 +386,9 @@ impl CoreHandle {
                 verifier_factory,
                 connect_retry,
                 bind_retry,
+                init_cancel: Mutex::new(None),
+                init_task: Mutex::new(None),
+                ownership: Mutex::new(None),
             }),
         }
     }
@@ -372,20 +433,43 @@ impl CoreHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn set_auth_state(&self, state: CoreState) {
+    /// Publishes both port states as one step (the bind loop's cycle
+    /// outcome), then notifies the ownership sink once.
+    fn publish_states(&self, auth: CoreState, chat: CoreState) {
         *self
             .inner
             .auth_state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
-    }
-
-    fn set_chat_state(&self, state: CoreState) {
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = auth;
         *self
             .inner
             .chat_state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = chat;
+        self.notify_ownership();
+    }
+
+    /// Installs the forwarding-ownership sink (the desktop's gateway
+    /// adapter) and tells it the current states at once.
+    pub fn set_ownership_sink(&self, sink: Arc<dyn OwnershipSink>) {
+        *self
+            .inner
+            .ownership
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
+        self.notify_ownership();
+    }
+
+    fn notify_ownership(&self) {
+        let sink = self
+            .inner
+            .ownership
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(sink) = sink {
+            sink.set_core_states(self.auth_state(), self.chat_state());
+        }
     }
 
     fn install_if_current(
@@ -414,72 +498,121 @@ impl CoreHandle {
     }
 
     /// Sleeps `total` in slices, reporting whether the wait was cut
-    /// short by a stop or a newer generation. Exit and folder changes
-    /// therefore never wait out a full retry interval.
-    async fn sleep_sliced(&self, generation: Option<u64>, total: Duration) -> bool {
+    /// short by a stop, a newer generation, or a cancelled init token.
+    /// Exit and folder changes therefore never wait out a full retry
+    /// interval.
+    async fn sleep_sliced(
+        &self,
+        generation: Option<u64>,
+        token: Option<&InitCancel>,
+        total: Duration,
+    ) -> bool {
+        let cut = |this: &Self| match generation {
+            Some(g) => this.superseded(g) || token.is_some_and(|token| token.is_cancelled()),
+            None => this.inner.stop.load(Ordering::SeqCst),
+        };
         let steps = total.as_millis().div_ceil(100).max(1) as usize;
         for _ in 0..steps {
-            let cut = match generation {
-                Some(g) => self.superseded(g),
-                None => self.inner.stop.load(Ordering::SeqCst),
-            };
-            if cut {
+            if cut(self) {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        match generation {
-            Some(g) => self.superseded(g),
-            None => self.inner.stop.load(Ordering::SeqCst),
+        cut(self)
+    }
+
+    /// Cancels the pending init generation, if any: the token stops
+    /// the connector between phases and the abort drops its future,
+    /// so no obsolete connection work — index creation included —
+    /// proceeds past this point.
+    fn cancel_init(&self) {
+        let token = self
+            .inner
+            .init_cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(token) = token {
+            token.cancel();
+        }
+        let task = self
+            .inner
+            .init_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(task) = task {
+            task.abort();
         }
     }
 
     /// Installs `config` as the current generation: degraded inner
     /// routers at once (keyed routes fail fast until MongoDB answers),
     /// then a background loop that retries the connection and swaps in
-    /// the real stores. Applying supersedes any pending init.
-    pub async fn apply_config(&self, config: CoreConfig) {
+    /// the real stores. Synchronous: no await stands between the
+    /// generation bump and the install, so a concurrent clear/selection
+    /// either lands entirely before (and wins) or entirely after.
+    /// Applying supersedes — and cancels — any pending init.
+    pub fn apply_config(&self, config: CoreConfig) {
         let generation = {
             let mut slots = self.lock_slots();
             slots.generation += 1;
             slots.generation
         };
+        self.cancel_init();
         let verifier = (self.inner.verifier_factory)(&config);
-        let db = match placeholder_db().await {
-            Ok(db) => db,
-            Err(()) => {
-                self.clear();
-                return;
-            }
-        };
         let (users, chat) = failing_stores();
-        let (auth, chat_routers) = build_routers(&config, db, users, chat, verifier.clone());
+        let (auth, chat_routers) = build_routers(&config, users, chat, verifier.clone());
         if !self.install_if_current(generation, Some(auth), Some(chat_routers), true) {
             return;
         }
-        let handle = self.clone();
-        tokio::spawn(async move {
-            handle.init_loop(generation, config, verifier).await;
-        });
+        let token = InitCancel::new();
+        *self
+            .inner
+            .init_cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(token.clone());
+        // Every production caller runs inside the Tauri/Tokio runtime.
+        // Outside one (plain synchronous tests) the degraded routers
+        // above still install; only the background connect loop is
+        // skipped rather than panicking on `tokio::spawn`.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let handle = self.clone();
+            let task = runtime.spawn(async move {
+                handle.init_loop(generation, config, verifier, token).await;
+            });
+            *self
+                .inner
+                .init_task
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task.abort_handle());
+        }
     }
 
     /// Returns to the unconfigured state and supersedes any pending
     /// init: the previous folder's credentials and database become
-    /// unavailable at once, and a late connection result is discarded.
+    /// unavailable at once, pending connection work is cancelled, and
+    /// a late connection result is discarded.
     pub fn clear(&self) {
         let mut slots = self.lock_slots();
         slots.generation += 1;
         slots.auth = None;
         slots.chat = None;
         slots.configured = false;
+        drop(slots);
+        self.cancel_init();
     }
 
-    /// Stops the bind-retry and init loops (called on exit). Bound
-    /// servers are taken down by `shutdown_servers_bounded`.
+    /// Stops the bind-retry and init loops (called on exit) and cancels
+    /// pending init work. Bound servers are taken down by
+    /// `shutdown_servers_bounded`.
     pub fn stop(&self) {
         self.inner.stop.store(true, Ordering::SeqCst);
-        let mut slots = self.lock_slots();
-        slots.generation += 1;
+        {
+            let mut slots = self.lock_slots();
+            slots.generation += 1;
+        }
+        self.cancel_init();
     }
 
     async fn init_loop(
@@ -487,29 +620,25 @@ impl CoreHandle {
         generation: u64,
         config: CoreConfig,
         verifier: Arc<dyn IdTokenVerifier>,
+        token: InitCancel,
     ) {
         loop {
-            if self.superseded(generation) {
+            if self.superseded(generation) || token.is_cancelled() {
                 return;
             }
-            match (self.inner.connector)(&config).await {
+            match (self.inner.connector)(&config, &token).await {
                 Ok(connected) => {
-                    if self.superseded(generation) {
+                    if self.superseded(generation) || token.is_cancelled() {
                         return;
                     }
-                    let (auth, chat) = build_routers(
-                        &config,
-                        connected.db,
-                        connected.users,
-                        connected.chat,
-                        verifier,
-                    );
+                    let (auth, chat) =
+                        build_routers(&config, connected.users, connected.chat, verifier);
                     let _ = self.install_if_current(generation, Some(auth), Some(chat), true);
                     return;
                 }
                 Err(()) => {
                     if self
-                        .sleep_sliced(Some(generation), self.inner.connect_retry)
+                        .sleep_sliced(Some(generation), Some(&token), self.inner.connect_retry)
                         .await
                     {
                         return;
@@ -520,11 +649,14 @@ impl CoreHandle {
     }
 
     /// Binds auth on `auth_port` and chat on `chat_port` — per port
-    /// both loopbacks or neither, and across the pair all or nothing:
-    /// if the chat bind fails the auth listeners shut down before the
-    /// retry. Runs until both bind (the servers are then held in the
-    /// handle) or until `stop`. A port held by anything is recorded
-    /// per port, refined by one bounded docker check per cycle.
+    /// both loopbacks or neither, and across the pair all or nothing.
+    /// Every cycle attempts BOTH ports (even when the first is held),
+    /// so each port's ownership is validated every cycle; a port that
+    /// bound while its pair failed is released with a bounded rollback
+    /// before the retry. Runs until both bind (the servers are then
+    /// held in the handle) or until `stop`. Publication rechecks stop
+    /// under the servers lock: a bind that loses that race is disposed
+    /// of bounded, never stored.
     pub async fn run_bind_loop(
         self,
         auth_port: u16,
@@ -532,48 +664,65 @@ impl CoreHandle {
         checker: Arc<dyn PortHolderChecker>,
     ) {
         while !self.inner.stop.load(Ordering::SeqCst) {
-            match crate::server::serve_router(self.inner.auth_outer.clone(), auth_port).await {
-                Ok(auth_server) => {
-                    self.set_auth_state(CoreState::Listening);
-                    match crate::server::serve_router(self.inner.chat_outer.clone(), chat_port)
-                        .await
-                    {
-                        Ok(chat_server) => {
-                            self.set_chat_state(CoreState::Listening);
-                            *self
-                                .inner
-                                .servers
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                Some((auth_server, chat_server));
-                            return;
-                        }
-                        Err(error) => {
-                            auth_server.shutdown().await;
-                            self.set_auth_state(CoreState::Starting);
-                            if error.kind() == std::io::ErrorKind::AddrInUse {
-                                let by_docker =
-                                    checker.docker_holds(Kind::Chat.service(), chat_port).await;
-                                self.set_chat_state(CoreState::PortBusy { by_docker });
-                            } else {
-                                self.set_chat_state(CoreState::Failed);
-                            }
-                        }
+            let auth_res =
+                crate::server::serve_router(self.inner.auth_outer.clone(), auth_port).await;
+            let chat_res =
+                crate::server::serve_router(self.inner.chat_outer.clone(), chat_port).await;
+            match (auth_res, chat_res) {
+                (Ok(auth_server), Ok(chat_server)) => {
+                    // Publication lock: recheck stop while holding the
+                    // servers slot. A bind that loses this race is
+                    // disposed of bounded and never stored, so a late
+                    // successful bind can neither resurrect the pair
+                    // after stop nor leak past shutdown.
+                    let mut slot = self
+                        .inner
+                        .servers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if self.inner.stop.load(Ordering::SeqCst) {
+                        drop(slot);
+                        shutdown_bounded(auth_server).await;
+                        shutdown_bounded(chat_server).await;
+                        return;
                     }
+                    *slot = Some((auth_server, chat_server));
+                    drop(slot);
+                    self.publish_states(CoreState::Listening, CoreState::Listening);
+                    return;
                 }
-                Err(error) => {
-                    if error.kind() == std::io::ErrorKind::AddrInUse {
-                        let by_docker = checker.docker_holds(Kind::Auth.service(), auth_port).await;
-                        self.set_auth_state(CoreState::PortBusy { by_docker });
-                        if !matches!(self.chat_state(), CoreState::PortBusy { .. }) {
-                            self.set_chat_state(CoreState::Starting);
+                (auth_res, chat_res) => {
+                    // Record both ports from this cycle's attempts
+                    // (docker refinement only for a busy port), roll
+                    // back any bound listener bounded, then publish.
+                    let auth_state = match &auth_res {
+                        Ok(_) => CoreState::Starting,
+                        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                            let by_docker =
+                                checker.docker_holds(Kind::Auth.service(), auth_port).await;
+                            CoreState::PortBusy { by_docker }
                         }
-                    } else {
-                        self.set_auth_state(CoreState::Failed);
+                        Err(_) => CoreState::Failed,
+                    };
+                    let chat_state = match &chat_res {
+                        Ok(_) => CoreState::Starting,
+                        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                            let by_docker =
+                                checker.docker_holds(Kind::Chat.service(), chat_port).await;
+                            CoreState::PortBusy { by_docker }
+                        }
+                        Err(_) => CoreState::Failed,
+                    };
+                    if let Ok(server) = auth_res {
+                        shutdown_bounded(server).await;
                     }
+                    if let Ok(server) = chat_res {
+                        shutdown_bounded(server).await;
+                    }
+                    self.publish_states(auth_state, chat_state);
                 }
             }
-            if self.sleep_sliced(None, self.inner.bind_retry).await {
+            if self.sleep_sliced(None, None, self.inner.bind_retry).await {
                 return;
             }
         }
@@ -678,7 +827,7 @@ mod tests {
 
         fn connector(self: &Arc<Self>) -> Connector {
             let script = self.clone();
-            Arc::new(move |_config: &CoreConfig| {
+            Arc::new(move |_config: &CoreConfig, _cancel: &InitCancel| {
                 let script = script.clone();
                 Box::pin(async move {
                     script.calls.fetch_add(1, AtomicOrdering::SeqCst);
@@ -701,12 +850,6 @@ mod tests {
         }
     }
 
-    async fn lazy_db() -> Db {
-        Db::connect(&Secret::new("mongodb://127.0.0.1:27017/test"), false)
-            .await
-            .expect("lazy db handle")
-    }
-
     async fn working_core(title: &str) -> ConnectedCore {
         let chat = Arc::new(FakeChatStore::new());
         let now = SystemTime::now();
@@ -719,7 +862,6 @@ mod tests {
             version: 0,
         });
         ConnectedCore {
-            db: lazy_db().await,
             users: Arc::new(InMemoryUserStore::new()),
             chat,
         }
@@ -863,9 +1005,7 @@ mod tests {
             Duration::from_millis(50),
             Duration::from_millis(100),
         );
-        handle
-            .apply_config(test_config(redis_port, "key-test"))
-            .await;
+        handle.apply_config(test_config(redis_port, "key-test"));
         assert!(handle.is_configured());
 
         // Health answers while the database is still connecting.
@@ -971,9 +1111,7 @@ mod tests {
             Duration::from_millis(50),
             Duration::from_millis(100),
         );
-        handle
-            .apply_config(test_config(redis_port, "key-test"))
-            .await;
+        handle.apply_config(test_config(redis_port, "key-test"));
         until_chat_contains(&handle, "After retries", "key-test").await;
         assert_eq!(script.calls.load(AtomicOrdering::SeqCst), 3);
         handle.stop();
@@ -990,7 +1128,7 @@ mod tests {
         // folder B's always answers at once.
         let connector: Connector = {
             let gate_a = gate_a.clone();
-            Arc::new(move |config: &CoreConfig| {
+            Arc::new(move |config: &CoreConfig, _cancel: &InitCancel| {
                 let gate_a = gate_a.clone();
                 let core_a = core_a.clone();
                 let core_b = core_b.clone();
@@ -1012,9 +1150,9 @@ mod tests {
             Duration::from_millis(100),
         );
         // Folder A: init blocked at the gate.
-        handle.apply_config(test_config(redis_port, "key-a")).await;
+        handle.apply_config(test_config(redis_port, "key-a"));
         // Folder B takes over and connects at once.
-        handle.apply_config(test_config(redis_port, "key-b")).await;
+        handle.apply_config(test_config(redis_port, "key-b"));
         until_chat_contains(&handle, "B-current", "key-b").await;
 
         // A's late connection completes now — and must be discarded.
@@ -1046,9 +1184,7 @@ mod tests {
             Duration::from_millis(50),
             Duration::from_millis(100),
         );
-        handle
-            .apply_config(test_config(redis_port, "key-test"))
-            .await;
+        handle.apply_config(test_config(redis_port, "key-test"));
         assert!(handle.is_configured());
         handle.clear();
         assert!(!handle.is_configured());
@@ -1260,5 +1396,128 @@ mod tests {
         );
         assert_eq!(CoreState::Listening.unavailable_detail("auth", 8001), None);
         let _ = std::io::stdout().flush();
+    }
+
+    #[test]
+    fn forwarding_is_allowed_only_for_own_or_docker_confirmed_ports() {
+        assert!(CoreState::Listening.forwarding_allowed());
+        assert!(CoreState::PortBusy { by_docker: true }.forwarding_allowed());
+        assert!(!CoreState::PortBusy { by_docker: false }.forwarding_allowed());
+        assert!(!CoreState::Starting.forwarding_allowed());
+        assert!(!CoreState::Failed.forwarding_allowed());
+    }
+
+    #[tokio::test]
+    async fn superseded_init_is_cancelled_before_its_index_phase() {
+        let redis_port = start_stub_redis().await;
+        let gate_a = Arc::new(tokio::sync::Notify::new());
+        let a_index_phase = Arc::new(AtomicUsize::new(0));
+        let b_index_phase = Arc::new(AtomicUsize::new(0));
+        let core_a = working_core("A-cancelled").await;
+        let core_b = working_core("B-current").await;
+        // The connector models the production phases (connect, ping,
+        // index creation): the flag records entry into the write phase,
+        // reached only when the generation token is still live. Folder
+        // A's connector waits at the gate; folder B's passes through.
+        let connector: Connector = {
+            let gate_a = gate_a.clone();
+            let a_index_phase = a_index_phase.clone();
+            let b_index_phase = b_index_phase.clone();
+            Arc::new(move |config: &CoreConfig, cancel: &InitCancel| {
+                let gate_a = gate_a.clone();
+                let a_index_phase = a_index_phase.clone();
+                let b_index_phase = b_index_phase.clone();
+                let core_a = core_a.clone();
+                let core_b = core_b.clone();
+                let cancel = cancel.clone();
+                let gated = config.service_key.as_str() == "key-a";
+                Box::pin(async move {
+                    if gated {
+                        gate_a.notified().await;
+                        if !cancel.is_cancelled() {
+                            a_index_phase.fetch_add(1, AtomicOrdering::SeqCst);
+                        }
+                        Ok(core_a)
+                    } else {
+                        if !cancel.is_cancelled() {
+                            b_index_phase.fetch_add(1, AtomicOrdering::SeqCst);
+                        }
+                        Ok(core_b)
+                    }
+                })
+            })
+        };
+        let handle = CoreHandle::with_seams(
+            connector,
+            verifier_factory(),
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+        );
+        handle.apply_config(test_config(redis_port, "key-a"));
+        // Folder B replaces A while A's connector is still gated: A's
+        // token is cancelled and its task aborted.
+        handle.apply_config(test_config(redis_port, "key-b"));
+        until_chat_contains(&handle, "B-current", "key-b").await;
+        assert_eq!(
+            b_index_phase.load(AtomicOrdering::SeqCst),
+            1,
+            "the current generation reaches its write phase"
+        );
+        gate_a.notify_one();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            a_index_phase.load(AtomicOrdering::SeqCst),
+            0,
+            "the superseded generation never reaches index creation"
+        );
+        handle.stop();
+    }
+
+    #[tokio::test]
+    async fn stop_wins_over_a_late_bind_and_publishes_nothing() {
+        let auth_port = spare_port();
+        let chat_port = spare_port();
+        let occupier = std::net::TcpListener::bind(("127.0.0.1", auth_port)).unwrap();
+        let never = Script::new(vec![]);
+        let handle = CoreHandle::with_seams(
+            never.connector(),
+            verifier_factory(),
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+        );
+        let loop_handle = handle.clone();
+        let bind = tokio::spawn(async move {
+            loop_handle
+                .run_bind_loop(
+                    auth_port,
+                    chat_port,
+                    Arc::new(FakeChecker {
+                        auth: false,
+                        chat: false,
+                    }),
+                )
+                .await;
+        });
+        until("auth busy by another program", || {
+            handle.auth_state() == CoreState::PortBusy { by_docker: false }
+        })
+        .await;
+        // Stop lands while the loop is retrying; freeing the port
+        // afterwards must not let a late bind publish: no listener is
+        // stored, no state flips to Listening, nothing answers.
+        handle.stop();
+        let _ = tokio::time::timeout(Duration::from_secs(5), bind).await;
+        drop(occupier);
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(
+            handle.auth_state(),
+            CoreState::PortBusy { by_docker: false },
+            "no late publication after stop"
+        );
+        assert!(
+            tcp_get(auth_port, "/api").await.is_none(),
+            "no listener resurrects after stop"
+        );
+        assert!(tcp_get(chat_port, "/api").await.is_none());
     }
 }

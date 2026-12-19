@@ -265,8 +265,12 @@ impl UserStore for InMemoryUserStore {
     }
 }
 
+/// The auth router's wiring. There is deliberately no `Db` field: the
+/// handlers never query one directly (the `UserStore` does), and
+/// carrying a client here forced callers that only have stores — the
+/// desktop's degraded-startup phase — to fabricate a second pool just
+/// to fill a slot nobody read.
 pub struct AuthState {
-    pub db: Db,
     pub users: Arc<dyn UserStore>,
     pub redis: RedisClient,
     pub jwt_secret: Secret,
@@ -278,7 +282,6 @@ pub struct AuthState {
 impl AuthState {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        db: Db,
         users: Arc<dyn UserStore>,
         redis: RedisClient,
         jwt_secret: Secret,
@@ -287,7 +290,6 @@ impl AuthState {
         project_id: String,
     ) -> Self {
         Self {
-            db,
             users,
             redis,
             jwt_secret,
@@ -297,7 +299,8 @@ impl AuthState {
         }
     }
 
-    /// Production wiring: the Mongo store over the shared `Db`.
+    /// Production wiring: the Mongo store over the shared `Db` (the one
+    /// pool both services share; the client itself is not retained).
     pub fn with_db(
         db: Db,
         redis: RedisClient,
@@ -306,16 +309,8 @@ impl AuthState {
         verifier: Arc<dyn IdTokenVerifier>,
         project_id: String,
     ) -> Self {
-        let users: Arc<dyn UserStore> = Arc::new(MongoUserStore::new(db.clone()));
-        Self::new(
-            db,
-            users,
-            redis,
-            jwt_secret,
-            service_key,
-            verifier,
-            project_id,
-        )
+        let users: Arc<dyn UserStore> = Arc::new(MongoUserStore::new(db));
+        Self::new(users, redis, jwt_secret, service_key, verifier, project_id)
     }
 }
 
@@ -328,7 +323,6 @@ struct Inner {
 
 pub fn auth_router(state: AuthState) -> Router {
     let AuthState {
-        db: _db,
         users,
         redis,
         jwt_secret,

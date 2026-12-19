@@ -13,9 +13,8 @@ use std::time::Duration;
 use nexus_desktop::core::lifecycle::{CoreHandle, CoreState};
 use nexus_desktop::gateway::Gateway;
 use nexus_desktop::services::{
-    Compose, CoreConfigurer, GatewayConfigurer, GatewayState, Health, KeyOutcome, Outcome,
-    Settings, ensure_service_key, load_gateway_config, start_services, start_without_folder,
-    stop_services,
+    Compose, DesktopConfigs, GatewayState, Health, KeyOutcome, Outcome, Settings,
+    ensure_service_key, load_gateway_config, start_services, start_without_folder, stop_services,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -121,7 +120,16 @@ async fn no_folder_never_spawns() {
     let f = fake("none", "ok", LONG);
     let gateway = Gateway::new();
     let core = CoreHandle::new();
-    let start = start_services(&f.compose, None, &gateway, &core).await;
+    let configs = DesktopConfigs::new();
+    let start = start_services(
+        &f.compose,
+        None,
+        &gateway,
+        &core,
+        &configs,
+        configs.generation(),
+    )
+    .await;
     assert_eq!(
         start,
         Outcome::failed(
@@ -142,9 +150,18 @@ async fn a_missing_folder_is_not_a_missing_binary() {
     let f = fake("gone", "ok", LONG);
     let gateway = Gateway::new();
     let core = CoreHandle::new();
+    let configs = DesktopConfigs::new();
     let gone = temp_dir("gone").join("moved away");
     for outcome in [
-        start_services(&f.compose, Some(&gone), &gateway, &core).await,
+        start_services(
+            &f.compose,
+            Some(&gone),
+            &gateway,
+            &core,
+            &configs,
+            configs.generation(),
+        )
+        .await,
         stop_services(&f.compose, Some(&gone)).await,
     ] {
         assert_eq!(
@@ -159,9 +176,16 @@ async fn a_missing_folder_is_not_a_missing_binary() {
     let file = temp_dir("file").join("docker-compose.yml");
     std::fs::write(&file, "services: {}\n").unwrap();
     assert_eq!(
-        start_services(&f.compose, Some(&file), &gateway, &core)
-            .await
-            .code,
+        start_services(
+            &f.compose,
+            Some(&file),
+            &gateway,
+            &core,
+            &configs,
+            configs.generation()
+        )
+        .await
+        .code,
         "project-folder-missing"
     );
     assert_eq!(calls(&f.log), Vec::<String>::new());
@@ -173,8 +197,17 @@ async fn a_missing_binary_is_reported() {
     let project = temp_dir("nobin-project");
     let gateway = Gateway::new();
     let core = CoreHandle::new();
+    let configs = DesktopConfigs::new();
     assert_eq!(
-        start_services(&compose, Some(&project), &gateway, &core).await,
+        start_services(
+            &compose,
+            Some(&project),
+            &gateway,
+            &core,
+            &configs,
+            configs.generation()
+        )
+        .await,
         Outcome::failed(
             "docker-missing",
             "Docker Desktop is not installed on this machine."
@@ -190,9 +223,18 @@ async fn success_runs_the_fixed_commands_in_the_folder() {
     write_full_project(&project);
     let gateway = Gateway::new();
     let core = CoreHandle::new();
+    let configs = DesktopConfigs::new();
 
     assert_eq!(
-        start_services(&f.compose, Some(&project), &gateway, &core).await,
+        start_services(
+            &f.compose,
+            Some(&project),
+            &gateway,
+            &core,
+            &configs,
+            configs.generation()
+        )
+        .await,
         Outcome::succeeded("started", "Nexus AI services are starting.")
     );
     assert!(gateway.is_configured(), "start loads the gateway config");
@@ -225,8 +267,17 @@ async fn a_stopped_daemon_is_reported_and_up_never_runs() {
     let project = temp_dir("daemon-project");
     let gateway = Gateway::new();
     let core = CoreHandle::new();
+    let configs = DesktopConfigs::new();
     assert_eq!(
-        start_services(&f.compose, Some(&project), &gateway, &core).await,
+        start_services(
+            &f.compose,
+            Some(&project),
+            &gateway,
+            &core,
+            &configs,
+            configs.generation()
+        )
+        .await,
         Outcome::failed(
             "docker-not-running",
             "Docker Desktop is not running. Start it and try again."
@@ -254,8 +305,17 @@ async fn compose_failure_carries_trimmed_stderr() {
     let f = fake("silent", "fail-silent", LONG);
     let gateway = Gateway::new();
     let core = CoreHandle::new();
+    let configs = DesktopConfigs::new();
     assert_eq!(
-        start_services(&f.compose, Some(&project), &gateway, &core).await,
+        start_services(
+            &f.compose,
+            Some(&project),
+            &gateway,
+            &core,
+            &configs,
+            configs.generation()
+        )
+        .await,
         Outcome::failed("compose-failed", "docker compose failed.")
     );
 }
@@ -266,8 +326,17 @@ async fn a_hung_compose_times_out_and_is_killed() {
     let project = temp_dir("hang-project");
     let gateway = Gateway::new();
     let core = CoreHandle::new();
+    let configs = DesktopConfigs::new();
     let started = std::time::Instant::now();
-    let outcome = start_services(&f.compose, Some(&project), &gateway, &core).await;
+    let outcome = start_services(
+        &f.compose,
+        Some(&project),
+        &gateway,
+        &core,
+        &configs,
+        configs.generation(),
+    )
+    .await;
     assert!(started.elapsed() < Duration::from_secs(10));
     assert_eq!(
         outcome,
@@ -293,9 +362,18 @@ async fn start_services_retires_the_gateway_and_ensures_the_key() {
     std::fs::write(project.join(".env"), original).unwrap();
     let gateway = Gateway::new();
     let core = CoreHandle::new();
+    let configs = DesktopConfigs::new();
 
     assert_eq!(
-        start_services(&f.compose, Some(&project), &gateway, &core).await,
+        start_services(
+            &f.compose,
+            Some(&project),
+            &gateway,
+            &core,
+            &configs,
+            configs.generation()
+        )
+        .await,
         Outcome::succeeded("started", "Nexus AI services are starting.")
     );
     assert!(gateway.is_configured());
@@ -325,7 +403,15 @@ async fn start_services_retires_the_gateway_and_ensures_the_key() {
 
     // A second start finds the key present and leaves the file byte-identical.
     assert_eq!(
-        start_services(&f.compose, Some(&project), &gateway, &core).await,
+        start_services(
+            &f.compose,
+            Some(&project),
+            &gateway,
+            &core,
+            &configs,
+            configs.generation()
+        )
+        .await,
         Outcome::succeeded("started", "Nexus AI services are starting.")
     );
     assert_eq!(std::fs::read(project.join(".env")).unwrap(), after_first);
@@ -338,8 +424,17 @@ async fn start_services_ignores_a_missing_gateway_service() {
     write_full_project(&project);
     let gateway = Gateway::new();
     let core = CoreHandle::new();
+    let configs = DesktopConfigs::new();
     assert_eq!(
-        start_services(&f.compose, Some(&project), &gateway, &core).await,
+        start_services(
+            &f.compose,
+            Some(&project),
+            &gateway,
+            &core,
+            &configs,
+            configs.generation()
+        )
+        .await,
         Outcome::succeeded("started", "Nexus AI services are starting.")
     );
     let log = calls(&f.log);
@@ -358,8 +453,17 @@ async fn start_services_does_not_ignore_other_rm_failures() {
     write_gateway_env(&project);
     let gateway = Gateway::new();
     let core = CoreHandle::new();
+    let configs = DesktopConfigs::new();
     assert_eq!(
-        start_services(&f.compose, Some(&project), &gateway, &core).await,
+        start_services(
+            &f.compose,
+            Some(&project),
+            &gateway,
+            &core,
+            &configs,
+            configs.generation()
+        )
+        .await,
         Outcome::failed(
             "compose-failed",
             "no configuration file provided: not found"
@@ -381,8 +485,17 @@ async fn start_services_reports_a_key_failure_without_spawning() {
     std::fs::create_dir_all(project.join(".env")).unwrap();
     let gateway = Gateway::new();
     let core = CoreHandle::new();
+    let configs = DesktopConfigs::new();
     assert_eq!(
-        start_services(&f.compose, Some(&project), &gateway, &core).await,
+        start_services(
+            &f.compose,
+            Some(&project),
+            &gateway,
+            &core,
+            &configs,
+            configs.generation()
+        )
+        .await,
         Outcome::failed(
             "compose-failed",
             "Could not prepare the service key in the project's .env file."
@@ -621,60 +734,121 @@ fn load_gateway_config_names_a_missing_service_key() {
 }
 
 #[test]
-fn the_configurer_caches_a_failed_attempt_for_its_ttl() {
+fn the_coordinator_caches_a_failed_attempt_for_its_ttl() {
     let project = temp_dir("cfg-throttle");
-    let loader = GatewayConfigurer::with_ttl(Duration::from_secs(60));
+    let configs = DesktopConfigs::with_ttl(Duration::from_secs(60));
     let gateway = Gateway::new();
-    loader.try_configure(&gateway, Some(&project));
+    let core = CoreHandle::new();
+    configs.try_configure(&gateway, &core, Some(&project));
     assert!(!gateway.is_configured());
+    assert!(!core.is_configured());
+    assert!(
+        configs
+            .config_detail(&gateway, &core, Some(&project))
+            .is_some()
+    );
 
-    write_gateway_env(&project);
+    // Repair the folder: the cached failure still wins inside the TTL.
+    write_full_project(&project);
     std::fs::write(project.join(".env"), "NEXUS_SERVICE_KEY=key-test-value\n").unwrap();
-    loader.try_configure(&gateway, Some(&project));
+    configs.try_configure(&gateway, &core, Some(&project));
     assert!(!gateway.is_configured(), "the failed attempt is cached");
+    assert!(!core.is_configured(), "the failed attempt is cached");
 
-    loader.invalidate();
-    loader.try_configure(&gateway, Some(&project));
-    assert!(gateway.is_configured());
+    configs.invalidate();
+    configs.try_configure(&gateway, &core, Some(&project));
+    assert!(gateway.is_configured(), "repair loads after invalidation");
+    assert!(core.is_configured());
+    assert_eq!(configs.config_detail(&gateway, &core, Some(&project)), None);
 }
 
 #[test]
-fn the_configurer_clears_the_gateway_when_a_new_folder_cannot_load() {
-    let loader = GatewayConfigurer::with_ttl(Duration::from_secs(60));
+fn the_coordinator_applies_a_folder_as_a_unit() {
+    let configs = DesktopConfigs::with_ttl(Duration::from_secs(60));
     let gateway = Gateway::new();
+    let core = CoreHandle::new();
 
-    let folder_a = temp_dir("cfg-reload-a");
-    write_gateway_env(&folder_a);
+    let folder_a = temp_dir("unit-a");
+    write_full_project(&folder_a);
     std::fs::write(
         folder_a.join(".env"),
-        "NEXUS_SERVICE_KEY=key-a-test-value\n",
+        "REDIS_PASSWORD=x\nNEXUS_SERVICE_KEY=key-a-test-value\n",
     )
     .unwrap();
-    loader.try_configure(&gateway, Some(&folder_a));
+    configs.try_configure(&gateway, &core, Some(&folder_a));
     assert!(gateway.is_configured());
-    assert_eq!(loader.loaded_folder(), Some(folder_a.clone()));
+    assert!(core.is_configured());
+    assert_eq!(configs.loaded_folder(), Some(folder_a.clone()));
+    assert_eq!(
+        configs.config_detail(&gateway, &core, Some(&folder_a)),
+        None
+    );
 
-    // A different folder with no gateway env file: the load fails, and the
-    // previous folder's configuration must not silently stay in effect.
-    let folder_b = temp_dir("cfg-reload-b");
-    loader.invalidate();
-    loader.try_configure(&gateway, Some(&folder_b));
+    // Folder B: valid gateway env and root key, but its auth env has no
+    // MONGO_URI. The partial folder must publish NEITHER config.
+    let folder_b = temp_dir("unit-b");
+    write_gateway_env(&folder_b);
+    let auth_dir_b = folder_b.join("backend").join("services").join("auth");
+    std::fs::create_dir_all(&auth_dir_b).unwrap();
+    std::fs::write(auth_dir_b.join(".env"), "FIREBASE_PROJECT_ID=proj-b\n").unwrap();
+    std::fs::write(folder_b.join(".env"), "NEXUS_SERVICE_KEY=key-b\n").unwrap();
+    configs.try_configure(&gateway, &core, Some(&folder_b));
     assert!(
         !gateway.is_configured(),
-        "a failed load of the new folder clears the gateway"
+        "a partial folder must not leave the gateway active"
     );
-    assert_eq!(loader.loaded_folder(), None);
+    assert!(!core.is_configured(), "a partial folder publishes no core");
+    assert_eq!(configs.loaded_folder(), None);
+    let detail = configs
+        .config_detail(&gateway, &core, Some(&folder_b))
+        .expect("an actionable detail");
+    assert!(detail.contains("MONGO_URI"), "{detail}");
+    let auth_env = folder_b
+        .join("backend")
+        .join("services")
+        .join("auth")
+        .join(".env")
+        .display()
+        .to_string();
+    assert!(detail.contains(&auth_env), "names the file: {detail}");
+    assert!(!detail.contains("key-b"), "never a value: {detail}");
 
-    // note_loaded (the startServices path): a manually configured gateway
-    // is recorded as loaded from its folder, so the same folder is not
-    // reloaded-and-cleared by a later status().
-    let gateway = Gateway::new();
-    gateway.configure(load_gateway_config(&folder_a).unwrap());
-    let loader = GatewayConfigurer::with_ttl(Duration::from_secs(60));
-    loader.note_loaded(&folder_a);
-    loader.try_configure(&gateway, Some(&folder_a));
+    // Reloading A works again (a different folder is not TTL-blocked),
+    // and a missing folder then fails closed with the choose-first detail.
+    configs.try_configure(&gateway, &core, Some(&folder_a));
     assert!(gateway.is_configured());
-    assert_eq!(loader.loaded_folder(), Some(folder_a));
+    assert!(core.is_configured());
+    configs.try_configure(&gateway, &core, None);
+    assert!(
+        !gateway.is_configured(),
+        "missing folder clears the gateway"
+    );
+    assert!(!core.is_configured(), "missing folder clears the core");
+    assert_eq!(
+        configs.config_detail(&gateway, &core, None).as_deref(),
+        Some("Choose the Nexus AI project folder first.")
+    );
+
+    // A lost folder (files gone) fails closed the same way after invalidation.
+    configs.try_configure(&gateway, &core, Some(&folder_a));
+    assert!(gateway.is_configured());
+    std::fs::remove_file(
+        folder_a
+            .join("backend")
+            .join("services")
+            .join("auth")
+            .join(".env"),
+    )
+    .unwrap();
+    configs.invalidate();
+    configs.try_configure(&gateway, &core, Some(&folder_a));
+    assert!(!gateway.is_configured(), "lost folder clears the gateway");
+    assert!(!core.is_configured(), "lost folder clears the core");
+    assert!(
+        configs
+            .config_detail(&gateway, &core, Some(&folder_a))
+            .is_some()
+    );
 }
 
 // --- Symlinked .env -------------------------------------------------------
@@ -1108,9 +1282,18 @@ async fn start_loads_the_core_and_it_serves_degraded_until_mongo_answers() {
     write_full_project(&project);
     let gateway = Gateway::new();
     let core = CoreHandle::new();
+    let configs = DesktopConfigs::new();
 
     assert_eq!(
-        start_services(&f.compose, Some(&project), &gateway, &core).await,
+        start_services(
+            &f.compose,
+            Some(&project),
+            &gateway,
+            &core,
+            &configs,
+            configs.generation()
+        )
+        .await,
         Outcome::succeeded("started", "Nexus AI services are starting.")
     );
     assert!(gateway.is_configured());
@@ -1202,47 +1385,136 @@ async fn start_loads_the_core_and_it_serves_degraded_until_mongo_answers() {
     }
 }
 
-#[tokio::test]
-async fn the_configurers_reload_both_and_clear_both_on_a_bad_folder() {
-    let gateway_loader = GatewayConfigurer::with_ttl(Duration::from_secs(60));
-    let core_loader = CoreConfigurer::with_ttl(Duration::from_secs(60));
-    let gateway = Gateway::new();
-    let core = CoreHandle::new();
-
-    let folder_a = temp_dir("cfg-both-a");
-    write_full_project(&folder_a);
+fn full_folder(name: &str, key: &str) -> PathBuf {
+    let folder = temp_dir(name);
+    write_full_project(&folder);
     std::fs::write(
-        folder_a.join(".env"),
-        "REDIS_PASSWORD=x\nNEXUS_SERVICE_KEY=key-a-test-value\n",
+        folder.join(".env"),
+        format!("REDIS_PASSWORD=x\nNEXUS_SERVICE_KEY={key}\n"),
     )
     .unwrap();
-    gateway_loader.try_configure(&gateway, Some(&folder_a));
-    core_loader.try_configure(&core, Some(&folder_a)).await;
+    folder
+}
+
+#[test]
+fn selection_clears_both_at_once_and_a_stale_publish_cannot_reinstall() {
+    let configs = DesktopConfigs::new();
+    let gateway = Gateway::new();
+    let core = CoreHandle::new();
+    let folder_a = full_folder("select-a", "key-a-test-value");
+    let folder_b = full_folder("select-b", "key-b-test-value");
+
+    configs.try_configure(&gateway, &core, Some(&folder_a));
     assert!(gateway.is_configured());
     assert!(core.is_configured());
-    assert_eq!(core_loader.loaded_folder(), Some(folder_a.clone()));
+    let stale_generation = configs.generation();
 
-    // A different folder that cannot load: both configurations are cleared,
-    // neither the old credentials nor the old database stays available.
-    let folder_b = temp_dir("cfg-both-b");
-    gateway_loader.invalidate();
-    core_loader.invalidate();
-    gateway_loader.try_configure(&gateway, Some(&folder_b));
-    core_loader.try_configure(&core, Some(&folder_b)).await;
-    assert!(!gateway.is_configured(), "gateway cleared");
-    assert!(!core.is_configured(), "core cleared");
-    assert_eq!(core_loader.loaded_folder(), None);
+    // Picking another folder clears both at once — there is no stale window
+    // in which the old gateway or the old database stays reachable.
+    configs.invalidate_for_selection(&gateway, &core);
+    assert!(!gateway.is_configured(), "gateway cleared at selection");
+    assert!(!core.is_configured(), "core cleared at selection");
+    assert_eq!(configs.loaded_folder(), None);
 
-    // note_loaded (the startServices path): a manually applied core config
-    // is recorded, so the same folder is not reloaded-and-cleared.
-    let loading_core = CoreHandle::new();
-    loading_core
-        .apply_config(nexus_desktop::core::config::load(&folder_a).unwrap())
-        .await;
-    let loader = CoreConfigurer::with_ttl(Duration::from_secs(60));
-    loader.note_loaded(&folder_a);
-    loader.try_configure(&loading_core, Some(&folder_a)).await;
-    assert!(loading_core.is_configured());
+    // A delayed Start for folder A finishing now must neither reinstall A
+    // nor record A as the loaded folder.
+    let published = configs.publish(
+        stale_generation,
+        &folder_a,
+        &gateway,
+        &core,
+        load_gateway_config(&folder_a).unwrap(),
+        nexus_desktop::core::config::load(&folder_a).unwrap(),
+    );
+    assert!(!published, "stale publish refused");
+    assert!(!gateway.is_configured());
+    assert!(!core.is_configured());
+    assert_eq!(configs.loaded_folder(), None);
+
+    // The selected folder loads and is pinned; the stale publish stays
+    // refused afterwards and cannot steal the loaded marker.
+    configs.try_configure(&gateway, &core, Some(&folder_b));
+    assert!(gateway.is_configured());
+    assert!(core.is_configured());
+    assert_eq!(configs.loaded_folder(), Some(folder_b.clone()));
+    let published = configs.publish(
+        stale_generation,
+        &folder_a,
+        &gateway,
+        &core,
+        load_gateway_config(&folder_a).unwrap(),
+        nexus_desktop::core::config::load(&folder_a).unwrap(),
+    );
+    assert!(!published, "stale publish refused after B loaded");
+    assert_eq!(configs.loaded_folder(), Some(folder_b));
+    assert!(gateway.is_configured());
+    assert!(core.is_configured());
+}
+
+#[tokio::test]
+async fn start_with_a_partial_folder_publishes_neither_config() {
+    let f = fake("partialstart", "ok", LONG);
+    let project = temp_dir("partial-start");
+    write_gateway_env(&project); // gateway valid; auth env missing: core cannot load
+    let gateway = Gateway::new();
+    let core = CoreHandle::new();
+    let configs = DesktopConfigs::new();
+    let outcome = start_services(
+        &f.compose,
+        Some(&project),
+        &gateway,
+        &core,
+        &configs,
+        configs.generation(),
+    )
+    .await;
+    assert_eq!(outcome.code, "compose-failed");
+    assert!(
+        !gateway.is_configured(),
+        "a partial folder must not leave the gateway active"
+    );
+    assert!(!core.is_configured());
+    assert!(
+        configs
+            .config_detail(&gateway, &core, Some(&project))
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn a_stale_start_does_not_reinstall_the_old_folder() {
+    let f = fake("stalestart", "ok", LONG);
+    let project = full_folder("stale-start", "key-test-value");
+    let gateway = Gateway::new();
+    let core = CoreHandle::new();
+    let configs = DesktopConfigs::new();
+    configs.try_configure(&gateway, &core, Some(&project));
+    assert!(gateway.is_configured());
+    assert!(core.is_configured());
+    let generation = configs.generation();
+    // The user picks another folder while Start is in flight: selection
+    // clears both at once and supersedes the in-flight attempt, whose
+    // late publish must install nothing.
+    configs.invalidate_for_selection(&gateway, &core);
+    let outcome = start_services(
+        &f.compose,
+        Some(&project),
+        &gateway,
+        &core,
+        &configs,
+        generation,
+    )
+    .await;
+    assert!(!outcome.ok, "{outcome:?}");
+    assert!(
+        !gateway.is_configured(),
+        "stale start reinstalls no gateway config"
+    );
+    assert!(
+        !core.is_configured(),
+        "stale start reinstalls no core config"
+    );
+    assert_eq!(configs.loaded_folder(), None);
 }
 
 #[tokio::test]
@@ -1258,6 +1530,7 @@ async fn health_status_precedence_is_gateway_then_auth_then_chat() {
             },
             CoreState::PortBusy { by_docker: true },
             CoreState::Listening,
+            None,
         )
         .await;
     assert!(!status.reachable);
@@ -1273,6 +1546,7 @@ async fn health_status_precedence_is_gateway_then_auth_then_chat() {
             GatewayState::Listening,
             CoreState::PortBusy { by_docker: true },
             CoreState::Listening,
+            None,
         )
         .await;
     assert!(!status.reachable);
@@ -1282,12 +1556,28 @@ async fn health_status_precedence_is_gateway_then_auth_then_chat() {
     );
     assert_eq!(hit_counts(&hits), [0, 0, 0, 0], "not even probed");
 
+    // A busy port still beats a configuration failure.
+    let status = health
+        .status_with_states(
+            GatewayState::Listening,
+            CoreState::PortBusy { by_docker: true },
+            CoreState::Listening,
+            Some("Choose the Nexus AI project folder first.".to_string()),
+        )
+        .await;
+    assert!(!status.reachable);
+    assert_eq!(
+        status.detail,
+        "The old Docker auth service is still running on port 8001. Click Start services to replace it."
+    );
+
     // Auth incomplete (pair retry) does not mask a Docker-held chat port.
     let status = health
         .status_with_states(
             GatewayState::Listening,
             CoreState::Starting,
             CoreState::PortBusy { by_docker: true },
+            None,
         )
         .await;
     assert!(!status.reachable);
@@ -1302,17 +1592,34 @@ async fn health_status_precedence_is_gateway_then_auth_then_chat() {
             GatewayState::Listening,
             CoreState::Listening,
             CoreState::PortBusy { by_docker: false },
+            None,
         )
         .await;
     assert!(!status.reachable);
     assert_eq!(status.detail, "Another program is using port 8002.");
 
-    // Both listening: the four real probes decide.
+    // A failed/missing project configuration fails closed even though the
+    // unconfigured /api probes would all answer: health alone must never
+    // dismiss the gate into an app whose gateway and core cannot serve.
     let status = health
         .status_with_states(
             GatewayState::Listening,
             CoreState::Listening,
             CoreState::Listening,
+            Some("Choose the Nexus AI project folder first.".to_string()),
+        )
+        .await;
+    assert!(!status.reachable);
+    assert_eq!(status.detail, "Choose the Nexus AI project folder first.");
+    assert_eq!(hit_counts(&hits), [0, 0, 0, 0], "not even probed");
+
+    // Both listening with a loaded configuration: the four probes decide.
+    let status = health
+        .status_with_states(
+            GatewayState::Listening,
+            CoreState::Listening,
+            CoreState::Listening,
+            None,
         )
         .await;
     assert!(status.reachable);
@@ -1350,4 +1657,20 @@ async fn the_docker_auth_and_chat_holders_are_detected_through_compose() {
     );
     assert!(!free.compose.docker_service_holds_port("auth", 8001).await);
     assert!(!free.compose.docker_service_holds_port("chat", 8002).await);
+
+    // A merely exposed container port (no host publish mapping) is not
+    // a holder, even though the container exists.
+    let exposed = fake_with_env(
+        "psexposedcore",
+        "ok",
+        LONG,
+        &[("NEXUS_FAKE_DOCKER_PS_AUTH", "exposed-only")],
+    );
+    assert!(
+        !exposed
+            .compose
+            .docker_service_holds_port("auth", 8001)
+            .await,
+        "exposed-only is not a host publish mapping"
+    );
 }

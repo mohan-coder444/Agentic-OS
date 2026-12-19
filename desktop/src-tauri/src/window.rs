@@ -23,6 +23,7 @@ use nexus_desktop::attendance::edit::{
 use nexus_desktop::attendance::store::{Store, attendance_root};
 use nexus_desktop::attendance::worker::{BoxFut, PinnedWorker};
 use nexus_desktop::core::lifecycle::{CoreHandle, PortHolderChecker};
+use nexus_desktop::core::lifecycle::{CoreState, OwnershipSink};
 use nexus_desktop::gateway::{Gateway, serve_gateway};
 use nexus_desktop::policy::{
     APP_DOCUMENT, APP_ORIGIN, Leases, MAIN, WindowLease, WindowOpen, is_allowed_navigation,
@@ -30,8 +31,8 @@ use nexus_desktop::policy::{
 };
 use nexus_desktop::server::Server;
 use nexus_desktop::services::{
-    AUTH_PORT, CHAT_PORT, Compose, CoreConfigurer, GATEWAY_PORT, GatewayConfigurer, GatewayState,
-    Health, Outcome, Settings, start_services, stop_services,
+    AUTH_PORT, CHAT_PORT, Compose, DesktopConfigs, GATEWAY_PORT, GatewayState, Health, Outcome,
+    Settings, start_services, stop_services,
 };
 use nexus_desktop::signin::SignIn;
 
@@ -49,12 +50,24 @@ pub struct Shell {
     gateway_server: Arc<Mutex<Option<Server>>>,
     gateway_state: Arc<Mutex<GatewayState>>,
     gateway_stop: Arc<AtomicBool>,
-    gateway_loader: GatewayConfigurer,
+    desktop_configs: DesktopConfigs,
     core: CoreHandle,
-    core_loader: CoreConfigurer,
     sign_in: SignIn,
     attendance_store: Store,
     attendance_in_flight: Arc<Mutex<HashSet<String>>>,
+}
+
+/// The bind loop's forwarding-ownership sink: every core port-state
+/// change restricts or re-allows the gateway's auth/chat forwarding
+/// at once, so traffic is never sent to a port whose owner is
+/// unknown, foreign, starting or failed.
+struct GatewayOwnership(Gateway);
+
+impl OwnershipSink for GatewayOwnership {
+    fn set_core_states(&self, auth: CoreState, chat: CoreState) {
+        self.0
+            .set_core_ownership(auth.forwarding_allowed(), chat.forwarding_allowed());
+    }
 }
 
 fn check(webview: &tauri::Webview, shell: &Shell, secret: &str) -> Result<WindowLease, String> {
@@ -79,23 +92,30 @@ async fn nexus_status(
 ) -> Result<Value, String> {
     check(&webview, &shell, &lease)?;
     let folder = shell.settings.project_folder();
-    // A folder set since launch (or fixed since the last attempt) loads
-    // the gateway and core configs here; failed attempts are cached for
-    // the health TTL, and a failed folder change clears both.
+    // The coordinated path loads (or, on failure, clears) BOTH
+    // configurations for the selected folder; failed attempts are
+    // cached for the health TTL. A missing/invalid folder then fails
+    // the gate closed below instead of letting health probes dismiss
+    // it into an unconfigured app.
     shell
-        .gateway_loader
-        .try_configure(&shell.gateway, folder.as_deref());
+        .desktop_configs
+        .try_configure(&shell.gateway, &shell.core, folder.as_deref());
+    let auth = shell.core.auth_state();
+    let chat = shell.core.chat_state();
     shell
-        .core_loader
-        .try_configure(&shell.core, folder.as_deref())
-        .await;
+        .gateway
+        .set_core_ownership(auth.forwarding_allowed(), chat.forwarding_allowed());
+    let config_detail =
+        shell
+            .desktop_configs
+            .config_detail(&shell.gateway, &shell.core, folder.as_deref());
     let state = *shell
         .gateway_state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let health = shell
         .health
-        .status_with_states(state, shell.core.auth_state(), shell.core.chat_state())
+        .status_with_states(state, auth, chat, config_detail)
         .await;
     Ok(json!({
         "reachable": health.reachable,
@@ -112,24 +132,21 @@ async fn nexus_start_services(
 ) -> Result<Outcome, String> {
     check(&webview, &shell, &lease)?;
     let folder = shell.settings.project_folder();
+    // Pin this attempt to the current selection generation: a folder
+    // picked while Compose runs supersedes it, and the coordinator
+    // then refuses the late publish (both configs stay cleared until
+    // the new folder loads through status()).
+    let generation = shell.desktop_configs.generation();
     let outcome = start_services(
         &shell.compose,
         folder.as_deref(),
         &shell.gateway,
         &shell.core,
+        &shell.desktop_configs,
+        generation,
     )
     .await;
-    // Whatever the outcome, the next status() may retry loading the config.
-    // On success start_services already loaded this folder's configuration
-    // into the gateway and the core; record that so status() does not
-    // reload it.
-    shell.gateway_loader.invalidate();
-    shell.core_loader.invalidate();
     if outcome.ok {
-        if let Some(folder) = folder.as_deref() {
-            shell.gateway_loader.note_loaded(folder);
-            shell.core_loader.note_loaded(folder);
-        }
         shell.health.invalidate();
     }
     Ok(outcome)
@@ -177,10 +194,12 @@ async fn nexus_pick_project_folder(
         .settings
         .set_project_folder(&folder)
         .map_err(|error| error.to_string())?;
-    // The next status() reloads the gateway and core configurations from
-    // the new folder at once (or clears both if it cannot load).
-    shell.gateway_loader.invalidate();
-    shell.core_loader.invalidate();
+    // Selection clears both configurations at once and supersedes any
+    // in-flight load/Start for the old folder; the next status() loads
+    // the new folder's configurations (or keeps both cleared).
+    shell
+        .desktop_configs
+        .invalidate_for_selection(&shell.gateway, &shell.core);
     let mut outcome = Outcome::succeeded("project-folder-selected", "Project folder selected.");
     outcome.project_folder = Some(folder.to_string_lossy().into_owned());
     Ok(outcome)
@@ -351,11 +370,17 @@ pub fn run(
     let gateway_state = Arc::new(Mutex::new(GatewayState::Starting));
     let gateway_server = Arc::new(Mutex::new(None::<Server>));
     let gateway_stop = Arc::new(AtomicBool::new(false));
+    // The desktop starts with forwarding revoked: ownership is only
+    // ever granted by a validated core port state (the sink below and
+    // each status()), never by default. The standalone gateway binary
+    // does not do this and keeps forwarding freely.
+    gateway.set_core_ownership(false, false);
     let listener_gateway = gateway.clone();
     let listener_state = gateway_state.clone();
     let listener_server = gateway_server.clone();
     let listener_stop = gateway_stop.clone();
     let listener_core = core.clone();
+    let listener_ownership = gateway.clone();
     let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             nexus_claim,
@@ -390,6 +415,7 @@ pub fn run(
                 listener_server.clone(),
                 listener_stop.clone(),
             );
+            listener_core.set_ownership_sink(Arc::new(GatewayOwnership(listener_ownership)));
             spawn_core_listener(listener_core, Compose::docker());
             app.manage(Shell {
                 leases: leases.clone(),
@@ -400,9 +426,8 @@ pub fn run(
                 gateway_server: listener_server,
                 gateway_state: listener_state,
                 gateway_stop: listener_stop,
-                gateway_loader: GatewayConfigurer::new(),
+                desktop_configs: DesktopConfigs::new(),
                 core,
-                core_loader: CoreConfigurer::new(),
                 sign_in: sign_in.clone(),
                 attendance_store: Store::new(attendance_root_path),
                 attendance_in_flight: Arc::new(Mutex::new(HashSet::new())),

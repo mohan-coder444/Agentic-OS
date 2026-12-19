@@ -56,11 +56,33 @@ struct Runtime {
     client: proxy::GatewayClient,
 }
 
+/// Which of the desktop's own services (auth, chat) the gateway may
+/// forward to. The standalone gateway has no embedded listeners and
+/// always forwards (the default); the desktop restricts forwarding to
+/// ports whose ownership is known — its own bound listeners or the
+/// confirmed legacy Docker bindings — and revokes it live the moment
+/// ownership is lost. Agent and cookbook are never gated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CoreOwnership {
+    auth: bool,
+    chat: bool,
+}
+
+impl Default for CoreOwnership {
+    fn default() -> Self {
+        Self {
+            auth: true,
+            chat: true,
+        }
+    }
+}
+
 /// The gateway handle. Clone it freely: clones share one configuration
 /// slot, so `configure` on any clone reconfigures every clone.
 #[derive(Clone, Default)]
 pub struct Gateway {
     runtime: Arc<RwLock<Option<Arc<Runtime>>>>,
+    ownership: Arc<RwLock<CoreOwnership>>,
 }
 
 impl Gateway {
@@ -105,6 +127,26 @@ impl Gateway {
             .read()
             .expect("gateway lock poisoned")
             .is_some()
+    }
+
+    /// Restricts (or re-allows) forwarding to the desktop's embedded
+    /// auth/chat services. Read live per request — unlike the
+    /// configuration snapshot — so revocation takes effect at once.
+    /// The standalone gateway never calls this and forwards freely.
+    pub fn set_core_ownership(&self, auth_allowed: bool, chat_allowed: bool) {
+        *self.ownership.write().expect("gateway lock poisoned") = CoreOwnership {
+            auth: auth_allowed,
+            chat: chat_allowed,
+        };
+    }
+
+    fn core_allowed(&self, is_auth: bool) -> bool {
+        let ownership = self.ownership.read().expect("gateway lock poisoned");
+        if is_auth {
+            ownership.auth
+        } else {
+            ownership.chat
+        }
     }
 
     fn snapshot(&self) -> Option<Arc<Runtime>> {
@@ -180,14 +222,24 @@ async fn handle(gateway: Gateway, request: Request<Body>) -> Response {
         return apply_cors(errors::api_ok(), &cors_headers);
     }
 
-    // 5. The four service mounts, on a path-segment boundary.
-    for (prefix, upstream) in [
-        ("/auth", &runtime.config.upstreams.auth),
-        ("/chat", &runtime.config.upstreams.chat),
-        ("/agent", &runtime.config.upstreams.agent),
-        ("/cookbook", &runtime.config.upstreams.cookbook),
+    // 5. The four service mounts, on a path-segment boundary. The two
+    // desktop-owned mounts first pass the live ownership gate: while
+    // a port's owner is unknown, foreign, starting or failed, its
+    // traffic is refused here (503, with CORS as every answer here
+    // carries) instead of being forwarded — with the service key —
+    // to whatever happens to hold the port.
+    for (prefix, upstream, core_service) in [
+        ("/auth", &runtime.config.upstreams.auth, Some(true)),
+        ("/chat", &runtime.config.upstreams.chat, Some(false)),
+        ("/agent", &runtime.config.upstreams.agent, None),
+        ("/cookbook", &runtime.config.upstreams.cookbook, None),
     ] {
         if is_mount(&path, prefix) {
+            if let Some(is_auth) = core_service
+                && !gateway.core_allowed(is_auth)
+            {
+                return apply_cors(errors::service_unavailable(), &cors_headers);
+            }
             return proxy::forward(
                 &runtime.client,
                 &runtime.config,

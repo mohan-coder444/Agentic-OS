@@ -2,8 +2,8 @@
 // flag parsing, the config loader, Firebase project-id resolution,
 // the replay database guard, the fake certificate source, and both
 // listeners binding with fake stores. Nothing here needs Docker or
-// Atlas: `Db::connect` is lazy, sessions never leave the stub Redis
-// target, and every secret is synthetic.
+// Atlas: the auth state carries no client at all, sessions never leave
+// the stub Redis target, and every secret is synthetic.
 
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -17,7 +17,6 @@ use tokio::net::TcpStream;
 
 use nexus_desktop::core::auth::{AuthState, InMemoryUserStore, auth_router};
 use nexus_desktop::core::chat::{ChatState, FakeChatStore, chat_router};
-use nexus_desktop::core::db::Db;
 use nexus_desktop::core::firebase::{GoogleVerifier, IdTokenVerifier, UnavailableCertSource};
 use nexus_desktop::core::standalone::{
     check_replay_database, load_core_config, mongo_uri_from_env, parse_core_args,
@@ -586,19 +585,12 @@ async fn the_unavailable_cert_source_rejects_without_any_network_use() {
 
 // ---- both listeners ------------------------------------------------------------------------
 
-async fn lazy_db() -> Db {
-    Db::connect(&Secret::new("mongodb://127.0.0.1:27017/test"), false)
-        .await
-        .expect("lazy db handle")
-}
-
-fn fake_routers(db: Db) -> (axum::Router, axum::Router) {
+fn fake_routers() -> (axum::Router, axum::Router) {
     let verifier: Arc<dyn IdTokenVerifier> = Arc::new(GoogleVerifier::new(
         PROJECT_ID,
         Arc::new(UnavailableCertSource),
     ));
     let auth_state = AuthState::new(
-        db,
         Arc::new(InMemoryUserStore::new()),
         RedisClient::new(RedisTarget {
             host: "127.0.0.1".into(),
@@ -649,7 +641,7 @@ async fn get(host: &str, port: u16, path: &str, headers: &[(&str, &str)]) -> (u1
 
 #[tokio::test]
 async fn both_services_answer_on_both_loopbacks_and_lock_every_other_route() {
-    let (auth, chat) = fake_routers(lazy_db().await);
+    let (auth, chat) = fake_routers();
     let servers = serve_core(auth, chat, 0, 0).await.expect("both bind");
     let auth_port = servers.auth_port();
     let chat_port = servers.chat_port();
@@ -693,7 +685,7 @@ async fn a_port_collision_leaves_neither_service_bound() {
     let port = probe.local_addr().unwrap().port();
     drop(probe);
 
-    let (auth, chat) = fake_routers(lazy_db().await);
+    let (auth, chat) = fake_routers();
     let error = serve_core(auth, chat, port, port)
         .await
         .expect_err("the second bind on one port must fail");

@@ -240,7 +240,7 @@ impl Health {
     /// The gate answer when the gateway-only listener state is known
     /// (the core assumed listening). Kept for the Stage 2 callers.
     pub async fn status_with_gateway_state(&self, state: GatewayState) -> Status {
-        self.status_with_states(state, CoreState::Listening, CoreState::Listening)
+        self.status_with_states(state, CoreState::Listening, CoreState::Listening, None)
             .await
     }
 
@@ -256,6 +256,7 @@ impl Health {
         gateway: GatewayState,
         auth: CoreState,
         chat: CoreState,
+        config_detail: Option<String>,
     ) -> Status {
         if let Some(detail) = gateway.unavailable_detail() {
             return Status {
@@ -282,6 +283,12 @@ impl Health {
             };
         }
         if let Some(detail) = chat.unavailable_detail("chat", CHAT_PORT) {
+            return Status {
+                reachable: false,
+                detail,
+            };
+        }
+        if let Some(detail) = config_detail {
             return Status {
                 reachable: false,
                 detail,
@@ -423,8 +430,12 @@ impl Compose {
             .await
     }
 
-    /// Whether a container of `service` currently publishes `port`.
-    /// Asked once per core bind-retry cycle, never on the UI thread.
+    /// Whether a container of `service` currently publishes `port` on
+    /// the host. Asked once per core bind-retry cycle, never on the UI
+    /// thread. Only an actual host publish mapping counts (the
+    /// `:8001->` half of a `127.0.0.1:8001->8001/tcp` entry): a merely
+    /// exposed container port (`8001/tcp`, no arrow) is not a holder,
+    /// however the `publish=` filter answered.
     pub async fn docker_service_holds_port(&self, service: &str, port: u16) -> bool {
         self.docker_service_holds_port_with_timeout(service, port, GATEWAY_CHECK_TIMEOUT)
             .await
@@ -443,27 +454,29 @@ impl Compose {
         };
         let label = format!("label=com.docker.compose.service={service}");
         let publish = format!("publish={port}");
-        matches!(
-            bounded
-                .run(
-                    &std::env::temp_dir(),
-                    &[
-                        "ps",
-                        "--filter",
-                        label.as_str(),
-                        "--filter",
-                        publish.as_str(),
-                        "--format",
-                        "{{.Names}}",
-                    ],
-                )
-                .await,
+        let needle = format!(":{port}->");
+        match bounded
+            .run(
+                &std::env::temp_dir(),
+                &[
+                    "ps",
+                    "--filter",
+                    label.as_str(),
+                    "--filter",
+                    publish.as_str(),
+                    "--format",
+                    "{{.Ports}}",
+                ],
+            )
+            .await
+        {
             Run::Finished {
                 success: true,
                 stdout,
                 ..
-            } if !stdout.trim().is_empty()
-        )
+            } => stdout.split(',').any(|mapping| mapping.contains(&needle)),
+            _ => false,
+        }
     }
 }
 
@@ -557,19 +570,34 @@ pub fn load_gateway_config(project_folder: &Path) -> Result<GatewayConfig, Confi
     )
 }
 
-/// Whether the gateway key/loader work should be (re)tried now: a failed
-/// config load is cached for the health TTL (per folder) so the renderer
-/// polling `status()` does not hammer the disk. The configurer also
-/// remembers which folder's configuration is currently loaded, so picking
-/// a different project folder reloads (or clears) instead of silently
-/// keeping the previous folder's secrets.
-pub struct GatewayConfigurer {
+/// The gate detail when no project folder is configured at all: the same
+/// text Start services answers, reused so the gate never dismisses into
+/// an app whose gateway and core cannot serve anything.
+pub const CHOOSE_FOLDER_DETAIL: &str = "Choose the Nexus AI project folder first.";
+
+/// The gate detail when a selected folder's configuration could not be
+/// loaded and no underlying file/variable error is cached.
+const UNLOADED_FOLDER_DETAIL: &str = "The project folder could not be loaded. Choose it again.";
+
+/// The single coordinated path for the desktop's gateway + core
+/// configuration (Task 8 fix round): lazy load with a TTL, Start
+/// services and folder picking all go through here, so the selected
+/// folder is applied as a unit — both configurations validated before
+/// either is published, both cleared together on any failure or
+/// selection change, and a superseded attempt can neither reinstall
+/// a configuration nor record its folder as loaded. All methods are
+/// synchronous and never hold a lock across file I/O, so a selection
+/// change (which bumps the generation and clears both handles) can
+/// never interleave with a publish.
+pub struct DesktopConfigs {
     ttl: Duration,
+    generation: std::sync::atomic::AtomicU64,
     last_attempt: Mutex<Option<(Instant, PathBuf)>>,
     loaded_folder: Mutex<Option<PathBuf>>,
+    failure: Mutex<Option<String>>,
 }
 
-impl GatewayConfigurer {
+impl DesktopConfigs {
     pub fn new() -> Self {
         Self::with_ttl(HEALTH_TTL)
     }
@@ -577,37 +605,170 @@ impl GatewayConfigurer {
     pub fn with_ttl(ttl: Duration) -> Self {
         Self {
             ttl,
+            generation: std::sync::atomic::AtomicU64::new(0),
             last_attempt: Mutex::new(None),
             loaded_folder: Mutex::new(None),
+            failure: Mutex::new(None),
         }
     }
 
-    /// Records that `folder`'s configuration is the one now loaded (the
-    /// startServices path, which loads through `start_services` itself).
-    pub fn note_loaded(&self, folder: &Path) {
-        *self
-            .loaded_folder
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(folder.to_path_buf());
+    /// The current selection generation. Captured before an async
+    /// operation (Start services) and rechecked at publish time.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// The folder whose configuration is currently loaded, if any.
+    /// The folder whose configurations are currently published, if any.
     pub fn loaded_folder(&self) -> Option<PathBuf> {
+        self.loaded_folder_lock().clone()
+    }
+
+    fn loaded_folder_lock(&self) -> std::sync::MutexGuard<'_, Option<PathBuf>> {
         self.loaded_folder
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
     }
 
-    /// Loads `folder`'s config when the gateway is unconfigured or a
-    /// different folder's config is loaded — at most once per TTL per
-    /// folder, successful or not. A failed load for a different folder
-    /// clears the gateway rather than keeping the old folder's secrets.
-    pub fn try_configure(&self, gateway: &Gateway, folder: Option<&Path>) {
-        let Some(folder) = folder else { return };
-        let loaded = self.loaded_folder();
-        let needs_load = !gateway.is_configured() || loaded.as_deref() != Some(folder);
-        if !needs_load {
+    fn failure_lock(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Forget the cached attempt, failure and loaded marker (not the
+    /// installed handles): the next `try_configure` reloads at once.
+    pub fn invalidate(&self) {
+        *self
+            .last_attempt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self.failure_lock() = None;
+        *self.loaded_folder_lock() = None;
+    }
+
+    /// A folder selection just changed: supersede every in-flight
+    /// attempt and clear both configurations immediately, so no stale
+    /// gateway credentials or core database survive the pick — not
+    /// even until the next `status()`.
+    pub fn invalidate_for_selection(&self, gateway: &Gateway, core: &CoreHandle) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        gateway.clear();
+        core.clear();
+        self.invalidate();
+    }
+
+    /// The gate detail for the current selection, or `None` when the
+    /// selected folder's configurations are published: fail closed on
+    /// a missing folder and on a failed load (its safe file/variable
+    /// error, cached), never letting health probes alone dismiss the
+    /// gate into an unconfigured app.
+    pub fn config_detail(
+        &self,
+        gateway: &Gateway,
+        core: &CoreHandle,
+        folder: Option<&Path>,
+    ) -> Option<String> {
+        match folder {
+            None => Some(CHOOSE_FOLDER_DETAIL.to_string()),
+            Some(folder) => {
+                if self.loaded_folder().as_deref() == Some(folder)
+                    && gateway.is_configured()
+                    && core.is_configured()
+                {
+                    None
+                } else {
+                    Some(
+                        self.failure_lock()
+                            .clone()
+                            .unwrap_or_else(|| UNLOADED_FOLDER_DETAIL.to_string()),
+                    )
+                }
+            }
+        }
+    }
+
+    /// Publishes already-validated configurations for `folder` iff
+    /// `generation` is still current: installs both, then pins the
+    /// loaded folder to this generation's folder. A stale publish
+    /// installs nothing and records nothing.
+    pub fn publish(
+        &self,
+        generation: u64,
+        folder: &Path,
+        gateway: &Gateway,
+        core: &CoreHandle,
+        gateway_config: GatewayConfig,
+        core_config: crate::core::config::CoreConfig,
+    ) -> bool {
+        if generation != self.generation() {
+            return false;
+        }
+        gateway.configure(gateway_config);
+        core.apply_config(core_config);
+        *self.loaded_folder_lock() = Some(folder.to_path_buf());
+        *self.failure_lock() = None;
+        *self
+            .last_attempt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((Instant::now(), folder.to_path_buf()));
+        true
+    }
+
+    /// Records a failed publish for the current generation: clears
+    /// both configurations and caches the (value-free) detail for the
+    /// gate. Returns false without touching anything when stale.
+    pub fn fail_publish(
+        &self,
+        generation: u64,
+        gateway: &Gateway,
+        core: &CoreHandle,
+        detail: String,
+    ) -> bool {
+        if generation != self.generation() {
+            return false;
+        }
+        gateway.clear();
+        core.clear();
+        *self.loaded_folder_lock() = None;
+        *self.failure_lock() = Some(detail);
+        true
+    }
+
+    /// Loads and publishes the selected folder's gateway + core
+    /// configurations, or clears both when the folder is missing or
+    /// either load fails. A failed folder is retried at most once per
+    /// TTL (its cached failure detail answers `config_detail`
+    /// meanwhile); a published folder is not reloaded.
+    pub fn try_configure(&self, gateway: &Gateway, core: &CoreHandle, folder: Option<&Path>) {
+        let generation = self.generation();
+        let Some(folder) = folder else {
+            // Fail closed on a missing folder — but only mutate when
+            // something is actually installed or recorded, so polling
+            // with no folder stays a cheap no-op beyond the detail.
+            let dirty =
+                gateway.is_configured() || core.is_configured() || self.loaded_folder().is_some();
+            if dirty {
+                gateway.clear();
+                core.clear();
+                *self.loaded_folder_lock() = None;
+            }
+            // A missing folder is not a failed attempt for any folder:
+            // drop the attempt record so selecting a folder afterwards
+            // loads at once instead of inheriting this detail's TTL.
+            *self
+                .last_attempt
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            *self.failure_lock() = Some(CHOOSE_FOLDER_DETAIL.to_string());
+            return;
+        };
+        if self.loaded_folder().as_deref() == Some(folder)
+            && gateway.is_configured()
+            && core.is_configured()
+        {
+            *self.failure_lock() = None;
             return;
         }
         {
@@ -618,164 +779,41 @@ impl GatewayConfigurer {
             if let Some((at, path)) = last.as_ref()
                 && path == folder
                 && at.elapsed() < self.ttl
+                && self.failure_lock().is_some()
             {
                 return;
             }
             *last = Some((Instant::now(), folder.to_path_buf()));
         }
-        match load_gateway_config(folder) {
-            Ok(config) => {
-                gateway.configure(config);
-                if gateway.is_configured() {
-                    self.note_loaded(folder);
-                } else if loaded.as_deref() != Some(folder) {
-                    // configure() refused (empty secret — load_gateway_config
-                    // already rejects those, so this is belt-and-braces): a
-                    // different folder must not keep the old secrets.
-                    gateway.clear();
-                    self.forget_loaded();
-                }
-            }
-            Err(_) => {
-                if loaded.as_deref() != Some(folder) && gateway.is_configured() {
-                    gateway.clear();
-                    self.forget_loaded();
-                }
-            }
-        }
-    }
-
-    fn forget_loaded(&self) {
-        *self
-            .loaded_folder
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    }
-
-    /// Forget the cached attempt and the loaded folder: the next `status()`
-    /// reloads the settings folder's configuration at once (the
-    /// pick-folder path).
-    pub fn invalidate(&self) {
-        *self
-            .last_attempt
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        self.forget_loaded();
-    }
-}
-
-impl Default for GatewayConfigurer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// The core twin of `GatewayConfigurer`: the same TTL, folder memory
-/// and clear-on-failure behavior, applied to
-/// `core::lifecycle::CoreHandle`. Folder configuration is a unit —
-/// `window.rs` drives both configurers from the same folder, so a
-/// failed change clears the gateway's credentials and the core's
-/// database together.
-pub struct CoreConfigurer {
-    ttl: Duration,
-    last_attempt: Mutex<Option<(Instant, PathBuf)>>,
-    loaded_folder: Mutex<Option<PathBuf>>,
-}
-
-impl CoreConfigurer {
-    pub fn new() -> Self {
-        Self::with_ttl(HEALTH_TTL)
-    }
-
-    pub fn with_ttl(ttl: Duration) -> Self {
-        Self {
-            ttl,
-            last_attempt: Mutex::new(None),
-            loaded_folder: Mutex::new(None),
-        }
-    }
-
-    /// Records that `folder`'s configuration is the one now loaded
-    /// (the startServices path, which loads through `start_services`
-    /// itself).
-    pub fn note_loaded(&self, folder: &Path) {
-        *self
-            .loaded_folder
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(folder.to_path_buf());
-    }
-
-    /// The folder whose configuration is currently loaded, if any.
-    pub fn loaded_folder(&self) -> Option<PathBuf> {
-        self.loaded_folder
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    /// Loads `folder`'s core config when the core is unconfigured or a
-    /// different folder's config is loaded — at most once per TTL per
-    /// folder, successful or not. A failed load for a different folder
-    /// clears the core rather than keeping the old folder's database.
-    pub async fn try_configure(&self, core: &CoreHandle, folder: Option<&Path>) {
-        let Some(folder) = folder else { return };
-        let loaded = self.loaded_folder();
-        let needs_load = !core.is_configured() || loaded.as_deref() != Some(folder);
-        if !needs_load {
+        // File I/O with no lock held; a selection change on another
+        // thread bumps the generation meanwhile and wins below.
+        let gateway_config = load_gateway_config(folder);
+        let core_config = crate::core::config::load(folder);
+        if generation != self.generation() {
             return;
         }
-        {
-            let mut last = self
-                .last_attempt
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some((at, path)) = last.as_ref()
-                && path == folder
-                && at.elapsed() < self.ttl
-            {
-                return;
+        match (gateway_config, core_config) {
+            (Ok(gateway_config), Ok(core_config)) => {
+                self.publish(
+                    generation,
+                    folder,
+                    gateway,
+                    core,
+                    gateway_config,
+                    core_config,
+                );
             }
-            *last = Some((Instant::now(), folder.to_path_buf()));
-        }
-        match crate::core::config::load(folder) {
-            Ok(config) => {
-                core.apply_config(config).await;
-                if core.is_configured() {
-                    self.note_loaded(folder);
-                } else if loaded.as_deref() != Some(folder) {
-                    core.clear();
-                    self.forget_loaded();
-                }
+            (Err(error), _) => {
+                self.fail_publish(generation, gateway, core, error.to_string());
             }
-            Err(_) => {
-                if loaded.as_deref() != Some(folder) && core.is_configured() {
-                    core.clear();
-                    self.forget_loaded();
-                }
+            (_, Err(error)) => {
+                self.fail_publish(generation, gateway, core, error.to_string());
             }
         }
-    }
-
-    fn forget_loaded(&self) {
-        *self
-            .loaded_folder
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    }
-
-    /// Forget the cached attempt and the loaded folder: the next
-    /// `status()` reloads the settings folder's configuration at once
-    /// (the pick-folder path).
-    pub fn invalidate(&self) {
-        *self
-            .last_attempt
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        self.forget_loaded();
     }
 }
 
-impl Default for CoreConfigurer {
+impl Default for DesktopConfigs {
     fn default() -> Self {
         Self::new()
     }
@@ -978,6 +1016,8 @@ pub async fn start_services(
     folder: Option<&Path>,
     gateway: &Gateway,
     core: &CoreHandle,
+    configs: &DesktopConfigs,
+    generation: u64,
 ) -> Outcome {
     let Some(folder) = folder else {
         return start_without_folder();
@@ -1005,29 +1045,55 @@ pub async fn start_services(
     if let Some(outcome) = classify(compose.run(folder, &["compose", "up", "-d"]).await) {
         return outcome;
     }
-    // Folder configuration is a unit: both configurations are loaded
-    // before either is installed, and a load failure clears both, so
-    // neither the old credentials nor the old database stays available
-    // for a folder that cannot load.
+    // Folder configuration is a unit, published through the coordinator
+    // only if this attempt is still the selected generation: both
+    // configurations are loaded before either is installed, a load
+    // failure clears both, and a folder picked while Compose ran wins —
+    // this late publish installs nothing (the selection already cleared
+    // both handles).
     let gateway_config = match load_gateway_config(folder) {
         Ok(config) => config,
         Err(error) => {
-            gateway.clear();
-            core.clear();
-            return Outcome::failed("compose-failed", error.to_string());
+            let detail = error.to_string();
+            if configs.fail_publish(generation, gateway, core, detail.clone()) {
+                return Outcome::failed("compose-failed", detail);
+            }
+            return stale_start_outcome();
         }
     };
     let core_config = match crate::core::config::load(folder) {
         Ok(config) => config,
         Err(error) => {
-            gateway.clear();
-            core.clear();
-            return Outcome::failed("compose-failed", error.to_string());
+            let detail = error.to_string();
+            if configs.fail_publish(generation, gateway, core, detail.clone()) {
+                return Outcome::failed("compose-failed", detail);
+            }
+            return stale_start_outcome();
         }
     };
-    gateway.configure(gateway_config);
-    core.apply_config(core_config).await;
-    Outcome::succeeded("started", "Nexus AI services are starting.")
+    if configs.publish(
+        generation,
+        folder,
+        gateway,
+        core,
+        gateway_config,
+        core_config,
+    ) {
+        Outcome::succeeded("started", "Nexus AI services are starting.")
+    } else {
+        stale_start_outcome()
+    }
+}
+
+/// A Start whose folder selection was superseded while Compose ran:
+/// the late publish installed nothing, so the attempt reports failure
+/// (with Start again as the way forward) rather than claiming the
+/// services started under the old folder.
+fn stale_start_outcome() -> Outcome {
+    Outcome::failed(
+        "compose-failed",
+        "The project folder changed while services were starting. Start services again.",
+    )
 }
 
 /// Placeholder handed to `compose stop` through the child environment when

@@ -477,12 +477,6 @@ struct Harness {
     redis: StubRedis,
 }
 
-async fn lazy_db() -> Db {
-    Db::connect(&Secret::new("mongodb://127.0.0.1:27017/test"), false)
-        .await
-        .expect("lazy db handle")
-}
-
 async fn harness() -> Harness {
     let stub = start_stub_redis().await;
     let cert_calls = Arc::new(AtomicUsize::new(0));
@@ -499,9 +493,7 @@ async fn harness_with(
     stub: StubRedis,
 ) -> Harness {
     let users = Arc::new(InMemoryUserStore::new());
-    let db = lazy_db().await;
     let state = AuthState::new(
-        db,
         users.clone(),
         redis,
         Secret::new(JWT_SECRET),

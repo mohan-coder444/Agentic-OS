@@ -18,7 +18,7 @@ use axum::http::{HeaderValue, Uri};
 use axum::response::Response;
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
-use nexus_desktop::core::Db;
+use nexus_desktop::core::CoreHandle;
 use nexus_desktop::core::auth::{AuthState, InMemoryUserStore, UserStore, auth_router};
 use nexus_desktop::core::chat::{ChatState, ChatStore, FakeChatStore, chat_router};
 use nexus_desktop::core::firebase::{IdTokenVerifier, VerifiedToken, VerifyError};
@@ -27,7 +27,7 @@ use nexus_desktop::gateway::{
     Gateway, GatewayConfig, RedisTarget, Secret, Upstreams, serve_gateway,
 };
 use nexus_desktop::server::Server;
-use nexus_desktop::services::GatewayConfigurer;
+use nexus_desktop::services::DesktopConfigs;
 use sha2::Sha256;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -1925,6 +1925,15 @@ fn gateway_project(name: &str, jwt_secret: &str, service_key: &str) -> PathBuf {
         format!("JWT_SECRET={jwt_secret}\n"),
     )
     .expect("gateway env");
+    // The coordinated loader also needs the core's auth env: a folder
+    // without it publishes neither configuration.
+    let auth_dir = dir.join("backend").join("services").join("auth");
+    std::fs::create_dir_all(&auth_dir).expect("auth dirs");
+    std::fs::write(
+        auth_dir.join(".env"),
+        "MONGO_URI=mongodb://127.0.0.1:1/gateway-reload-test\nFIREBASE_PROJECT_ID=gateway-reload-project\n",
+    )
+    .expect("auth env");
     std::fs::write(
         dir.join(".env"),
         format!("REDIS_PASSWORD=synthetic-wrong-password\nNEXUS_SERVICE_KEY={service_key}\n"),
@@ -1954,9 +1963,10 @@ async fn gateway_reloads_config_when_the_project_folder_changes() {
     std::fs::remove_file(folder_c.join("backend").join("gateway").join(".env"))
         .expect("break folder c");
 
-    let loader = GatewayConfigurer::with_ttl(Duration::from_secs(60));
+    let loader = DesktopConfigs::with_ttl(Duration::from_secs(60));
     let gateway = Gateway::new();
-    loader.try_configure(&gateway, Some(&folder_a));
+    let core = CoreHandle::new();
+    loader.try_configure(&gateway, &core, Some(&folder_a));
     assert!(gateway.is_configured());
     assert_eq!(loader.loaded_folder(), Some(folder_a.clone()));
 
@@ -1973,7 +1983,7 @@ async fn gateway_reloads_config_when_the_project_folder_changes() {
     assert_eq!(resp.status, 401, "B token refused under A's secret");
 
     // Switching folder reloads: B's token now passes, A's is refused.
-    loader.try_configure(&gateway, Some(&folder_b.clone()));
+    loader.try_configure(&gateway, &core, Some(&folder_b.clone()));
     assert_eq!(
         loader.loaded_folder(),
         Some(folder_b.clone()),
@@ -1988,7 +1998,7 @@ async fn gateway_reloads_config_when_the_project_folder_changes() {
     let gateway_dir_b = folder_b.join("backend").join("gateway");
     std::fs::write(gateway_dir_b.join(".env"), "JWT_SECRET=jwt-b2-synthetic\n")
         .expect("rewrite B jwt");
-    loader.try_configure(&gateway, Some(&folder_b.clone()));
+    loader.try_configure(&gateway, &core, Some(&folder_b.clone()));
     let resp = call(addr, "GET", "/chat/x", &[("cookie", token_b.as_str())], &[]).await;
     assert_eq!(resp.status, 503, "still B's first secret until a reload");
     let token_b2 = cookie(&signed_token("jwt-b2-synthetic"));
@@ -2005,7 +2015,7 @@ async fn gateway_reloads_config_when_the_project_folder_changes() {
     // Invalidation (the pick-folder path) reloads at once: B2's token now
     // passes and B's first token is refused.
     loader.invalidate();
-    loader.try_configure(&gateway, Some(&folder_b.clone()));
+    loader.try_configure(&gateway, &core, Some(&folder_b.clone()));
     let token_b2 = cookie(&signed_token("jwt-b2-synthetic"));
     let resp = call(
         addr,
@@ -2022,7 +2032,7 @@ async fn gateway_reloads_config_when_the_project_folder_changes() {
     // A folder that cannot load clears the gateway instead of silently
     // keeping the previous folder's secrets: unconfigured 503s, /api ok.
     loader.invalidate();
-    loader.try_configure(&gateway, Some(&folder_c));
+    loader.try_configure(&gateway, &core, Some(&folder_c));
     assert!(
         !gateway.is_configured(),
         "bad new folder clears the gateway"
@@ -2132,12 +2142,8 @@ async fn start_real_chat() -> SocketAddr {
 }
 
 async fn start_real_auth(redis_port: u16) -> SocketAddr {
-    let db = Db::connect(&Secret::new("mongodb://127.0.0.1:27017/test"), false)
-        .await
-        .expect("lazy db handle");
     let users = Arc::new(InMemoryUserStore::new());
     let state = AuthState::new(
-        db,
         users as Arc<dyn UserStore>,
         RedisClient::new(RedisTarget {
             host: "127.0.0.1".into(),
@@ -2450,5 +2456,78 @@ async fn absurd_declared_length_answers_413_quickly() {
     .expect("answered in time");
     assert_eq!(resp.status, 413, "body: {}", resp.text());
     assert!(started.elapsed() < Duration::from_secs(2));
+    server.shutdown().await;
+}
+
+// ---- fix round: desktop core forwarding gated on port ownership ------------
+
+// The configured gateway must forward auth/chat traffic only while the
+// desktop has published known ownership for that port (its own bound
+// listener or the confirmed legacy Docker binding, via
+// `set_core_ownership`). Revocation is live per request, the upstream
+// is not touched while revoked, agent/cookbook are never gated, and
+// the default (standalone) gateway forwards freely.
+#[tokio::test]
+async fn core_forwarding_is_gated_on_known_ownership() {
+    let (auth_addr, auth_hits) = start_stub(200, vec![], b"auth".to_vec()).await;
+    let (chat_addr, chat_hits) = start_stub(200, vec![], b"chat".to_vec()).await;
+    let (agent_addr, agent_hits) = start_stub(200, vec![], b"agent".to_vec()).await;
+    let (cook_addr, _cook_hits) = start_stub(200, vec![], b"cook".to_vec()).await;
+    let cfg = GatewayConfig {
+        jwt_secret: Secret::new(JWT_SECRET),
+        redis: RedisTarget {
+            host: "127.0.0.1".into(),
+            port: 1,
+            password: Some(Secret::new(REDIS_PASSWORD)),
+        },
+        service_key: Secret::new(SERVICE_KEY),
+        upstreams: Upstreams {
+            auth: uri_for(auth_addr),
+            chat: uri_for(chat_addr),
+            agent: uri_for(agent_addr),
+            cookbook: uri_for(cook_addr),
+        },
+        allowed_origins: vec!["http://localhost:5173".to_string()],
+    };
+    let gateway = Gateway::new();
+    gateway.configure(cfg);
+    let server = serve_gateway(gateway.clone(), 0).await.expect("serve");
+    let addr = SocketAddr::from(([127, 0, 0, 1], server.port()));
+
+    // Default ownership (standalone behavior): everything forwards.
+    let resp = call(addr, "GET", "/auth/api", &[], &[]).await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(count(&auth_hits), 1);
+
+    // Auth revoked: 503 without touching the upstream; chat and agent
+    // still forward; the gateway's own /api still answers.
+    gateway.set_core_ownership(false, true);
+    let resp = call(addr, "GET", "/auth/api", &[], &[]).await;
+    assert_eq!(resp.status, 503, "body: {}", resp.text());
+    assert!(
+        resp.text().contains("SERVICE_UNAVAILABLE"),
+        "body: {}",
+        resp.text()
+    );
+    assert_eq!(count(&auth_hits), 1, "revoked upstream not touched");
+    let resp = call(addr, "GET", "/chat/api", &[], &[]).await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(count(&chat_hits), 1);
+    let resp = call(addr, "GET", "/agent/api", &[], &[]).await;
+    assert_eq!(resp.status, 200, "agent is never gated");
+    assert_eq!(count(&agent_hits), 1);
+    let resp = call(addr, "GET", "/api", &[], &[]).await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.text(), BODY_API);
+
+    // Swap the revocation: auth forwards again, chat is refused live.
+    gateway.set_core_ownership(true, false);
+    let resp = call(addr, "GET", "/auth/api", &[], &[]).await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(count(&auth_hits), 2);
+    let resp = call(addr, "GET", "/chat/api", &[], &[]).await;
+    assert_eq!(resp.status, 503, "body: {}", resp.text());
+    assert_eq!(count(&chat_hits), 1, "revoked upstream not touched");
+
     server.shutdown().await;
 }

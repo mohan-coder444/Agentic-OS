@@ -45,10 +45,13 @@ fn main() {
         }
     }
 
-    // `docker ps` (the port-holder checks): prints the container name the
-    // publish port's variable carries — NEXUS_FAKE_DOCKER_PS_AUTH for
-    // 8001, NEXUS_FAKE_DOCKER_PS_CHAT for 8002, the legacy generic
+    // `docker ps` (the port-holder checks): the publish port's variable
+    // carries the simulated holder — NEXUS_FAKE_DOCKER_PS_AUTH for 8001,
+    // NEXUS_FAKE_DOCKER_PS_CHAT for 8002, the legacy generic
     // NEXUS_FAKE_DOCKER_PS for 8005 — or nothing when unset or empty.
+    // A `--format {{.Ports}}` query answers like real docker: a host
+    // publish mapping (`127.0.0.1:8001->8001/tcp`), or a bare exposed
+    // port (`8001/tcp`, no arrow) when the variable is "exposed-only".
     if args.first().map(String::as_str) == Some("ps") {
         // `ps-hang` sleeps, so a caller-side timeout has something to cut.
         if std::env::var("NEXUS_FAKE_DOCKER").as_deref() == Ok("ps-hang") {
@@ -63,7 +66,17 @@ fn main() {
         if let Ok(name) = std::env::var(env_name)
             && !name.trim().is_empty()
         {
-            println!("{name}");
+            if args.iter().any(|arg| arg.contains("Ports")) {
+                match name.as_str() {
+                    "exposed-only" => println!("{}/tcp", publish.unwrap_or_default()),
+                    _ => {
+                        let port = publish.unwrap_or_default();
+                        println!("127.0.0.1:{port}->{port}/tcp");
+                    }
+                }
+            } else {
+                println!("{name}");
+            }
         }
         return;
     }

@@ -28,6 +28,7 @@ import { chromium } from "playwright";
 import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -70,6 +71,14 @@ function step(name, ok, detail = "") {
 function skip(name, detail = "") {
   steps.push({ name, ok: true, skipped: true });
   console.log(`SKIP  ${name}${detail ? ` - ${detail}` : ""}`);
+}
+
+// Safe phase label for the final failure line: which smoke section was
+// running when an error was thrown. Labels only — never a lease, token,
+// credential or environment value is recorded here.
+const smokePhase = { label: "startup", error: null };
+function phase(label) {
+  smokePhase.label = label;
 }
 
 // The exact status() details for a gateway listener that cannot bind 8005
@@ -140,11 +149,28 @@ function fetchPortApi(port) {
 }
 const fetchGatewayApi = () => fetchPortApi(8005);
 
+// Is anything listening on the loopback port at all? A refused
+// connection proves "free"; a completed connection — or a timeout,
+// where the peer may be slow, non-HTTP or filtering — proves "held".
+// (An HTTP null alone distinguishes none of those from a dead port.)
+function probeHeld(port) {
+  return new Promise((done) => {
+    const sock = connect({ host: "127.0.0.1", port });
+    const finish = (held) => {
+      sock.destroy();
+      done(held);
+    };
+    sock.once("connect", () => finish(true));
+    sock.once("error", (error) => finish(error.code !== "ECONNREFUSED"));
+    sock.setTimeout(1500, () => finish(true));
+  });
+}
+
 // Who holds a core port, via this script's own (real) docker: "free"
-// (nothing answers), "docker-held" (the service's container), or
+// (nothing listens), "docker-held" (the service's container), or
 // "other-held". A hung docker counts as other-held, never free.
 async function classifyPortHolder(port, service) {
-  if (!(await fetchPortApi(port))) return { mode: "free", name: "" };
+  if (!(await probeHeld(port))) return { mode: "free", name: "" };
   const ps = spawnSync(
     "docker",
     ["ps", "--filter", `label=com.docker.compose.service=${service}`, "--filter", `publish=${port}`, "--format", "{{.Names}}"],
@@ -302,6 +328,7 @@ async function main() {
   if (!FAKE_CHROME) throw new Error("missing the fake_chrome example; run cargo build --example fake_chrome in desktop/src-tauri");
   if (await fetchHead("/")) throw new Error("port 4321 is already in use; close the other Nexus AI app first");
 
+  phase("precondition");
   // Precondition on 8005. When the real stack is up its old Docker gateway
   // holds the port: the run must not touch it, so the app runs anyway and
   // asserts the new startup behavior instead (window opens, status() names
@@ -311,7 +338,7 @@ async function main() {
   // fronts the app child's PATH.)
   let gatewayMode = "free";
   let dockerGatewayName = "";
-  if (await fetchGatewayApi()) {
+  if ((await fetchGatewayApi()) || (await probeHeld(8005))) {
     const ps = spawnSync(
       "docker",
       ["ps", "--filter", "label=com.docker.compose.service=gateway", "--filter", "publish=8005", "--format", "{{.Names}}"],
@@ -408,6 +435,7 @@ async function main() {
     );
     await page.waitForFunction(() => document.readyState === "complete");
 
+    phase("document");
     // The document and the window.
     const head = await fetchHead("/");
     step("served from http://localhost:4321/", page.url() === APP_DOCUMENT, page.url());
@@ -428,10 +456,12 @@ async function main() {
     step("bridge is frozen", shape.frozen);
     step("no global Tauri API", !shape.globalTauri);
 
+    phase("initial-status");
     // The four actions. status() depends on who holds 8005/8001/8002
     // (precondition, gateway→auth→chat precedence): all free → the
-    // in-app gateway answers /api and the gate names the first service
-    // that is down; any held → the window opened anyway and the gate
+    // in-app gateway answers /api, and with no folder configured yet
+    // the gate fails closed (choose-first detail) even though every
+    // /api answers; any held → the window opened anyway and the gate
     // reports the held port (even when the old service answers /api).
     if (gatewayMode === "free" && authMode === "free" && chatMode === "free") {
       const api = await until("the in-app gateway", 15000, async () => {
@@ -446,9 +476,8 @@ async function main() {
         JSON.stringify(status)
       );
       step(
-        "status() names the first service that is not running, or reports all running",
-        (status.reachable === false && /^The (auth|chat|agent|cookbook) service is not running\.$/.test(status.detail)) ||
-          (status.reachable === true && status.detail === "Gateway is running."),
+        "status() fails closed until a project folder is configured",
+        status.reachable === false && status.detail === "Choose the Nexus AI project folder first.",
         status.detail
       );
     } else {
@@ -479,6 +508,7 @@ async function main() {
         status.detail
       );
     }
+    phase("embedded-core");
     // The embedded core listeners, per port: free → each must answer its
     // own /api (the app bound it); held → explicit SKIP (needs the real
     // stack retired first; this run never touches the holder).
@@ -499,6 +529,7 @@ async function main() {
         );
       }
     }
+    phase("start-services");
     const noFolder = await page.evaluate(() => window.nexus.startServices());
     step("startServices() without a folder", noFolder.code === "no-project-folder", noFolder.message);
     const noFolderStop = await page.evaluate(() => window.nexus.stopServices());
@@ -550,6 +581,7 @@ async function main() {
     const afterStatus = await page.evaluate(() => window.nexus.status());
     step("status() reads the configured folder", afterStatus.projectFolder === project, afterStatus.projectFolder);
 
+    phase("bridge-ipc");
     // Direct IPC without the lease.
     const raw = await page.evaluate(async () => {
       const invoke = window.__TAURI_INTERNALS__.invoke;
@@ -708,6 +740,7 @@ async function main() {
     );
     step("the app document keeps its lease after the frame's attempts", stillHeld === project, stillHeld);
 
+    phase("sign-in-handoff");
     // Browser sign-in handoff. The trusted-Chrome launch goes to the fake
     // chrome.exe in this run's LOCALAPPDATA, which records the URL it was
     // given; the synthetic token below is then POSTed exactly as the real
@@ -772,6 +805,7 @@ async function main() {
 
     const launched3 = await beginSignIn();
     const state3 = launched3.hash.slice(1);
+    phase("reload-lease");
     await page.reload();
     await page.waitForFunction(() => window.nexus && document.readyState === "complete");
     const afterReload = await postHandoff(state3, "aaa.bbb.ccc");
@@ -779,6 +813,7 @@ async function main() {
     const reloadedStatus = await page.evaluate(() => window.nexus.status().then((s) => typeof s.reachable));
     step("the reloaded document can call the bridge again", reloadedStatus === "boolean");
 
+    phase("navigation");
     // Navigation and popups.
     await page.evaluate(() => {
       window.location.href = "https://example.com/";
@@ -806,6 +841,7 @@ async function main() {
       step("app popup opens", false, "no popup target appeared");
     }
 
+    phase("download");
     // Blob download through the native Save As.
     //
     // Playwright takes over downloads when it attaches (it sends
@@ -835,6 +871,7 @@ async function main() {
     const reloaded = await page.evaluate(() => window.nexus.status().then((s) => typeof s.reachable));
     step("a reloaded document gets a fresh lease", reloaded === "boolean");
 
+    phase("attendance");
     // Attendance with no session: the not-authenticated answer needs no
     // gateway at all, so it runs in every mode. The store stays under
     // this run's temp NEXUS_USER_DATA profile.
@@ -860,6 +897,7 @@ async function main() {
     skip("live cookie read: attendanceOpen() under a live session", liveReason);
     skip("live attendanceSave()/reopen/edit under a live session", liveReason);
 
+    phase("token-scan");
     // The synthetic token must exist only in this script's memory and in
     // the one resolved result above: no run file, no app output.
     let leaked =
@@ -886,7 +924,12 @@ async function main() {
       walk(run);
     }
     step("the synthetic token appears in no file or output of the run", leaked === null, leaked ?? "");
+  } catch (error) {
+    // Remember the failing section before teardown relabels anything.
+    smokePhase.error = error;
+    throw error;
   } finally {
+    if (!smokePhase.error) phase("close-main-window");
     await browser?.close().catch(() => {});
     // Register interest in the exit BEFORE posting the close: registering
     // afterwards races a fast-exiting app and would report a spurious hang.
@@ -894,22 +937,30 @@ async function main() {
       if (app.exitCode !== null || app.signalCode !== null) done(true);
       else app.once("exit", () => done(true));
     });
+    const closeIssuedAt = Date.now();
     await win32("close", app.pid);
     const exited = await Promise.race([appExited, sleep(15000).then(() => false)]);
+    const hostExitedAt = exited ? Date.now() : null;
     if (!exited) app.kill();
     step("app exits when its window closes", exited);
+    if (!smokePhase.error) phase("webview2-teardown");
     // WebView2's browser process exits on its own after its host; with the
-    // debugging port open it can take several seconds more.
+    // debugging port open it can take several seconds more. The relative
+    // timings below are diagnostic only: the wait bound and the
+    // assertion are unchanged.
     const waitedFrom = Date.now();
     let left = profileProcesses();
     while (left.length && Date.now() - waitedFrom < 30000) {
       await sleep(500);
       left = profileProcesses();
     }
+    const webviewGoneAt = left.length === 0 ? Date.now() : null;
     step(
       "no WebView2 process of this run is left",
       left.length === 0,
-      left.length ? left.join(",") : `gone after ${Date.now() - waitedFrom} ms`
+      left.length
+        ? left.join(",")
+        : `host exit ${hostExitedAt === null ? "?" : hostExitedAt - closeIssuedAt} ms after close; webview2 gone ${webviewGoneAt - closeIssuedAt} ms after close`
     );
     // Only processes whose command line names this run's private profile.
     for (const pid of left) {
@@ -950,7 +1001,7 @@ async function main() {
 try {
   await main();
 } catch (error) {
-  step("smoke ran to completion", false, error.message);
+  step("smoke ran to completion", false, `[phase=${smokePhase.label}] ${error.message}`);
 }
 const failed = steps.filter((s) => !s.ok).length;
 const skipped = steps.filter((s) => s.skipped).length;

@@ -272,9 +272,8 @@ These limits come from the Task 5 ledger. The replays do not cover them.
   before listening on an index failure. It checks indexes and creates only missing
   ones. Task 8 must test desktop unavailable 500/503 responses, redaction, retry
   and recovery.
-- Task 8: unavailable-at-launch 500 and 503 responses, retry behavior, and Tauri
-  integration.
-- Task 9: sign-in and rollback, attendance, runtime and measurements.
+- Task 8 (embedding auth and chat in the app) and Task 9 (live proof) are
+  reported below.
 
 ## Open items
 
@@ -288,3 +287,145 @@ These limits come from the Task 5 ledger. The replays do not cover them.
 - Free RAM was 1.55 GB at the start of 7f. The margin was thin.
 - The stored-document key order was not compared with the Node dump, because
   the dump is alphabetical.
+
+# Stage 3 (Tasks 8-9): auth and chat inside the app, live proof
+
+## Task 8 summary
+
+Auth (8001) and chat (8002) run inside the desktop app on both loopbacks,
+next to the in-app gateway (8005). Start services removes the Node gateway,
+auth and chat containers. The default Compose project is now four containers:
+agent, cookbook, redis and chromadb. The Node services stay behind the
+`legacy-gateway` profile as the way back.
+
+Task 8 took four review rounds (`e5d211a` to `a099efd`). The fixes covered
+coordinated folder configuration, single-flight Start, stale ownership grants
+and the retirement handoff race. Final checks: 367 Rust tests passed, 2 ignored
+(they need live Google certificates or the attendance runner image); fmt,
+Clippy and the release build passed. The fake-profile smoke passed 55/2/0 on
+the second of two runs. The first run hit an intermittent WebView2 reload
+denial (`bridge.js` null lease). Two diagnostic builds ran 20 plain reloads and
+10 reloads with a pending sign-in, and none failed. The cause is not known.
+
+## Runtime folder change
+
+`D:\AisOS-projects\Nexus-Stage2-Runtime` now holds the Stage 3 Compose file and
+an override. The old files are kept as `docker-compose.yml.stage2` (SHA-256
+`9DED35F6…E4A1F6`) and `docker-compose.override.yml.stage2` (`D6CD8201…D6D0FA`).
+The override pins the new agent image `nexus-stage3-local-agent:a099efd`
+(`905a50faf176`) and keeps the Stage 2 auth, chat and gateway images for the
+rollback profile. The unqualified local `1cortexai-auth` and `1cortexai-chat`
+tags point at older builds. The original Firebase key file is linked into the
+folder like the `.env` files. Docker's dry run showed only the agent being
+recreated.
+
+The new agent image matches all 53 tracked agent and shared files byte for
+byte, checked offline in a container with no network. Its 11 layers match the
+replay agent image. It differs from the Stage 2 agent image, base layer
+included; the cause was not checked.
+
+## Live switch (owner)
+
+The owner clicked Start services in the Stage 3 release
+(`839D5AB7…2C716F41`). After the switch:
+
+- four containers; redis, chromadb and cookbook kept their IDs; the agent was
+  recreated on the new image;
+- 4321, 8001, 8002 and 8005 held by `nexus-ai-desktop` on 127.0.0.1 and ::1;
+- `GET /api` answered 200 on 8001-8005, and `/auth/api` and `/chat/api`
+  answered 200 through the gateway;
+- `/auth/me` without a session answered 401; unkeyed direct `/me`,
+  `/conversations` and `/builds` answered 403;
+- inside the agent container, `CHAT_SERVICE_URL` was
+  `http://host.docker.internal:8002`, `/api` answered 200 and an unkeyed
+  `/conversations` answered 403.
+
+The owner's earlier session was restored. The owner then signed out and signed
+in with Google again, and conversations and builds loaded.
+
+## Rollback (owner)
+
+With the app closed, `docker compose --profile legacy-gateway up -d` created
+only the Node gateway, auth and chat. The other four containers were untouched.
+All health and key checks matched the Rust run, and the agent reached the Node
+chat. The owner opened a Stage 1 client (`24c2a88`, rebuilt as
+`nexus-stage1-rollback.exe`, `7D7425E2…B21F438D4D6`; same frontend files and the
+same WebView2 profile). Stage 1 has no embedded services and uses the Docker
+gateway. The session created by the Rust auth was accepted by the Node services
+without signing in, and conversations and builds loaded. When the owner closed
+it, the three Node containers were gone; Docker's events show them stopped and
+removed. Nothing else changed, and the app was back on four containers.
+
+## Desktop attendance proof
+
+`NEXUS_TAURI_EXE=<Stage 3 release> NEXUS_TEST_ROOT=<original checkout>
+NEXUS_PROJECT_FOLDER=<runtime folder> node frontend/scripts/verify-desktop-attendance.mjs`,
+warm `qwen2.5-coder:3b` (digest `f72c60c`).
+
+The proof first needed a fix (`02294c7`). Its Tauri check required auth and chat
+on 8001/8002 before launch, which is impossible once the app serves them. It
+now requires agent and cookbook before launch, 8001, 8002 and 8005 free on both
+loopbacks, and after launch `/auth/me` plus `/auth/api` and `/chat/api` through
+the gateway. The 29 step names did not change.
+
+- Attempt 1: 23 passed, 1 failed. Flow A passed, including the twelve-check
+  gate and the restart. Flow B's Present edit ran both proposals (three runner
+  containers in total, all exit 0), but no outcome reached the page within
+  360 s. The temporary verification folders were all removed, so the
+  verification finished.
+- Attempt 2 (`84f3c0e` adds a page-state note and a screenshot if this happens
+  again): **29 passed, 0 failed, 0 blocked.** Step names and the 12 checks are
+  identical to `rust/stage1/desktop-proof.json`. The Present edit was rejected
+  with `absent-filter`, and the revision and the 244-byte snapshot were
+  unchanged.
+
+The attendance code is unchanged from Stage 2. Two causes for attempt 1 remain
+possible. The attendance screen drops a reply when it remounts
+(`DesktopAttendanceBuild.jsx:111-143`). Or the runner's output drain waits
+without a time limit (`verify.rs:553-554`). The missing temporary folders argue
+against the second. Neither is proven.
+
+## Measurements (four containers, in-app gateway, auth and chat)
+
+`pwsh rust/stage0/measure.ps1 -Phase running -Shell Tauri -App <release> -Gateway
+http://127.0.0.1:8005 -ExpectedContainers 4 -ProjectFolder <runtime folder>`, run
+twice 51 s apart. Fresh temp profile, 12 s settle, 30 requests.
+
+| | Stage 3 run 1 | Stage 3 run 2 | Stage 2 run 1 / 2 |
+|---|---|---|---|
+| App RAM, working-set sum (MB) | 425.4 | 420.9 | 413.1 / 411.7 |
+| App processes | 7 | 7 | 7 / 7 |
+| Time to window (s) | 7.17 (cold) | 1.03 | 1.90 / 0.60 |
+| Gateway median / p90 (ms) | 0.4 / 5.2 | 0.3 / 0.6 | 0.2 / 0.3, 0.2 / 0.2 |
+| Containers (MB) | 258.6 | 258.1 | 266.5 / 268.1 |
+| Docker running / vmmemWSL (MB) | 1343.3 / 1023.8 | 1321.4 / 1002.0 | 1453.0 / 1224.4, 1446.9 / 1220.6 |
+| Free RAM all running (MB) | 961 | 1016 | 2161 / 2245 |
+| Containers running | 4 | 4 | 6 |
+
+What this shows:
+
+- Two containers and two images are gone, and two Node processes no longer run.
+  The app's working set grew by about 10 MB (it now holds auth, chat and a
+  MongoDB pool). That is within the run-to-run spread.
+- Container memory fell only about 9 MB, not by the 80 MB the design estimated.
+  The agent alone used 183 MB after about 2 hours of attendance and proof work
+  (cookbook 56, chromadb 11, redis 9). Stage 2 has no per-container figures for
+  comparison, so the agent's growth cannot be separated from the saving.
+- The WSL VM reading is about 200 MB lower than Stage 2. Free RAM is about
+  1.2 GB lower, because other programs were running (1.3 GB free of 15.6 GB
+  after the runs). **These readings do not support a claim of lower total
+  RAM, and no such claim is made.**
+- Run 1 was the first measured launch in 75 h (`coldStart: true`), so its 7.17 s
+  is a cold start. Run 2's 1.03 s is comparable to Stage 2.
+
+## Task 9 limits and open items
+
+- The attendance Flow B hang and the smoke reload denial are intermittent and
+  unexplained. Both are listed for the whole-branch review.
+- The rollback client was a Stage 1 build. The Stage 3 app keeps the Start
+  screen while the Node services hold 8001/8002, by design.
+- Who removed the three Node containers after the rollback is not confirmed.
+  The removal matches the Stage 3 Start retirement exactly; the Stage 1 client
+  only runs `compose stop`.
+- Independent review of `02294c7` and `84f3c0e` and the whole-branch review are
+  still to do. Stage 3 is not merged or pushed.

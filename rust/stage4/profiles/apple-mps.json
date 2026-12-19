@@ -1,0 +1,1 @@
+{"total_ram_gb":64.0,"available_ram_gb":44.8,"cpu_cores":16,"cpu_name":"Apple M4 Max","has_gpu":true,"gpu_name":"Apple M4 Max","gpu_vram_gb":48.0,"gpu_count":1,"gpus":[{"index":0,"name":"Apple M4 Max","vram_gb":48.0}],"gpu_groups":[{"name":"Apple M4 Max","vram_each":48.0,"count":1,"indices":[0],"vram_total":48.0}],"homogeneous":true,"backend":"mps","unified_memory":true}

@@ -1,0 +1,1 @@
+{"total_ram_gb":32.0,"available_ram_gb":24.6,"cpu_cores":16,"cpu_name":"AMD Ryzen AI 9 HX 370 w/ Radeon 890M","has_gpu":false,"gpu_name":null,"gpu_vram_gb":null,"gpu_count":0,"backend":"cpu_x86","gpu_error":"AMD Radeon 890M reports no dedicated VRAM and rocminfo is unavailable; scoring on CPU"}

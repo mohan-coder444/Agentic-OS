@@ -22,8 +22,8 @@ use nexus_desktop::attendance::edit::{
 };
 use nexus_desktop::attendance::store::{Store, attendance_root};
 use nexus_desktop::attendance::worker::{BoxFut, PinnedWorker};
+use nexus_desktop::core::lifecycle::OwnershipSink;
 use nexus_desktop::core::lifecycle::{CoreHandle, PortHolderChecker};
-use nexus_desktop::core::lifecycle::{CoreState, OwnershipSink};
 use nexus_desktop::gateway::{Gateway, serve_gateway};
 use nexus_desktop::policy::{
     APP_DOCUMENT, APP_ORIGIN, Leases, MAIN, WindowLease, WindowOpen, is_allowed_navigation,
@@ -57,16 +57,17 @@ pub struct Shell {
     attendance_in_flight: Arc<Mutex<HashSet<String>>>,
 }
 
-/// The bind loop's forwarding-ownership sink: every core port-state
-/// change restricts or re-allows the gateway's auth/chat forwarding
-/// at once, so traffic is never sent to a port whose owner is
-/// unknown, foreign, starting or failed.
+/// The bind loop's forwarding-ownership sink: the lifecycle computes
+/// the effective allow booleans (sole authority — status never
+/// republishes sampled states) and every change restricts or
+/// re-allows the gateway's auth/chat forwarding at once, so traffic
+/// is never sent to a port whose owner is unknown, foreign,
+/// starting, failed, being retired or stopped.
 struct GatewayOwnership(Gateway);
 
 impl OwnershipSink for GatewayOwnership {
-    fn set_core_states(&self, auth: CoreState, chat: CoreState) {
-        self.0
-            .set_core_ownership(auth.forwarding_allowed(), chat.forwarding_allowed());
+    fn set_core_ownership(&self, auth_allowed: bool, chat_allowed: bool) {
+        self.0.set_core_ownership(auth_allowed, chat_allowed);
     }
 }
 
@@ -91,37 +92,68 @@ async fn nexus_status(
     lease: String,
 ) -> Result<Value, String> {
     check(&webview, &shell, &lease)?;
-    let folder = shell.settings.project_folder();
-    // The coordinated path loads (or, on failure, clears) BOTH
-    // configurations for the selected folder; failed attempts are
-    // cached for the health TTL. A missing/invalid folder then fails
-    // the gate closed below instead of letting health probes dismiss
-    // it into an unconfigured app.
-    shell
+    // A consistent (folder, generation) snapshot pins everything below:
+    // a pick landing between the settings read and the load can never
+    // make the stale folder look current. The coordinated path loads
+    // (or, on failure, clears) BOTH configurations for the snapshot;
+    // a missing/invalid folder fails the gate closed instead of
+    // letting health probes dismiss it into an unconfigured app.
+    // Forwarding ownership is the lifecycle sink's alone — status
+    // never republishes sampled states. If the selection moves while
+    // the probes await, the answer is recomputed once for the new
+    // snapshot; a second move answers fail-closed without probing,
+    // so an obsolete status never reports reachable for a folder
+    // that is no longer selected.
+    let (mut folder, mut generation) = shell
         .desktop_configs
-        .try_configure(&shell.gateway, &shell.core, folder.as_deref());
-    let auth = shell.core.auth_state();
-    let chat = shell.core.chat_state();
-    shell
-        .gateway
-        .set_core_ownership(auth.forwarding_allowed(), chat.forwarding_allowed());
-    let config_detail =
-        shell
+        .snapshot_with(|| shell.settings.project_folder());
+    let mut round = 0;
+    loop {
+        shell.desktop_configs.try_configure(
+            &shell.gateway,
+            &shell.core,
+            folder.as_deref(),
+            generation,
+        );
+        let auth = shell.core.auth_state();
+        let chat = shell.core.chat_state();
+        let config_detail =
+            shell
+                .desktop_configs
+                .config_detail(&shell.gateway, &shell.core, folder.as_deref());
+        let state = *shell
+            .gateway_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let health = shell
+            .health
+            .status_with_states(state, auth, chat, config_detail)
+            .await;
+        if shell.desktop_configs.generation() == generation {
+            return Ok(json!({
+                "reachable": health.reachable,
+                "detail": health.detail,
+                "projectFolder": folder.map(|f| f.to_string_lossy().into_owned()),
+            }));
+        }
+        round += 1;
+        let (next_folder, next_generation) = shell
             .desktop_configs
-            .config_detail(&shell.gateway, &shell.core, folder.as_deref());
-    let state = *shell
-        .gateway_state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let health = shell
-        .health
-        .status_with_states(state, auth, chat, config_detail)
-        .await;
-    Ok(json!({
-        "reachable": health.reachable,
-        "detail": health.detail,
-        "projectFolder": folder.map(|f| f.to_string_lossy().into_owned()),
-    }))
+            .snapshot_with(|| shell.settings.project_folder());
+        folder = next_folder;
+        generation = next_generation;
+        if round >= 2 {
+            let detail = shell
+                .desktop_configs
+                .config_detail(&shell.gateway, &shell.core, folder.as_deref())
+                .unwrap_or_else(|| "The project folder changed. Try again.".to_string());
+            return Ok(json!({
+                "reachable": false,
+                "detail": detail,
+                "projectFolder": folder.map(|f| f.to_string_lossy().into_owned()),
+            }));
+        }
+    }
 }
 
 #[tauri::command]
@@ -131,12 +163,13 @@ async fn nexus_start_services(
     lease: String,
 ) -> Result<Outcome, String> {
     check(&webview, &shell, &lease)?;
-    let folder = shell.settings.project_folder();
-    // Pin this attempt to the current selection generation: a folder
-    // picked while Compose runs supersedes it, and the coordinator
-    // then refuses the late publish (both configs stay cleared until
-    // the new folder loads through status()).
-    let generation = shell.desktop_configs.generation();
+    // Pin this attempt to a consistent (folder, generation) snapshot:
+    // a folder picked while Compose runs supersedes it, and the
+    // coordinator then refuses the late publish (both configs stay
+    // cleared until the new folder loads through status()).
+    let (folder, generation) = shell
+        .desktop_configs
+        .snapshot_with(|| shell.settings.project_folder());
     let outcome = start_services(
         &shell.compose,
         folder.as_deref(),
@@ -190,16 +223,16 @@ async fn nexus_pick_project_folder(
     let Some(folder) = picked else {
         return Ok(Outcome::failed("cancelled", "No folder was selected."));
     };
-    shell
-        .settings
-        .set_project_folder(&folder)
-        .map_err(|error| error.to_string())?;
-    // Selection clears both configurations at once and supersedes any
-    // in-flight load/Start for the old folder; the next status() loads
+    // The selection commit (settings write + generation bump + clearing
+    // both, serialized in the coordinator) supersedes any in-flight
+    // load/Start for the old folder at once; the next status() loads
     // the new folder's configurations (or keeps both cleared).
     shell
         .desktop_configs
-        .invalidate_for_selection(&shell.gateway, &shell.core);
+        .commit_selection(&shell.gateway, &shell.core, || {
+            shell.settings.set_project_folder(&folder)
+        })
+        .map_err(|error| error.to_string())?;
     let mut outcome = Outcome::succeeded("project-folder-selected", "Project folder selected.");
     outcome.project_folder = Some(folder.to_string_lossy().into_owned());
     Ok(outcome)

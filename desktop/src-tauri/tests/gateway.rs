@@ -1966,7 +1966,7 @@ async fn gateway_reloads_config_when_the_project_folder_changes() {
     let loader = DesktopConfigs::with_ttl(Duration::from_secs(60));
     let gateway = Gateway::new();
     let core = CoreHandle::new();
-    loader.try_configure(&gateway, &core, Some(&folder_a));
+    loader.try_configure(&gateway, &core, Some(&folder_a), loader.generation());
     assert!(gateway.is_configured());
     assert_eq!(loader.loaded_folder(), Some(folder_a.clone()));
 
@@ -1983,7 +1983,12 @@ async fn gateway_reloads_config_when_the_project_folder_changes() {
     assert_eq!(resp.status, 401, "B token refused under A's secret");
 
     // Switching folder reloads: B's token now passes, A's is refused.
-    loader.try_configure(&gateway, &core, Some(&folder_b.clone()));
+    loader.try_configure(
+        &gateway,
+        &core,
+        Some(&folder_b.clone()),
+        loader.generation(),
+    );
     assert_eq!(
         loader.loaded_folder(),
         Some(folder_b.clone()),
@@ -1998,7 +2003,12 @@ async fn gateway_reloads_config_when_the_project_folder_changes() {
     let gateway_dir_b = folder_b.join("backend").join("gateway");
     std::fs::write(gateway_dir_b.join(".env"), "JWT_SECRET=jwt-b2-synthetic\n")
         .expect("rewrite B jwt");
-    loader.try_configure(&gateway, &core, Some(&folder_b.clone()));
+    loader.try_configure(
+        &gateway,
+        &core,
+        Some(&folder_b.clone()),
+        loader.generation(),
+    );
     let resp = call(addr, "GET", "/chat/x", &[("cookie", token_b.as_str())], &[]).await;
     assert_eq!(resp.status, 503, "still B's first secret until a reload");
     let token_b2 = cookie(&signed_token("jwt-b2-synthetic"));
@@ -2015,7 +2025,12 @@ async fn gateway_reloads_config_when_the_project_folder_changes() {
     // Invalidation (the pick-folder path) reloads at once: B2's token now
     // passes and B's first token is refused.
     loader.invalidate();
-    loader.try_configure(&gateway, &core, Some(&folder_b.clone()));
+    loader.try_configure(
+        &gateway,
+        &core,
+        Some(&folder_b.clone()),
+        loader.generation(),
+    );
     let token_b2 = cookie(&signed_token("jwt-b2-synthetic"));
     let resp = call(
         addr,
@@ -2032,7 +2047,7 @@ async fn gateway_reloads_config_when_the_project_folder_changes() {
     // A folder that cannot load clears the gateway instead of silently
     // keeping the previous folder's secrets: unconfigured 503s, /api ok.
     loader.invalidate();
-    loader.try_configure(&gateway, &core, Some(&folder_c));
+    loader.try_configure(&gateway, &core, Some(&folder_c), loader.generation());
     assert!(
         !gateway.is_configured(),
         "bad new folder clears the gateway"

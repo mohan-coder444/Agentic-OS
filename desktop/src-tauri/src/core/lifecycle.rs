@@ -117,12 +117,15 @@ pub trait PortHolderChecker: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
 }
 
-/// Who may receive traffic is told every time a port state changes,
-/// so forwarding authorization is revoked the moment a listener is
-/// lost, retired or stopped — not at the next status poll. The desktop
-/// passes a gateway adapter; tests pass recorders.
+/// The lifecycle is the sole authority for forwarding ownership: it
+/// computes the effective allow booleans (own listener or confirmed
+/// legacy binding, suppressed while retiring legacy containers or
+/// after stop) and tells the sink on every change, so
+/// authorization is revoked the moment a listener is lost, retired
+/// or stopped — and can never be re-granted by a late check. The
+/// desktop passes a gateway adapter; tests pass recorders.
 pub trait OwnershipSink: Send + Sync {
-    fn set_core_states(&self, auth: CoreState, chat: CoreState);
+    fn set_core_ownership(&self, auth_allowed: bool, chat_allowed: bool);
 }
 
 /// Cancellation for one database-init generation. Replacement, clear
@@ -223,6 +226,11 @@ struct Inner {
     init_cancel: Mutex<Option<InitCancel>>,
     init_task: Mutex<Option<tokio::task::AbortHandle>>,
     ownership: Mutex<Option<Arc<dyn OwnershipSink>>>,
+    /// Legacy forwarding grants are suspended while Start services
+    /// retires the old containers (own listeners keep forwarding).
+    retiring: AtomicBool,
+    /// After stop, no state publication may reauthorize anything.
+    revoked: AtomicBool,
 }
 
 async fn dispatch(slots: &Arc<Mutex<Slots>>, kind: Kind, request: Request) -> Response {
@@ -389,6 +397,8 @@ impl CoreHandle {
                 init_cancel: Mutex::new(None),
                 init_task: Mutex::new(None),
                 ownership: Mutex::new(None),
+                retiring: AtomicBool::new(false),
+                revoked: AtomicBool::new(false),
             }),
         }
     }
@@ -460,6 +470,23 @@ impl CoreHandle {
         self.notify_ownership();
     }
 
+    /// Begins Start-services retirement of the legacy containers:
+    /// legacy (docker-confirmed) forwarding grants are revoked at
+    /// once and stay revoked while Compose awaits; ports the app
+    /// itself owns keep forwarding. `end_retirement` re-determines
+    /// ownership freshly from the then-current port states.
+    pub fn begin_retirement(&self) {
+        self.inner.retiring.store(true, Ordering::SeqCst);
+        self.notify_ownership();
+    }
+
+    /// Ends retirement (success or failure in `start_services`):
+    /// republishes ownership from the current states.
+    pub fn end_retirement(&self) {
+        self.inner.retiring.store(false, Ordering::SeqCst);
+        self.notify_ownership();
+    }
+
     fn notify_ownership(&self) {
         let sink = self
             .inner
@@ -467,9 +494,19 @@ impl CoreHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        if let Some(sink) = sink {
-            sink.set_core_states(self.auth_state(), self.chat_state());
+        let Some(sink) = sink else {
+            return;
+        };
+        if self.inner.revoked.load(Ordering::SeqCst) {
+            sink.set_core_ownership(false, false);
+            return;
         }
+        let retiring = self.inner.retiring.load(Ordering::SeqCst);
+        let effective = |state: CoreState| {
+            state.forwarding_allowed()
+                && !(retiring && matches!(state, CoreState::PortBusy { by_docker: true }))
+        };
+        sink.set_core_ownership(effective(self.auth_state()), effective(self.chat_state()));
     }
 
     fn install_if_current(
@@ -603,16 +640,20 @@ impl CoreHandle {
         self.cancel_init();
     }
 
-    /// Stops the bind-retry and init loops (called on exit) and cancels
-    /// pending init work. Bound servers are taken down by
-    /// `shutdown_servers_bounded`.
+    /// Stops the bind-retry and init loops (called on exit), cancels
+    /// pending init work, and revokes all forwarding ownership at
+    /// once — permanently: no later state publication (including a
+    /// bind cycle already in flight) may reauthorize anything.
+    /// Bound servers are taken down by `shutdown_servers_bounded`.
     pub fn stop(&self) {
         self.inner.stop.store(true, Ordering::SeqCst);
+        self.inner.revoked.store(true, Ordering::SeqCst);
         {
             let mut slots = self.lock_slots();
             slots.generation += 1;
         }
         self.cancel_init();
+        self.notify_ownership();
     }
 
     async fn init_loop(
@@ -1519,5 +1560,162 @@ mod tests {
             "no listener resurrects after stop"
         );
         assert!(tcp_get(chat_port, "/api").await.is_none());
+    }
+
+    // ---- fix round 2: retirement latch + stop-at-publication boundary ----
+
+    #[derive(Default)]
+    struct RecordSink {
+        events: Mutex<Vec<(bool, bool)>>,
+    }
+
+    impl OwnershipSink for RecordSink {
+        fn set_core_ownership(&self, auth_allowed: bool, chat_allowed: bool) {
+            self.events
+                .lock()
+                .unwrap()
+                .push((auth_allowed, chat_allowed));
+        }
+    }
+
+    fn last_event(events: &Arc<RecordSink>) -> (bool, bool) {
+        *events
+            .events
+            .lock()
+            .unwrap()
+            .last()
+            .expect("an ownership event")
+    }
+
+    #[tokio::test]
+    async fn retirement_revokes_legacy_grants_and_stop_revokes_everything() {
+        let never = Script::new(vec![]);
+        let handle = CoreHandle::with_seams(
+            never.connector(),
+            verifier_factory(),
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+        );
+        let sink = Arc::new(RecordSink::default());
+        handle.set_ownership_sink(sink.clone());
+        // set_ownership_sink reports the initial (starting) states.
+        assert_eq!(last_event(&sink), (false, false));
+
+        handle.publish_states(
+            CoreState::PortBusy { by_docker: true },
+            CoreState::Listening,
+        );
+        assert_eq!(last_event(&sink), (true, true));
+
+        // Retirement revokes the legacy grant at once; the port we own
+        // ourselves keeps forwarding.
+        handle.begin_retirement();
+        assert_eq!(last_event(&sink), (false, true));
+        handle.publish_states(
+            CoreState::PortBusy { by_docker: true },
+            CoreState::PortBusy { by_docker: true },
+        );
+        assert_eq!(
+            last_event(&sink),
+            (false, false),
+            "no legacy re-grant while retiring"
+        );
+
+        // Fresh determination after retirement re-grants confirmed legacy.
+        handle.end_retirement();
+        assert_eq!(last_event(&sink), (true, true));
+
+        // Stop revokes everything, and no later state publication can
+        // reauthorize anything.
+        handle.stop();
+        assert_eq!(last_event(&sink), (false, false));
+        handle.publish_states(CoreState::Listening, CoreState::Listening);
+        assert_eq!(
+            last_event(&sink),
+            (false, false),
+            "no reauthorization after stop"
+        );
+    }
+
+    struct GateChecker {
+        entered: Arc<AtomicBool>,
+        release: Arc<tokio::sync::Notify>,
+        auth_held: bool,
+    }
+
+    impl PortHolderChecker for GateChecker {
+        fn docker_holds<'a>(
+            &'a self,
+            service: &'a str,
+            _port: u16,
+        ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+            let entered = self.entered.clone();
+            let release = self.release.clone();
+            let held = self.auth_held;
+            let gated = service == "auth";
+            Box::pin(async move {
+                if gated {
+                    entered.store(true, AtomicOrdering::SeqCst);
+                    release.notified().await;
+                }
+                held
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_during_bind_cycle_never_publishes_a_late_grant() {
+        let auth_port = spare_port();
+        let chat_port = spare_port();
+        let occupier = std::net::TcpListener::bind(("127.0.0.1", auth_port)).unwrap();
+        let never = Script::new(vec![]);
+        let handle = CoreHandle::with_seams(
+            never.connector(),
+            verifier_factory(),
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+        );
+        let sink = Arc::new(RecordSink::default());
+        handle.set_ownership_sink(sink.clone());
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let checker: Arc<dyn PortHolderChecker> = Arc::new(GateChecker {
+            entered: entered.clone(),
+            release: release.clone(),
+            auth_held: true,
+        });
+        let loop_handle = handle.clone();
+        let bind = tokio::spawn(async move {
+            loop_handle
+                .run_bind_loop(auth_port, chat_port, checker)
+                .await;
+        });
+        // The loop is paused inside its first cycle at the auth docker
+        // check (auth bind failed busy, chat bound) — the exact
+        // publication boundary. Stop lands now, then the port frees.
+        until("auth docker check entered", || {
+            entered.load(AtomicOrdering::SeqCst)
+        })
+        .await;
+        handle.stop();
+        assert_eq!(last_event(&sink), (false, false), "stop revokes at once");
+        let stop_index = sink.events.lock().unwrap().len();
+        drop(occupier);
+        release.notify_one();
+        let finished = tokio::time::timeout(Duration::from_secs(5), bind).await;
+        assert!(finished.is_ok(), "bind loop exited after stop");
+        let after = sink.events.lock().unwrap()[stop_index..].to_vec();
+        assert!(
+            after.iter().all(|(auth, chat)| !*auth && !*chat),
+            "late cycle publication reauthorized: {after:?}"
+        );
+        assert!(
+            tcp_get(auth_port, "/api").await.is_none(),
+            "no listener published after stop"
+        );
+        assert!(
+            tcp_get(chat_port, "/api").await.is_none(),
+            "the bound chat listener was rolled back, not published"
+        );
     }
 }

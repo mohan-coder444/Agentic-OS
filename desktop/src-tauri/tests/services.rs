@@ -8,6 +8,7 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use nexus_desktop::core::lifecycle::{CoreHandle, CoreState};
@@ -739,7 +740,7 @@ fn the_coordinator_caches_a_failed_attempt_for_its_ttl() {
     let configs = DesktopConfigs::with_ttl(Duration::from_secs(60));
     let gateway = Gateway::new();
     let core = CoreHandle::new();
-    configs.try_configure(&gateway, &core, Some(&project));
+    configs.try_configure(&gateway, &core, Some(&project), configs.generation());
     assert!(!gateway.is_configured());
     assert!(!core.is_configured());
     assert!(
@@ -751,12 +752,12 @@ fn the_coordinator_caches_a_failed_attempt_for_its_ttl() {
     // Repair the folder: the cached failure still wins inside the TTL.
     write_full_project(&project);
     std::fs::write(project.join(".env"), "NEXUS_SERVICE_KEY=key-test-value\n").unwrap();
-    configs.try_configure(&gateway, &core, Some(&project));
+    configs.try_configure(&gateway, &core, Some(&project), configs.generation());
     assert!(!gateway.is_configured(), "the failed attempt is cached");
     assert!(!core.is_configured(), "the failed attempt is cached");
 
     configs.invalidate();
-    configs.try_configure(&gateway, &core, Some(&project));
+    configs.try_configure(&gateway, &core, Some(&project), configs.generation());
     assert!(gateway.is_configured(), "repair loads after invalidation");
     assert!(core.is_configured());
     assert_eq!(configs.config_detail(&gateway, &core, Some(&project)), None);
@@ -775,7 +776,7 @@ fn the_coordinator_applies_a_folder_as_a_unit() {
         "REDIS_PASSWORD=x\nNEXUS_SERVICE_KEY=key-a-test-value\n",
     )
     .unwrap();
-    configs.try_configure(&gateway, &core, Some(&folder_a));
+    configs.try_configure(&gateway, &core, Some(&folder_a), configs.generation());
     assert!(gateway.is_configured());
     assert!(core.is_configured());
     assert_eq!(configs.loaded_folder(), Some(folder_a.clone()));
@@ -792,7 +793,7 @@ fn the_coordinator_applies_a_folder_as_a_unit() {
     std::fs::create_dir_all(&auth_dir_b).unwrap();
     std::fs::write(auth_dir_b.join(".env"), "FIREBASE_PROJECT_ID=proj-b\n").unwrap();
     std::fs::write(folder_b.join(".env"), "NEXUS_SERVICE_KEY=key-b\n").unwrap();
-    configs.try_configure(&gateway, &core, Some(&folder_b));
+    configs.try_configure(&gateway, &core, Some(&folder_b), configs.generation());
     assert!(
         !gateway.is_configured(),
         "a partial folder must not leave the gateway active"
@@ -815,10 +816,10 @@ fn the_coordinator_applies_a_folder_as_a_unit() {
 
     // Reloading A works again (a different folder is not TTL-blocked),
     // and a missing folder then fails closed with the choose-first detail.
-    configs.try_configure(&gateway, &core, Some(&folder_a));
+    configs.try_configure(&gateway, &core, Some(&folder_a), configs.generation());
     assert!(gateway.is_configured());
     assert!(core.is_configured());
-    configs.try_configure(&gateway, &core, None);
+    configs.try_configure(&gateway, &core, None, configs.generation());
     assert!(
         !gateway.is_configured(),
         "missing folder clears the gateway"
@@ -830,7 +831,7 @@ fn the_coordinator_applies_a_folder_as_a_unit() {
     );
 
     // A lost folder (files gone) fails closed the same way after invalidation.
-    configs.try_configure(&gateway, &core, Some(&folder_a));
+    configs.try_configure(&gateway, &core, Some(&folder_a), configs.generation());
     assert!(gateway.is_configured());
     std::fs::remove_file(
         folder_a
@@ -841,7 +842,7 @@ fn the_coordinator_applies_a_folder_as_a_unit() {
     )
     .unwrap();
     configs.invalidate();
-    configs.try_configure(&gateway, &core, Some(&folder_a));
+    configs.try_configure(&gateway, &core, Some(&folder_a), configs.generation());
     assert!(!gateway.is_configured(), "lost folder clears the gateway");
     assert!(!core.is_configured(), "lost folder clears the core");
     assert!(
@@ -1404,14 +1405,16 @@ fn selection_clears_both_at_once_and_a_stale_publish_cannot_reinstall() {
     let folder_a = full_folder("select-a", "key-a-test-value");
     let folder_b = full_folder("select-b", "key-b-test-value");
 
-    configs.try_configure(&gateway, &core, Some(&folder_a));
+    configs.try_configure(&gateway, &core, Some(&folder_a), configs.generation());
     assert!(gateway.is_configured());
     assert!(core.is_configured());
     let stale_generation = configs.generation();
 
     // Picking another folder clears both at once — there is no stale window
     // in which the old gateway or the old database stays reachable.
-    configs.invalidate_for_selection(&gateway, &core);
+    configs
+        .commit_selection(&gateway, &core, || -> Result<(), std::io::Error> { Ok(()) })
+        .unwrap();
     assert!(!gateway.is_configured(), "gateway cleared at selection");
     assert!(!core.is_configured(), "core cleared at selection");
     assert_eq!(configs.loaded_folder(), None);
@@ -1433,7 +1436,7 @@ fn selection_clears_both_at_once_and_a_stale_publish_cannot_reinstall() {
 
     // The selected folder loads and is pinned; the stale publish stays
     // refused afterwards and cannot steal the loaded marker.
-    configs.try_configure(&gateway, &core, Some(&folder_b));
+    configs.try_configure(&gateway, &core, Some(&folder_b), configs.generation());
     assert!(gateway.is_configured());
     assert!(core.is_configured());
     assert_eq!(configs.loaded_folder(), Some(folder_b.clone()));
@@ -1488,14 +1491,16 @@ async fn a_stale_start_does_not_reinstall_the_old_folder() {
     let gateway = Gateway::new();
     let core = CoreHandle::new();
     let configs = DesktopConfigs::new();
-    configs.try_configure(&gateway, &core, Some(&project));
+    configs.try_configure(&gateway, &core, Some(&project), configs.generation());
     assert!(gateway.is_configured());
     assert!(core.is_configured());
     let generation = configs.generation();
     // The user picks another folder while Start is in flight: selection
     // clears both at once and supersedes the in-flight attempt, whose
     // late publish must install nothing.
-    configs.invalidate_for_selection(&gateway, &core);
+    configs
+        .commit_selection(&gateway, &core, || -> Result<(), std::io::Error> { Ok(()) })
+        .unwrap();
     let outcome = start_services(
         &f.compose,
         Some(&project),
@@ -1673,4 +1678,255 @@ async fn the_docker_auth_and_chat_holders_are_detected_through_compose() {
             .await,
         "exposed-only is not a host publish mapping"
     );
+
+    // Wrong interface, wrong container port and UDP mappings are not the
+    // expected loopback TCP publish either.
+    for (name, value) in [
+        ("pswrongiface", "wrong-interface"),
+        ("pswrongport", "wrong-container-port"),
+        ("psudp", "udp"),
+    ] {
+        let f = fake_with_env(name, "ok", LONG, &[("NEXUS_FAKE_DOCKER_PS_AUTH", value)]);
+        assert!(
+            !f.compose.docker_service_holds_port("auth", 8001).await,
+            "{value} must not count as the loopback publish mapping"
+        );
+    }
+}
+
+// --- fix round 2: deterministic interleavings --------------------------------
+
+struct RecordSink {
+    events: Arc<std::sync::Mutex<Vec<(bool, bool)>>>,
+}
+
+impl nexus_desktop::core::lifecycle::OwnershipSink for RecordSink {
+    fn set_core_ownership(&self, auth_allowed: bool, chat_allowed: bool) {
+        self.events
+            .lock()
+            .unwrap()
+            .push((auth_allowed, chat_allowed));
+    }
+}
+
+#[test]
+fn publish_and_selection_commit_serialize() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let configs = Arc::new(DesktopConfigs::new());
+    let gateway = Gateway::new();
+    let core = CoreHandle::new();
+    let folder_a = full_folder("race-a", "key-a-test-value");
+    configs.try_configure(&gateway, &core, Some(&folder_a), configs.generation());
+    assert!(gateway.is_configured());
+    let gen_a = configs.generation();
+
+    // Pause a publish inside the commit lock, after its generation check
+    // (production hook seam, test builds only). The selection commit must
+    // serialize behind it: its apply closure cannot run mid-publish.
+    let (inside_tx, inside_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    configs.set_publish_hook_for_test(Arc::new(move || {
+        let _ = inside_tx.send(());
+        let _ = release_rx.lock().unwrap().recv();
+    }));
+    let applied = Arc::new(AtomicBool::new(false));
+    let publish_configs = configs.clone();
+    let publish_gateway = gateway.clone();
+    let publish_core = core.clone();
+    let folder_a_pub = folder_a.clone();
+    let publisher = std::thread::spawn(move || {
+        publish_configs.publish(
+            gen_a,
+            &folder_a_pub,
+            &publish_gateway,
+            &publish_core,
+            load_gateway_config(&folder_a_pub).unwrap(),
+            nexus_desktop::core::config::load(&folder_a_pub).unwrap(),
+        )
+    });
+    inside_rx.recv().expect("publish reached the hook");
+
+    let (attempting_tx, attempting_rx) = std::sync::mpsc::channel::<()>();
+    let applied2 = applied.clone();
+    let commit_configs = configs.clone();
+    let commit_gateway = gateway.clone();
+    let commit_core = core.clone();
+    let committer = std::thread::spawn(move || {
+        let _ = attempting_tx.send(());
+        commit_configs
+            .commit_selection(&commit_gateway, &commit_core, || {
+                applied2.store(true, Ordering::SeqCst);
+                Ok::<(), std::io::Error>(())
+            })
+            .unwrap();
+    });
+    attempting_rx.recv().expect("commit attempted");
+    assert!(
+        !applied.load(Ordering::SeqCst),
+        "selection commit interleaved with publish"
+    );
+
+    release_tx.send(()).unwrap();
+    assert!(
+        publisher.join().expect("publisher thread"),
+        "publish installed under its generation"
+    );
+    committer.join().expect("committer thread");
+    assert!(applied.load(Ordering::SeqCst));
+    assert!(
+        !gateway.is_configured(),
+        "selection commit cleared the publish after it — no stale install survives"
+    );
+    assert!(!core.is_configured());
+    assert_eq!(configs.loaded_folder(), None);
+    assert_eq!(configs.generation(), gen_a + 1);
+}
+
+#[test]
+fn snapshot_retries_when_selection_moves_mid_read() {
+    use std::sync::{Arc, Mutex};
+    let configs = DesktopConfigs::new();
+    let folder_a = full_folder("snap-a", "key-a-test-value");
+    let folder_b = full_folder("snap-b", "key-b-test-value");
+    let current = Arc::new(Mutex::new(Some(folder_a.clone())));
+    let current2 = current.clone();
+    let folder_b2 = folder_b.clone();
+    let mut first = true;
+    let (folder, generation) = configs.snapshot_with(|| {
+        if first {
+            first = false;
+            // A pick lands between the generation capture and this read:
+            // the generation already moved and settings already show B,
+            // but this in-flight read still returns the old folder A.
+            configs.bump_generation_for_test();
+            *current2.lock().unwrap() = Some(folder_b2.clone());
+            Some(folder_a.clone())
+        } else {
+            current2.lock().unwrap().clone()
+        }
+    });
+    assert_eq!(folder, Some(folder_b.clone()));
+    assert_eq!(generation, 1);
+    // The pinned pair loads B — never the stale A read.
+    let gateway = Gateway::new();
+    let core = CoreHandle::new();
+    configs.try_configure(&gateway, &core, folder.as_deref(), generation);
+    assert_eq!(configs.loaded_folder(), Some(folder_b));
+    assert!(gateway.is_configured());
+    assert!(core.is_configured());
+}
+
+#[tokio::test]
+async fn start_revokes_legacy_grants_before_retirement_and_restores_after() {
+    let f = fake("retire", "hang", LONG);
+    let project = full_folder("retire", "key-test-value");
+    let gateway = Gateway::new();
+    let core = CoreHandle::new();
+    let configs = Arc::new(DesktopConfigs::new());
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    core.set_ownership_sink(Arc::new(RecordSink {
+        events: events.clone(),
+    }));
+    // The legacy auth container holds the port (occupier + confirmed
+    // docker publish): the sink grants auth forwarding.
+    let auth_port = closed_port().port();
+    let occupier = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, auth_port)).unwrap();
+    struct AuthHeld;
+    impl nexus_desktop::core::lifecycle::PortHolderChecker for AuthHeld {
+        fn docker_holds<'a>(
+            &'a self,
+            service: &'a str,
+            _port: u16,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+            let held = service == "auth";
+            Box::pin(async move { held })
+        }
+    }
+    let checker: Arc<dyn nexus_desktop::core::lifecycle::PortHolderChecker> = Arc::new(AuthHeld);
+    let loop_core = core.clone();
+    let bind = tokio::spawn(async move {
+        loop_core
+            .run_bind_loop(auth_port, closed_port().port(), checker)
+            .await;
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let granted = events.lock().unwrap().iter().any(|(auth, _)| *auth);
+        if core.auth_state() == (CoreState::PortBusy { by_docker: true }) && granted {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "legacy grant never published"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Start services: the fake docker sleeps 2 s inside `rm`, so the
+    // revocation must be observable while the task is still running —
+    // it lands before retirement begins, not after Compose returns.
+    let generation = configs.generation();
+    let task_gateway = gateway.clone();
+    let task_core = core.clone();
+    let task_configs = configs.clone();
+    let task_compose = f.compose.clone();
+    let task_project = project.clone();
+    let start = tokio::spawn(async move {
+        start_services(
+            &task_compose,
+            Some(&task_project),
+            &task_gateway,
+            &task_core,
+            &task_configs,
+            generation,
+        )
+        .await
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut revoked_while_running = false;
+    loop {
+        let last_auth = events.lock().unwrap().last().map(|(auth, _)| *auth);
+        if last_auth == Some(false) && !start.is_finished() {
+            revoked_while_running = true;
+            break;
+        }
+        if start.is_finished() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "legacy grant never revoked during Start"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        revoked_while_running,
+        "legacy grant revoked before retirement completed"
+    );
+    let outcome = start.await.expect("start task");
+    assert!(outcome.ok, "{outcome:?}");
+    assert!(gateway.is_configured());
+    assert!(core.is_configured());
+
+    // Fresh determination after retirement: the bind loop re-confirms
+    // the still-held legacy port and the grant returns.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let last_auth = events.lock().unwrap().last().map(|(auth, _)| *auth);
+        if last_auth == Some(true) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "grant never restored after retirement"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    core.stop();
+    let _ = tokio::time::timeout(Duration::from_secs(5), bind).await;
+    core.shutdown_servers_bounded(Duration::from_secs(3)).await;
+    drop(occupier);
 }

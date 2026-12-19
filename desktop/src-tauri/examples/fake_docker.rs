@@ -67,12 +67,14 @@ fn main() {
             && !name.trim().is_empty()
         {
             if args.iter().any(|arg| arg.contains("Ports")) {
+                let port = publish.unwrap_or_default();
                 match name.as_str() {
-                    "exposed-only" => println!("{}/tcp", publish.unwrap_or_default()),
-                    _ => {
-                        let port = publish.unwrap_or_default();
-                        println!("127.0.0.1:{port}->{port}/tcp");
-                    }
+                    "exposed-only" => println!("{port}/tcp"),
+                    "wrong-interface" => println!("10.0.0.1:{port}->{port}/tcp"),
+                    "wrong-container-port" => println!("127.0.0.1:{port}->9999/tcp"),
+                    "udp" => println!("127.0.0.1:{port}->{port}/udp"),
+                    _ if port == "8005" => println!("0.0.0.0:8005->8000/tcp"),
+                    _ => println!("127.0.0.1:{port}->{port}/tcp"),
                 }
             } else {
                 println!("{name}");

@@ -426,26 +426,46 @@ impl Compose {
     /// filters does not depend on the working folder). A timeout or any
     /// error reports not-held.
     pub async fn docker_gateway_holds_port_with_timeout(&self, timeout: Duration) -> bool {
-        self.docker_service_holds_port_with_timeout("gateway", GATEWAY_PORT, timeout)
-            .await
+        // The legacy gateway publishes 8005 on all interfaces to
+        // container port 8000 (docker-compose.yml).
+        self.docker_service_holds_port_with_timeout(
+            "gateway",
+            &["0.0.0.0", "[::]"],
+            GATEWAY_PORT,
+            8000,
+            timeout,
+        )
+        .await
     }
 
-    /// Whether a container of `service` currently publishes `port` on
-    /// the host. Asked once per core bind-retry cycle, never on the UI
-    /// thread. Only an actual host publish mapping counts (the
-    /// `:8001->` half of a `127.0.0.1:8001->8001/tcp` entry): a merely
-    /// exposed container port (`8001/tcp`, no arrow) is not a holder,
-    /// however the `publish=` filter answered.
+    /// Whether a container of `service` currently publishes the
+    /// loopback TCP mapping `127.0.0.1:{port}->{port}/tcp` on the host
+    /// (the auth/chat publishes in docker-compose.yml). Asked once per
+    /// core bind-retry cycle, never on the UI thread. Only that exact
+    /// mapping counts: a merely exposed container port (`8001/tcp`, no
+    /// arrow), a wrong interface, a wrong container port or a UDP
+    /// mapping is not the holder, however the `publish=` filter
+    /// answered.
     pub async fn docker_service_holds_port(&self, service: &str, port: u16) -> bool {
-        self.docker_service_holds_port_with_timeout(service, port, GATEWAY_CHECK_TIMEOUT)
-            .await
+        self.docker_service_holds_port_with_timeout(
+            service,
+            &["127.0.0.1"],
+            port,
+            port,
+            GATEWAY_CHECK_TIMEOUT,
+        )
+        .await
     }
 
-    /// `docker_service_holds_port` with an explicit bound, for tests.
+    /// `docker_service_holds_port` with explicit expected mapping and
+    /// bound, for tests: one of `hosts` bound to `host_port`, forwarded
+    /// to `container_port` over TCP, as a whole `{{.Ports}}` segment.
     pub async fn docker_service_holds_port_with_timeout(
         &self,
         service: &str,
-        port: u16,
+        hosts: &[&str],
+        host_port: u16,
+        container_port: u16,
         timeout: Duration,
     ) -> bool {
         let bounded = Compose {
@@ -453,8 +473,11 @@ impl Compose {
             ..self.clone()
         };
         let label = format!("label=com.docker.compose.service={service}");
-        let publish = format!("publish={port}");
-        let needle = format!(":{port}->");
+        let publish = format!("publish={host_port}");
+        let expected: Vec<String> = hosts
+            .iter()
+            .map(|host| format!("{host}:{host_port}->{container_port}/tcp"))
+            .collect();
         match bounded
             .run(
                 &std::env::temp_dir(),
@@ -474,7 +497,9 @@ impl Compose {
                 success: true,
                 stdout,
                 ..
-            } => stdout.split(',').any(|mapping| mapping.contains(&needle)),
+            } => stdout
+                .split(',')
+                .any(|segment| expected.iter().any(|want| want == segment.trim())),
             _ => false,
         }
     }
@@ -579,22 +604,35 @@ pub const CHOOSE_FOLDER_DETAIL: &str = "Choose the Nexus AI project folder first
 /// loaded and no underlying file/variable error is cached.
 const UNLOADED_FOLDER_DETAIL: &str = "The project folder could not be loaded. Choose it again.";
 
+struct CoordinatorState {
+    generation: u64,
+    last_attempt: Option<(Instant, PathBuf)>,
+    loaded_folder: Option<PathBuf>,
+    failure: Option<String>,
+}
+
 /// The single coordinated path for the desktop's gateway + core
-/// configuration (Task 8 fix round): lazy load with a TTL, Start
-/// services and folder picking all go through here, so the selected
-/// folder is applied as a unit — both configurations validated before
-/// either is published, both cleared together on any failure or
-/// selection change, and a superseded attempt can neither reinstall
-/// a configuration nor record its folder as loaded. All methods are
-/// synchronous and never hold a lock across file I/O, so a selection
-/// change (which bumps the generation and clears both handles) can
-/// never interleave with a publish.
+/// configuration: lazy load with a TTL, Start services and folder
+/// picking all go through here, so the selected folder is applied as a
+/// unit. Selection commits (generation bump + clearing BOTH handles)
+/// and publishes/failure commits are serialized by one commit lock:
+/// a publish checks the generation and installs both configurations
+/// inside that lock, so a pick landing anywhere in the gap either
+/// commits entirely before (superseding the publish, which then
+/// refuses) or entirely after (clearing what it installed). Slow work
+/// (config file loads, Compose, database init) always runs outside
+/// the lock; no lock is ever held across an await. Callers pin a
+/// consistent (folder, generation) snapshot via `snapshot_with` and
+/// pass the generation to `try_configure`/`start_services`, so a
+/// folder picked between the settings read and the load can never be
+/// mistaken for the current selection.
 pub struct DesktopConfigs {
     ttl: Duration,
-    generation: std::sync::atomic::AtomicU64,
-    last_attempt: Mutex<Option<(Instant, PathBuf)>>,
-    loaded_folder: Mutex<Option<PathBuf>>,
-    failure: Mutex<Option<String>>,
+    commit: Mutex<()>,
+    state: Mutex<CoordinatorState>,
+    /// Test-only pause inside `publish` (see `set_publish_hook_for_test`);
+    /// always `None` in production.
+    publish_hook: Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl DesktopConfigs {
@@ -605,57 +643,91 @@ impl DesktopConfigs {
     pub fn with_ttl(ttl: Duration) -> Self {
         Self {
             ttl,
-            generation: std::sync::atomic::AtomicU64::new(0),
-            last_attempt: Mutex::new(None),
-            loaded_folder: Mutex::new(None),
-            failure: Mutex::new(None),
+            commit: Mutex::new(()),
+            state: Mutex::new(CoordinatorState {
+                generation: 0,
+                last_attempt: None,
+                loaded_folder: None,
+                failure: None,
+            }),
+            publish_hook: Mutex::new(None),
         }
     }
 
-    /// The current selection generation. Captured before an async
-    /// operation (Start services) and rechecked at publish time.
+    fn lock_commit(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.commit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, CoordinatorState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The current selection generation.
     pub fn generation(&self) -> u64 {
-        self.generation.load(std::sync::atomic::Ordering::SeqCst)
+        self.lock_state().generation
     }
 
     /// The folder whose configurations are currently published, if any.
     pub fn loaded_folder(&self) -> Option<PathBuf> {
-        self.loaded_folder_lock().clone()
+        self.lock_state().loaded_folder.clone()
     }
 
-    fn loaded_folder_lock(&self) -> std::sync::MutexGuard<'_, Option<PathBuf>> {
-        self.loaded_folder
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn failure_lock(&self) -> std::sync::MutexGuard<'_, Option<String>> {
-        self.failure
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// A consistent (folder, generation) snapshot: reads the folder
+    /// (outside every lock) and retries while a selection commit lands
+    /// mid-read, so the pair always belongs together. The pinned
+    /// generation is what `try_configure`/`start_services` validate
+    /// against at publish time.
+    pub fn snapshot_with<F: FnMut() -> Option<PathBuf>>(
+        &self,
+        mut read_folder: F,
+    ) -> (Option<PathBuf>, u64) {
+        loop {
+            let generation = self.generation();
+            let folder = read_folder();
+            if self.generation() == generation {
+                return (folder, generation);
+            }
+        }
     }
 
     /// Forget the cached attempt, failure and loaded marker (not the
     /// installed handles): the next `try_configure` reloads at once.
     pub fn invalidate(&self) {
-        *self
-            .last_attempt
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self.failure_lock() = None;
-        *self.loaded_folder_lock() = None;
+        let mut state = self.lock_state();
+        state.last_attempt = None;
+        state.failure = None;
+        state.loaded_folder = None;
     }
 
-    /// A folder selection just changed: supersede every in-flight
-    /// attempt and clear both configurations immediately, so no stale
+    /// Commits a folder selection change: runs `apply` (the settings
+    /// write) and then, under the same commit lock, bumps the
+    /// generation and clears both configurations and the bookkeeping.
+    /// Serialized against every publish/failure commit, so no stale
     /// gateway credentials or core database survive the pick — not
-    /// even until the next `status()`.
-    pub fn invalidate_for_selection(&self, gateway: &Gateway, core: &CoreHandle) {
-        self.generation
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    /// even until the next `status()` — and no in-flight publish can
+    /// reinstall them afterwards. If `apply` fails, nothing changes.
+    pub fn commit_selection<E>(
+        &self,
+        gateway: &Gateway,
+        core: &CoreHandle,
+        apply: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
+        let _commit = self.lock_commit();
+        apply()?;
+        {
+            let mut state = self.lock_state();
+            state.generation += 1;
+            state.loaded_folder = None;
+            state.failure = None;
+            state.last_attempt = None;
+        }
         gateway.clear();
         core.clear();
-        self.invalidate();
+        Ok(())
     }
 
     /// The gate detail for the current selection, or `None` when the
@@ -672,26 +744,28 @@ impl DesktopConfigs {
         match folder {
             None => Some(CHOOSE_FOLDER_DETAIL.to_string()),
             Some(folder) => {
-                if self.loaded_folder().as_deref() == Some(folder)
+                let (loaded, failure) = {
+                    let state = self.lock_state();
+                    (state.loaded_folder.clone(), state.failure.clone())
+                };
+                if loaded.as_deref() == Some(folder)
                     && gateway.is_configured()
                     && core.is_configured()
                 {
                     None
                 } else {
-                    Some(
-                        self.failure_lock()
-                            .clone()
-                            .unwrap_or_else(|| UNLOADED_FOLDER_DETAIL.to_string()),
-                    )
+                    Some(failure.unwrap_or_else(|| UNLOADED_FOLDER_DETAIL.to_string()))
                 }
             }
         }
     }
 
     /// Publishes already-validated configurations for `folder` iff
-    /// `generation` is still current: installs both, then pins the
-    /// loaded folder to this generation's folder. A stale publish
-    /// installs nothing and records nothing.
+    /// `generation` is still current. The check, both installs and the
+    /// loaded-folder pinning happen inside the commit lock, so a
+    /// selection commit either lands entirely before (and this publish
+    /// refuses) or entirely after (clearing what was installed). A
+    /// stale publish installs nothing and records nothing.
     pub fn publish(
         &self,
         generation: u64,
@@ -701,24 +775,34 @@ impl DesktopConfigs {
         gateway_config: GatewayConfig,
         core_config: crate::core::config::CoreConfig,
     ) -> bool {
-        if generation != self.generation() {
+        let _commit = self.lock_commit();
+        let mut state = self.lock_state();
+        if generation != state.generation {
             return false;
+        }
+        {
+            let hook = self
+                .publish_hook
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
         }
         gateway.configure(gateway_config);
         core.apply_config(core_config);
-        *self.loaded_folder_lock() = Some(folder.to_path_buf());
-        *self.failure_lock() = None;
-        *self
-            .last_attempt
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some((Instant::now(), folder.to_path_buf()));
+        state.loaded_folder = Some(folder.to_path_buf());
+        state.failure = None;
+        state.last_attempt = Some((Instant::now(), folder.to_path_buf()));
         true
     }
 
     /// Records a failed publish for the current generation: clears
     /// both configurations and caches the (value-free) detail for the
-    /// gate. Returns false without touching anything when stale.
+    /// gate, inside the commit lock. Returns false without touching
+    /// anything when stale — a newer selection is never cleared by an
+    /// obsolete failure.
     pub fn fail_publish(
         &self,
         generation: u64,
@@ -726,72 +810,81 @@ impl DesktopConfigs {
         core: &CoreHandle,
         detail: String,
     ) -> bool {
-        if generation != self.generation() {
+        let _commit = self.lock_commit();
+        let mut state = self.lock_state();
+        if generation != state.generation {
             return false;
         }
         gateway.clear();
         core.clear();
-        *self.loaded_folder_lock() = None;
-        *self.failure_lock() = Some(detail);
+        state.loaded_folder = None;
+        state.failure = Some(detail);
         true
     }
 
-    /// Loads and publishes the selected folder's gateway + core
+    /// Loads and publishes the pinned snapshot's gateway + core
     /// configurations, or clears both when the folder is missing or
-    /// either load fails. A failed folder is retried at most once per
-    /// TTL (its cached failure detail answers `config_detail`
-    /// meanwhile); a published folder is not reloaded.
-    pub fn try_configure(&self, gateway: &Gateway, core: &CoreHandle, folder: Option<&Path>) {
-        let generation = self.generation();
+    /// either load fails. A stale `generation` (a selection committed
+    /// after the snapshot) touches nothing at all. A failed folder is
+    /// retried at most once per TTL (its cached failure detail answers
+    /// `config_detail` meanwhile); a published folder is not reloaded.
+    /// File loads run outside every lock; only the publish/failure
+    /// commits enter the commit lock.
+    pub fn try_configure(
+        &self,
+        gateway: &Gateway,
+        core: &CoreHandle,
+        folder: Option<&Path>,
+        generation: u64,
+    ) {
+        if generation != self.generation() {
+            return;
+        }
         let Some(folder) = folder else {
             // Fail closed on a missing folder — but only mutate when
             // something is actually installed or recorded, so polling
             // with no folder stays a cheap no-op beyond the detail.
+            let _commit = self.lock_commit();
+            let mut state = self.lock_state();
+            if generation != state.generation {
+                return;
+            }
             let dirty =
-                gateway.is_configured() || core.is_configured() || self.loaded_folder().is_some();
+                gateway.is_configured() || core.is_configured() || state.loaded_folder.is_some();
             if dirty {
                 gateway.clear();
                 core.clear();
-                *self.loaded_folder_lock() = None;
+                state.loaded_folder = None;
             }
             // A missing folder is not a failed attempt for any folder:
             // drop the attempt record so selecting a folder afterwards
             // loads at once instead of inheriting this detail's TTL.
-            *self
-                .last_attempt
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            *self.failure_lock() = Some(CHOOSE_FOLDER_DETAIL.to_string());
+            state.last_attempt = None;
+            state.failure = Some(CHOOSE_FOLDER_DETAIL.to_string());
             return;
         };
-        if self.loaded_folder().as_deref() == Some(folder)
-            && gateway.is_configured()
-            && core.is_configured()
         {
-            *self.failure_lock() = None;
-            return;
-        }
-        {
-            let mut last = self
-                .last_attempt
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some((at, path)) = last.as_ref()
+            let mut state = self.lock_state();
+            if state.loaded_folder.as_deref() == Some(folder)
+                && gateway.is_configured()
+                && core.is_configured()
+            {
+                state.failure = None;
+                return;
+            }
+            if let Some((at, path)) = state.last_attempt.as_ref()
                 && path == folder
                 && at.elapsed() < self.ttl
-                && self.failure_lock().is_some()
+                && state.failure.is_some()
             {
                 return;
             }
-            *last = Some((Instant::now(), folder.to_path_buf()));
+            state.last_attempt = Some((Instant::now(), folder.to_path_buf()));
         }
-        // File I/O with no lock held; a selection change on another
-        // thread bumps the generation meanwhile and wins below.
+        // File I/O with no lock held; a selection commit meanwhile is
+        // caught by the generation recheck inside publish/fail_publish.
         let gateway_config = load_gateway_config(folder);
         let core_config = crate::core::config::load(folder);
-        if generation != self.generation() {
-            return;
-        }
         match (gateway_config, core_config) {
             (Ok(gateway_config), Ok(core_config)) => {
                 self.publish(
@@ -810,6 +903,26 @@ impl DesktopConfigs {
                 self.fail_publish(generation, gateway, core, error.to_string());
             }
         }
+    }
+
+    /// Test seam: pauses a publish inside the commit lock, after the
+    /// generation check and before the installs, so interleaving tests
+    /// can race a selection commit against it deterministically.
+    /// Production never sets a hook.
+    #[doc(hidden)]
+    pub fn set_publish_hook_for_test(&self, hook: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .publish_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+    }
+
+    /// Test seam: advances the generation as a selection commit would,
+    /// for snapshot torn-read tests.
+    #[doc(hidden)]
+    pub fn bump_generation_for_test(&self) {
+        let _commit = self.lock_commit();
+        self.lock_state().generation += 1;
     }
 }
 
@@ -1025,6 +1138,12 @@ pub async fn start_services(
     if !existing(folder) {
         return folder_missing();
     }
+    // Guard before any further Compose or file effects: a selection that
+    // already superseded this attempt must not start work for the old
+    // folder at all.
+    if generation != configs.generation() {
+        return stale_start_outcome();
+    }
     // The services refuse every keyed route without this key, so it must
     // exist before compose reads the folder's `.env`.
     if ensure_service_key(&folder.join(".env")).is_err() {
@@ -1033,56 +1152,70 @@ pub async fn start_services(
             "Could not prepare the service key in the project's .env file.",
         );
     }
-    // Retire the old Node containers: the app now serves 8005, 8001 and
-    // 8002 itself. One command, with the same narrow ignore as Stage 2.
-    let retire = compose
-        .run(folder, &["compose", "rm", "-sf", "gateway", "auth", "chat"])
-        .await;
-    let ignored = is_no_such_service(&retire);
-    if !ignored && let Some(outcome) = classify(retire) {
-        return outcome;
-    }
-    if let Some(outcome) = classify(compose.run(folder, &["compose", "up", "-d"]).await) {
-        return outcome;
-    }
-    // Folder configuration is a unit, published through the coordinator
-    // only if this attempt is still the selected generation: both
-    // configurations are loaded before either is installed, a load
-    // failure clears both, and a folder picked while Compose ran wins —
-    // this late publish installs nothing (the selection already cleared
-    // both handles).
-    let gateway_config = match load_gateway_config(folder) {
-        Ok(config) => config,
-        Err(error) => {
-            let detail = error.to_string();
-            if configs.fail_publish(generation, gateway, core, detail.clone()) {
-                return Outcome::failed("compose-failed", detail);
+    // Revoke legacy forwarding grants BEFORE retirement begins: while
+    // Compose awaits below, the gateway must not forward auth/chat
+    // traffic to the containers being retired. Ports the app itself
+    // owns keep forwarding; fresh ownership is determined again when
+    // retirement ends (bind-loop revalidation publishes it).
+    core.begin_retirement();
+    let outcome = async {
+        // Retire the old Node containers: the app now serves 8005, 8001
+        // and 8002 itself. One command, the Stage 2 narrow ignore.
+        let retire = compose
+            .run(folder, &["compose", "rm", "-sf", "gateway", "auth", "chat"])
+            .await;
+        let ignored = is_no_such_service(&retire);
+        if !ignored && let Some(outcome) = classify(retire) {
+            outcome
+        } else if let Some(outcome) = classify(compose.run(folder, &["compose", "up", "-d"]).await)
+        {
+            outcome
+        } else {
+            // Folder configuration is a unit, published through the
+            // coordinator only if this attempt is still the selected
+            // generation: both configurations are loaded before either
+            // is installed, a load failure clears both, and a folder
+            // picked while Compose ran wins — this late publish installs
+            // nothing (the selection already cleared both handles).
+            match load_gateway_config(folder) {
+                Err(error) => {
+                    let detail = error.to_string();
+                    if configs.fail_publish(generation, gateway, core, detail.clone()) {
+                        Outcome::failed("compose-failed", detail)
+                    } else {
+                        stale_start_outcome()
+                    }
+                }
+                Ok(gateway_config) => match crate::core::config::load(folder) {
+                    Err(error) => {
+                        let detail = error.to_string();
+                        if configs.fail_publish(generation, gateway, core, detail.clone()) {
+                            Outcome::failed("compose-failed", detail)
+                        } else {
+                            stale_start_outcome()
+                        }
+                    }
+                    Ok(core_config) => {
+                        if configs.publish(
+                            generation,
+                            folder,
+                            gateway,
+                            core,
+                            gateway_config,
+                            core_config,
+                        ) {
+                            Outcome::succeeded("started", "Nexus AI services are starting.")
+                        } else {
+                            stale_start_outcome()
+                        }
+                    }
+                },
             }
-            return stale_start_outcome();
         }
-    };
-    let core_config = match crate::core::config::load(folder) {
-        Ok(config) => config,
-        Err(error) => {
-            let detail = error.to_string();
-            if configs.fail_publish(generation, gateway, core, detail.clone()) {
-                return Outcome::failed("compose-failed", detail);
-            }
-            return stale_start_outcome();
-        }
-    };
-    if configs.publish(
-        generation,
-        folder,
-        gateway,
-        core,
-        gateway_config,
-        core_config,
-    ) {
-        Outcome::succeeded("started", "Nexus AI services are starting.")
-    } else {
-        stale_start_outcome()
     }
+    .await;
+    core.end_retirement();
+    outcome
 }
 
 /// A Start whose folder selection was superseded while Compose ran:

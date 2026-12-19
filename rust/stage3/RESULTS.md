@@ -371,8 +371,9 @@ the gateway. The 29 step names did not change.
 - Attempt 1: 23 passed, 1 failed. Flow A passed, including the twelve-check
   gate and the restart. Flow B's Present edit ran both proposals (three runner
   containers in total, all exit 0), but no outcome reached the page within
-  360 s. The temporary verification folders were all removed, so the
-  verification finished.
+  360 s. A controller check afterwards found no temporary verification
+  folders left, which suggests the verification finished (attempt 1 had no
+  probe log).
 - Attempt 2 (`84f3c0e` adds a page-state note and a screenshot if this happens
   again): **29 passed, 0 failed, 0 blocked.** Step names and the 12 checks are
   identical to `rust/stage1/desktop-proof.json`. The Present edit was rejected
@@ -404,19 +405,24 @@ twice 51 s apart. Fresh temp profile, 12 s settle, 30 requests.
 
 What this shows:
 
-- Two containers and two images are gone, and two Node processes no longer run.
-  The app's working set grew by about 10 MB (it now holds auth, chat and a
-  MongoDB pool). That is within the run-to-run spread.
+- Two containers and two Node processes no longer run. The two Node images
+  stay on disk because the rollback profile pins them. The app's working set
+  grew by 9-12 MB (it now holds auth, chat and a MongoDB pool). That is more
+  than the run-to-run spread (4.5 MB), but small.
 - Container memory fell only about 9 MB, not by the 80 MB the design estimated.
-  The agent alone used 183 MB after about 2 hours of attendance and proof work
-  (cookbook 56, chromadb 11, redis 9). Stage 2 has no per-container figures for
-  comparison, so the agent's growth cannot be separated from the saving.
+  One `docker stats` reading taken by the controller after run 2 (recorded in
+  the ledger, not in the measurement files) showed the agent at 183 MB,
+  cookbook 56, chromadb 11 and redis 9. The agent had run attendance and proof
+  work for about 2 hours. Stage 2 has no per-container figures, so the agent's
+  growth cannot be separated from the saving.
 - The WSL VM reading is about 200 MB lower than Stage 2. Free RAM is about
-  1.2 GB lower, because other programs were running (1.3 GB free of 15.6 GB
-  after the runs). **These readings do not support a claim of lower total
-  RAM, and no such claim is made.**
+  1.2 GB lower. The controller read 1.3 GB free of 15.6 GB after the runs. That
+  other programs caused the drop is an inference, not a measurement. **These
+  readings do not support a claim of lower total RAM, and no such claim is
+  made.**
 - Run 1 was the first measured launch in 75 h (`coldStart: true`), so its 7.17 s
-  is a cold start. Run 2's 1.03 s is comparable to Stage 2.
+  is a cold start. Run 2's 1.03 s is comparable to Stage 2. Run 1's gateway p90
+  of 5.2 ms is an outlier (run 2: 0.6 ms); its cause was not examined.
 
 ## Task 9 limits and open items
 

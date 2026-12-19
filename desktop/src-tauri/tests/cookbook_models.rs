@@ -205,6 +205,7 @@ fn quantization_inference_ignores_whitespace_boundaries() {
     // never a boundary, on either side of the token.
     for name in [
         "foo nf4",
+        "foo-nf4 bar",
         "x fp4 y",
         "a w4a16 b",
         "nf4 model",
@@ -220,6 +221,8 @@ fn quantization_inference_ignores_whitespace_boundaries() {
         ("nf4-model", "NF4"),
         ("fp4-y", "FP4"),
         ("w4a16-b", "W4A16"),
+        ("x/nf4/y", "NF4"),
+        ("a_fp4_b", "FP4"),
     ] {
         assert_eq!(infer_quantization_from_name(name), quant, "{name}");
     }

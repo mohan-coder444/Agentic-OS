@@ -264,6 +264,10 @@ These limits come from the Task 5 ledger. The replays do not cover them.
 - A lone surrogate that Node stores is stored as U+FFFD. The Rust side matches
   that storage behavior.
 - Non-UTF-8 header bytes differ from Node. The ledger records them as differences.
+- The `/google` success path has no recording, because Firebase ID tokens cannot be
+  recorded. Its user key order was corrected against Mongoose 9.13.1 offline in the
+  Stage 3 final-review fix: a created user is serialized in schema order, a found user
+  in its stored document's order.
 
 ## Not yet covered
 

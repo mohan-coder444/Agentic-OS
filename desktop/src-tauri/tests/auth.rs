@@ -802,13 +802,15 @@ async fn google_login_creates_then_reuses_user_and_sessions() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    // Key order: firebaseUID,email,name,avatar,_id,createdAt,updatedAt,__v
+    // Key order: Mongoose serializes a created document's schema fields
+    // (models/User.js: name, email, firebaseUID, avatar), then _id, the
+    // timestamps and __v.
     assert_increasing(&positions(
         &body,
         &[
-            "firebaseUID",
-            "email",
             "name",
+            "email",
+            "firebaseUID",
             "avatar",
             "_id",
             "createdAt",
@@ -902,6 +904,21 @@ async fn google_login_creates_then_reuses_user_and_sessions() {
     assert_eq!(parsed2["user"]["_id"], id);
     assert_eq!(parsed2["user"]["name"], "Ada Lovelace");
     assert_eq!(parsed2["user"]["avatar"], "https://example.com/ada.png");
+    // A found user is serialized in its stored document's order. This
+    // store keeps the schema order a Mongoose create writes.
+    assert_increasing(&positions(
+        &body,
+        &[
+            "name",
+            "email",
+            "firebaseUID",
+            "avatar",
+            "_id",
+            "createdAt",
+            "updatedAt",
+            "__v",
+        ],
+    ));
     let cookie2 = hdrs2.get(header::SET_COOKIE).unwrap().to_str().unwrap();
     let jwt2 = &cookie2["sessionId=".len()..cookie2.find(';').unwrap()];
     let payload2_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -935,6 +952,117 @@ async fn google_login_creates_then_reuses_user_and_sessions() {
     assert_eq!(parsed3["user"]["name"], "");
     assert_eq!(parsed3["user"]["avatar"], "");
     assert_eq!(h.users.len(), 2);
+}
+
+fn stored_user(firebase_uid: &str, id: &str) -> auth::UserRecord {
+    auth::UserRecord {
+        id: id.to_string(),
+        firebase_uid: firebase_uid.to_string(),
+        email: "stored@example.com".to_string(),
+        name: "Stored Name".to_string(),
+        avatar: "https://example.com/stored.png".to_string(),
+        created_at: UNIX_EPOCH + Duration::from_millis(1_700_000_000_000),
+        updated_at: UNIX_EPOCH + Duration::from_millis(1_700_000_001_000),
+        version: 3,
+    }
+}
+
+// Mongoose hydrates a found document and keeps the stored BSON key order
+// (RC3's `User.hydrate(doc).toJSON()` on Mongoose 9.13.1), so a
+// Node-written user reads back `_id` first, a Rust-written one keeps the
+// order of its insert, and any other stored order is followed as found.
+#[tokio::test]
+async fn google_login_emits_the_stored_key_order_of_an_existing_user() {
+    let h = harness().await;
+    let mut app = h.app.clone();
+
+    h.users.insert_stored(
+        stored_user("google-uid-node", "652f1c1e9b1e8a4d2c3b4a5f"),
+        &[
+            "_id",
+            "name",
+            "email",
+            "firebaseUID",
+            "avatar",
+            "createdAt",
+            "updatedAt",
+            "__v",
+        ],
+    );
+    h.users.insert_stored(
+        stored_user("google-uid-rust", "652f1c1e9b1e8a4d2c3b4a60"),
+        &[
+            "email",
+            "firebaseUID",
+            "createdAt",
+            "name",
+            "avatar",
+            "_id",
+            "__v",
+            "updatedAt",
+        ],
+    );
+
+    let cases = [
+        (
+            "google-uid-node",
+            "652f1c1e9b1e8a4d2c3b4a5f",
+            [
+                "_id",
+                "name",
+                "email",
+                "firebaseUID",
+                "avatar",
+                "createdAt",
+                "updatedAt",
+                "__v",
+            ],
+        ),
+        (
+            "google-uid-rust",
+            "652f1c1e9b1e8a4d2c3b4a60",
+            [
+                "email",
+                "firebaseUID",
+                "createdAt",
+                "name",
+                "avatar",
+                "_id",
+                "__v",
+                "updatedAt",
+            ],
+        ),
+    ];
+    for (uid, id, order) in cases {
+        let mut claims = claims_json();
+        claims["sub"] = json!(uid);
+        let token = sign_rs256(&header_json(), &claims);
+        let body_bytes = serde_json::to_vec(&json!({"idToken": token})).unwrap();
+        let (status, _, body) = send(
+            &mut app,
+            Method::POST,
+            "/google",
+            &json_headers(),
+            body_bytes,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_increasing(&positions(&body, &order));
+
+        // Values keep today's conversions: ObjectId hex, ISO milliseconds,
+        // __v number; the stored document still wins over the token.
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        let user = &parsed["user"];
+        assert_eq!(user["_id"], id, "{uid}");
+        assert_eq!(user["firebaseUID"], uid, "{uid}");
+        assert_eq!(user["name"], "Stored Name", "{uid}");
+        assert_eq!(user["email"], "stored@example.com", "{uid}");
+        assert_eq!(user["avatar"], "https://example.com/stored.png", "{uid}");
+        assert_eq!(user["createdAt"], "2023-11-14T22:13:20.000Z", "{uid}");
+        assert_eq!(user["updatedAt"], "2023-11-14T22:13:21.000Z", "{uid}");
+        assert_eq!(user["__v"], 3, "{uid}");
+    }
+    assert_eq!(h.users.len(), 2, "a found user must not be re-created");
 }
 
 // ---- POST /google rejections + failures ------------------------------------

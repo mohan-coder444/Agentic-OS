@@ -56,28 +56,77 @@ pub struct UserRecord {
     pub version: i64,
 }
 
+/// A user plus the store's answer about how this call obtained it: a
+/// created document is serialized in Mongoose's schema order, a found
+/// one in the order its stored BSON document carries.
+#[derive(Clone, Debug)]
+pub struct UserEntry {
+    pub user: UserRecord,
+    /// `true` when this call inserted the document.
+    pub created: bool,
+    /// The stored document's field order for a found user; empty when
+    /// `created`, where the schema order applies.
+    pub stored_order: Vec<String>,
+}
+
+/// The key order Mongoose uses for a document it creates: the schema
+/// fields in `models/User.js` order, then `_id`, the timestamps and
+/// `__v` (verified offline against RC3's Mongoose 9.13.1).
+const CREATED_ORDER: [&str; 8] = [
+    "name",
+    "email",
+    "firebaseUID",
+    "avatar",
+    "_id",
+    "createdAt",
+    "updatedAt",
+    "__v",
+];
+
+/// One user field, converted as `toJSON` would: ObjectId hex, ISO
+/// milliseconds, `__v` as a number.
+fn field_json(user: &UserRecord, key: &str) -> Option<Value> {
+    Some(match key {
+        "name" => Value::String(user.name.clone()),
+        "email" => Value::String(user.email.clone()),
+        "firebaseUID" => Value::String(user.firebase_uid.clone()),
+        "avatar" => Value::String(user.avatar.clone()),
+        "_id" => Value::String(user.id.clone()),
+        "createdAt" => Value::String(sessions::iso_millis(user.created_at)),
+        "updatedAt" => Value::String(sessions::iso_millis(user.updated_at)),
+        "__v" => Value::Number(user.version.into()),
+        _ => return None,
+    })
+}
+
 /// The user JSON exactly as `res.json({user})` serializes a Mongoose
-/// document: schema fields in create order, then `_id`, timestamps
-/// (ISO milliseconds), `__v`.
-pub fn user_json(user: &UserRecord) -> Value {
+/// document. A created document comes out in schema order; a found one
+/// in its stored document's key order (`User.hydrate(doc).toJSON()`).
+pub fn user_json(entry: &UserEntry) -> Value {
+    let mut order: Vec<&str> = Vec::with_capacity(CREATED_ORDER.len());
+    if entry.created {
+        order.extend(CREATED_ORDER);
+    } else {
+        for key in &entry.stored_order {
+            let key = key.as_str();
+            if CREATED_ORDER.contains(&key) && !order.contains(&key) {
+                order.push(key);
+            }
+        }
+        // A stored document that predates a schema field still reports
+        // it, in schema order, as today's conversion fills it in.
+        for key in CREATED_ORDER {
+            if !order.contains(&key) {
+                order.push(key);
+            }
+        }
+    }
     let mut map = Map::new();
-    map.insert(
-        "firebaseUID".into(),
-        Value::String(user.firebase_uid.clone()),
-    );
-    map.insert("email".into(), Value::String(user.email.clone()));
-    map.insert("name".into(), Value::String(user.name.clone()));
-    map.insert("avatar".into(), Value::String(user.avatar.clone()));
-    map.insert("_id".into(), Value::String(user.id.clone()));
-    map.insert(
-        "createdAt".into(),
-        Value::String(sessions::iso_millis(user.created_at)),
-    );
-    map.insert(
-        "updatedAt".into(),
-        Value::String(sessions::iso_millis(user.updated_at)),
-    );
-    map.insert("__v".into(), Value::Number(user.version.into()));
+    for key in order {
+        if let Some(value) = field_json(&entry.user, key) {
+            map.insert(key.to_string(), value);
+        }
+    }
     Value::Object(map)
 }
 
@@ -88,14 +137,15 @@ pub trait UserStore: Send + Sync {
         email: &'a str,
         name: &'a str,
         avatar: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<UserRecord, DbError>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<UserEntry, DbError>> + Send + 'a>>;
 }
 
 /// The MongoDB store: `User.findOne({firebaseUID})`, else `User.create`
-/// with fields in the recorded order. Any failure — including a
-/// duplicate-key race on the unique `firebaseUID` index — is a
-/// database error, exactly as RC3's catch around find-or-create maps
-/// every throw to its 503.
+/// with fields in schema order, so a Rust-written document reads back
+/// like a Node-written one. Any failure — including a duplicate-key
+/// race on the unique `firebaseUID` index — is a database error,
+/// exactly as RC3's catch around find-or-create maps every throw to its
+/// 503.
 pub struct MongoUserStore {
     db: Db,
 }
@@ -113,7 +163,7 @@ impl UserStore for MongoUserStore {
         email: &'a str,
         name: &'a str,
         avatar: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<UserRecord, DbError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<UserEntry, DbError>> + Send + 'a>> {
         Box::pin(async move {
             let users = self.db.users();
             let found = users
@@ -121,7 +171,11 @@ impl UserStore for MongoUserStore {
                 .await
                 .map_err(|_| DbError::Unavailable)?;
             if let Some(found) = found {
-                return Ok(record_from_document(&found));
+                return Ok(UserEntry {
+                    user: record_from_document(&found),
+                    created: false,
+                    stored_order: found.keys().cloned().collect(),
+                });
             }
             let now = SystemTime::now();
             let millis = now
@@ -129,9 +183,9 @@ impl UserStore for MongoUserStore {
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0);
             let document = doc! {
-                "firebaseUID": firebase_uid,
-                "email": email,
                 "name": name,
+                "email": email,
+                "firebaseUID": firebase_uid,
                 "avatar": avatar,
                 "_id": ObjectId::new(),
                 "createdAt": DateTime::from_millis(millis),
@@ -139,7 +193,11 @@ impl UserStore for MongoUserStore {
                 "__v": 0i32,
             };
             match users.insert_one(document.clone()).await {
-                Ok(_) => Ok(record_from_document(&document)),
+                Ok(_) => Ok(UserEntry {
+                    user: record_from_document(&document),
+                    created: true,
+                    stored_order: Vec::new(),
+                }),
                 Err(_) => Err(DbError::Unavailable),
             }
         })
@@ -192,7 +250,7 @@ fn record_from_document(doc: &Document) -> UserRecord {
 /// misses, create errors); `calls` counts handler-driven lookups.
 #[derive(Default)]
 pub struct InMemoryUserStore {
-    records: Mutex<HashMap<String, UserRecord>>,
+    records: Mutex<HashMap<String, UserEntry>>,
     fail: AtomicBool,
     create_fail: AtomicBool,
     calls: AtomicUsize,
@@ -224,7 +282,25 @@ impl InMemoryUserStore {
     }
 
     pub fn get_by_uid(&self, firebase_uid: &str) -> Option<UserRecord> {
-        self.records.lock().unwrap().get(firebase_uid).cloned()
+        self.records
+            .lock()
+            .unwrap()
+            .get(firebase_uid)
+            .map(|entry| entry.user.clone())
+    }
+
+    /// Seed a user as an already-stored document whose BSON key order is
+    /// `stored_order`, so the next sign-in takes the found path.
+    pub fn insert_stored(&self, user: UserRecord, stored_order: &[&str]) {
+        let entry = UserEntry {
+            user: user.clone(),
+            created: false,
+            stored_order: stored_order.iter().map(|key| (*key).to_string()).collect(),
+        };
+        self.records
+            .lock()
+            .unwrap()
+            .insert(user.firebase_uid.clone(), entry);
     }
 }
 
@@ -235,7 +311,7 @@ impl UserStore for InMemoryUserStore {
         email: &'a str,
         name: &'a str,
         avatar: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<UserRecord, DbError>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<UserEntry, DbError>> + Send + 'a>> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if self.fail.load(Ordering::SeqCst) {
@@ -243,24 +319,32 @@ impl UserStore for InMemoryUserStore {
             }
             let mut records = self.records.lock().unwrap();
             if let Some(existing) = records.get(firebase_uid) {
-                return Ok(existing.clone());
+                return Ok(UserEntry {
+                    user: existing.user.clone(),
+                    created: false,
+                    stored_order: existing.stored_order.clone(),
+                });
             }
             if self.create_fail.load(Ordering::SeqCst) {
                 return Err(DbError::Unavailable);
             }
             let now = SystemTime::now();
-            let record = UserRecord {
-                id: ObjectId::new().to_hex(),
-                firebase_uid: firebase_uid.to_string(),
-                email: email.to_string(),
-                name: name.to_string(),
-                avatar: avatar.to_string(),
-                created_at: now,
-                updated_at: now,
-                version: 0,
+            let entry = UserEntry {
+                user: UserRecord {
+                    id: ObjectId::new().to_hex(),
+                    firebase_uid: firebase_uid.to_string(),
+                    email: email.to_string(),
+                    name: name.to_string(),
+                    avatar: avatar.to_string(),
+                    created_at: now,
+                    updated_at: now,
+                    version: 0,
+                },
+                created: true,
+                stored_order: Vec::new(),
             };
-            records.insert(firebase_uid.to_string(), record.clone());
-            Ok(record)
+            records.insert(firebase_uid.to_string(), entry.clone());
+            Ok(entry)
         })
     }
 }
@@ -392,7 +476,7 @@ async fn google_login(State(inner): State<Arc<Inner>>, headers: HeaderMap, body:
         }
     };
 
-    let user = match inner
+    let entry = match inner
         .users
         .find_or_create(
             &decoded.uid,
@@ -402,7 +486,7 @@ async fn google_login(State(inner): State<Arc<Inner>>, headers: HeaderMap, body:
         )
         .await
     {
-        Ok(user) => user,
+        Ok(entry) => entry,
         Err(_) => {
             return fail(
                 Code::ServiceUnavailable,
@@ -411,6 +495,7 @@ async fn google_login(State(inner): State<Arc<Inner>>, headers: HeaderMap, body:
             );
         }
     };
+    let user = &entry.user;
 
     let sid = match sessions::create(&inner.redis, &user.id).await {
         Ok(sid) => sid,
@@ -431,7 +516,7 @@ async fn google_login(State(inner): State<Arc<Inner>>, headers: HeaderMap, body:
         &inner.jwt_secret,
     );
 
-    let mut response = json_response(StatusCode::OK, &json!({"user": user_json(&user)}));
+    let mut response = json_response(StatusCode::OK, &json!({"user": user_json(&entry)}));
     response
         .headers_mut()
         .insert(header::SET_COOKIE, cookies::session_cookie(&token));

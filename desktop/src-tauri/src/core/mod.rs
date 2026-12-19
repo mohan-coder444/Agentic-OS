@@ -6,6 +6,7 @@ pub mod builds;
 pub mod chat;
 pub mod config;
 pub mod conversations;
+pub mod cookbook;
 pub mod cookies;
 pub mod db;
 pub mod errors;

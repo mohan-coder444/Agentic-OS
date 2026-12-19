@@ -4,6 +4,7 @@
 pub mod auth;
 pub mod builds;
 pub mod chat;
+pub mod config;
 pub mod conversations;
 pub mod cookies;
 pub mod db;
@@ -11,10 +12,13 @@ pub mod errors;
 pub mod firebase;
 pub mod http;
 pub mod key;
+pub mod lifecycle;
 pub mod messages;
 pub mod sessions;
 pub mod standalone;
 pub mod validate;
+
+pub use lifecycle::{CoreHandle, CoreState, PortHolderChecker};
 
 pub use db::{
     Db, DbError, DesiredIndex, ExistingIndex, IndexDecision, IndexError, IndexReport,

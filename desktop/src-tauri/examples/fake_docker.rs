@@ -45,14 +45,22 @@ fn main() {
         }
     }
 
-    // `docker ps` (the gateway port-holder check): prints the container name
-    // NEXUS_FAKE_DOCKER_PS carries, or nothing when it is unset or empty.
+    // `docker ps` (the port-holder checks): prints the container name the
+    // publish port's variable carries — NEXUS_FAKE_DOCKER_PS_AUTH for
+    // 8001, NEXUS_FAKE_DOCKER_PS_CHAT for 8002, the legacy generic
+    // NEXUS_FAKE_DOCKER_PS for 8005 — or nothing when unset or empty.
     if args.first().map(String::as_str) == Some("ps") {
         // `ps-hang` sleeps, so a caller-side timeout has something to cut.
         if std::env::var("NEXUS_FAKE_DOCKER").as_deref() == Ok("ps-hang") {
             std::thread::sleep(Duration::from_secs(5));
         }
-        if let Ok(name) = std::env::var("NEXUS_FAKE_DOCKER_PS")
+        let publish = args.iter().find_map(|arg| arg.strip_prefix("publish="));
+        let env_name = match publish {
+            Some("8001") => "NEXUS_FAKE_DOCKER_PS_AUTH",
+            Some("8002") => "NEXUS_FAKE_DOCKER_PS_CHAT",
+            _ => "NEXUS_FAKE_DOCKER_PS",
+        };
+        if let Ok(name) = std::env::var(env_name)
             && !name.trim().is_empty()
         {
             println!("{name}");

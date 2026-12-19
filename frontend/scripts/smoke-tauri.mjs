@@ -9,10 +9,12 @@
 //
 // Nothing outside the run is changed. Docker is a fake (the fake_docker
 // example, copied as docker.exe in front of PATH) in a throwaway project
-// folder. The gateway on 8005 may be the app's own (free port: it must
-// answer GET /api) or the real Docker gateway (held port: the run asserts
-// the window still opens and status() says so, and skips the steps that
-// need the in-app gateway — see the precondition in main()). Nothing real
+// folder. The gateway on 8005 and the embedded auth/chat on 8001/8002 may
+// be the app's own (free port: each must answer GET /api) or held by the
+// old Docker services (held port: the run asserts the window still opens
+// and status() says so, in gateway→auth→chat precedence, and skips the
+// steps that need the embedded listener — see the precondition in
+// main()). Anything needing the real stack skips explicitly. Nothing real
 // is ever stopped or started. Native dialogs are found by window class
 // inside the app's own process and answered there; no keystrokes are sent
 // anywhere.
@@ -75,6 +77,13 @@ function skip(name, detail = "") {
 const OLD_GATEWAY_DETAIL =
   "The old Docker gateway is still running on port 8005. Click Start services to replace it.";
 const OTHER_PROGRAM_DETAIL = "Another program is using port 8005.";
+// The same details for the embedded core ports (services.rs CoreState).
+const OLD_AUTH_DETAIL =
+  "The old Docker auth service is still running on port 8001. Click Start services to replace it.";
+const OLD_CHAT_DETAIL =
+  "The old Docker chat service is still running on port 8002. Click Start services to replace it.";
+const OTHER_AUTH_DETAIL = "Another program is using port 8001.";
+const OTHER_CHAT_DETAIL = "Another program is using port 8002.";
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
@@ -115,11 +124,11 @@ function fetchWithHost(path, hostHeader) {
   });
 }
 
-// GET http://127.0.0.1:8005/api: whoever holds the port (the app's
-// gateway, the Docker gateway, or nobody). Resolves null when refused.
-function fetchGatewayApi() {
+// GET http://127.0.0.1:<port>/api: whoever holds the port (an embedded
+// listener, a Docker service, or nobody). Resolves null when refused.
+function fetchPortApi(port) {
   return new Promise((done) => {
-    const req = request({ host: "127.0.0.1", port: 8005, path: "/api", method: "GET" }, (res) => {
+    const req = request({ host: "127.0.0.1", port, path: "/api", method: "GET" }, (res) => {
       let body = "";
       res.on("data", (chunk) => (body += chunk));
       res.on("end", () => done({ status: res.statusCode, body }));
@@ -128,6 +137,21 @@ function fetchGatewayApi() {
     req.setTimeout(2000, () => req.destroy());
     req.end();
   });
+}
+const fetchGatewayApi = () => fetchPortApi(8005);
+
+// Who holds a core port, via this script's own (real) docker: "free"
+// (nothing answers), "docker-held" (the service's container), or
+// "other-held". A hung docker counts as other-held, never free.
+async function classifyPortHolder(port, service) {
+  if (!(await fetchPortApi(port))) return { mode: "free", name: "" };
+  const ps = spawnSync(
+    "docker",
+    ["ps", "--filter", `label=com.docker.compose.service=${service}`, "--filter", `publish=${port}`, "--format", "{{.Names}}"],
+    { encoding: "utf8", windowsHide: true, timeout: 10000 }
+  );
+  const names = ps.status === 0 ? ps.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : [];
+  return names.length ? { mode: "docker-held", name: names[0] } : { mode: "other-held", name: "" };
 }
 
 // One synthetic handoff POST, with exactly the headers the real sign-in
@@ -306,6 +330,21 @@ async function main() {
     }
   }
 
+  // The same precondition per core port: free → the embedded listener
+  // must answer /api; held → the window still opens, status() names the
+  // holder (gateway, then auth, then chat), and the embedded steps for
+  // that port skip. Nothing here touches the holder.
+  const authHold = await classifyPortHolder(8001, "auth");
+  const chatHold = await classifyPortHolder(8002, "chat");
+  const authMode = authHold.mode;
+  const chatMode = chatHold.mode;
+  if (authMode !== "free") {
+    console.log(`embedded auth steps skipped: port 8001 held (${authMode === "docker-held" ? "the old Docker auth service" : "another program"})`);
+  }
+  if (chatMode !== "free") {
+    console.log(`embedded chat steps skipped: port 8002 held (${chatMode === "docker-held" ? "the old Docker chat service" : "another program"})`);
+  }
+
   rmSync(run, { recursive: true, force: true });
   for (const dir of [profile, bin, project, dirname(saved), pfDir, pf86Dir, dirname(chromeExe)]) {
     mkdirSync(dir, { recursive: true });
@@ -340,6 +379,8 @@ async function main() {
     // In docker-held mode the app's own `docker ps` (fronted by the fake)
     // must report the held port the way the real check just did.
     ...(gatewayMode === "docker-held" ? { NEXUS_FAKE_DOCKER_PS: dockerGatewayName } : {}),
+    ...(authMode === "docker-held" ? { NEXUS_FAKE_DOCKER_PS_AUTH: authHold.name } : {}),
+    ...(chatMode === "docker-held" ? { NEXUS_FAKE_DOCKER_PS_CHAT: chatHold.name } : {}),
     ProgramFiles: pfDir,
     "ProgramFiles(x86)": pf86Dir,
     LOCALAPPDATA: localAppData,
@@ -387,11 +428,12 @@ async function main() {
     step("bridge is frozen", shape.frozen);
     step("no global Tauri API", !shape.globalTauri);
 
-    // The four actions. status() depends on who holds 8005 (precondition):
-    // free → the in-app gateway answers /api and the gate names the first
-    // service that is down; held → the window opened anyway and the gate
-    // reports the held port.
-    if (gatewayMode === "free") {
+    // The four actions. status() depends on who holds 8005/8001/8002
+    // (precondition, gateway→auth→chat precedence): all free → the
+    // in-app gateway answers /api and the gate names the first service
+    // that is down; any held → the window opened anyway and the gate
+    // reports the held port (even when the old service answers /api).
+    if (gatewayMode === "free" && authMode === "free" && chatMode === "free") {
       const api = await until("the in-app gateway", 15000, async () => {
         const got = await fetchGatewayApi();
         return got?.status === 200 && got.body.trim() === '{"msg":"gateway"}' ? got : undefined;
@@ -410,7 +452,18 @@ async function main() {
         status.detail
       );
     } else {
-      const expected = gatewayMode === "docker-held" ? OLD_GATEWAY_DETAIL : OTHER_PROGRAM_DETAIL;
+      const expected =
+        gatewayMode === "docker-held"
+          ? OLD_GATEWAY_DETAIL
+          : gatewayMode === "other-held"
+            ? OTHER_PROGRAM_DETAIL
+            : authMode === "docker-held"
+              ? OLD_AUTH_DETAIL
+              : authMode === "other-held"
+                ? OTHER_AUTH_DETAIL
+                : chatMode === "docker-held"
+                  ? OLD_CHAT_DETAIL
+                  : OTHER_CHAT_DETAIL;
       const status = await until("the held-port status", 15000, async () => {
         const got = await page.evaluate(() => window.nexus.status());
         return got.reachable === false && got.detail === expected ? got : undefined;
@@ -421,10 +474,30 @@ async function main() {
         JSON.stringify(status)
       );
       step(
-        "the window opens and status() reports the held port 8005",
+        "the window opens and status() reports the held port",
         true,
         status.detail
       );
+    }
+    // The embedded core listeners, per port: free → each must answer its
+    // own /api (the app bound it); held → explicit SKIP (needs the real
+    // stack retired first; this run never touches the holder).
+    for (const [svc, port, hello, mode] of [
+      ["auth", 8001, "Hello from Auth", authMode],
+      ["chat", 8002, "Hello from Chat", chatMode],
+    ]) {
+      if (mode === "free") {
+        const api = await until(`the embedded ${svc}`, 15000, async () => {
+          const got = await fetchPortApi(port);
+          return got?.status === 200 && got.body.includes(hello) ? got : undefined;
+        });
+        step(`the embedded ${svc} answers GET /api on ${port}`, true, api.body.trim());
+      } else {
+        skip(
+          `the embedded ${svc} answers GET /api on ${port}`,
+          `port ${port} held by ${mode === "docker-held" ? `the old Docker ${svc} service` : "another program"} (real stack untouched)`
+        );
+      }
     }
     const noFolder = await page.evaluate(() => window.nexus.startServices());
     step("startServices() without a folder", noFolder.code === "no-project-folder", noFolder.message);
@@ -437,11 +510,18 @@ async function main() {
     step("pickProjectFolder() opens the native picker", dialog.title === "Select the Nexus AI project folder", dialog.title ?? dialog.error);
     step("cancelling the picker", cancelled.ok === false && cancelled.code === "cancelled", cancelled.message);
 
-    // The temp project gets a synthetic gateway env so startServices can
-    // load the app gateway's config after the (faked) compose runs; the
-    // root .env is left absent for the app to create the service key in.
+    // The temp project gets synthetic gateway and auth envs so
+    // startServices can load the gateway's and the core's configs after
+    // the (faked) compose runs; the Mongo URI is a synthetic closed
+    // loopback endpoint (loading never connects) and the root .env is
+    // left absent for the app to create the service key in.
     mkdirSync(join(project, "backend", "gateway"), { recursive: true });
     writeFileSync(join(project, "backend", "gateway", ".env"), "JWT_SECRET=tauri-smoke-synthetic\n");
+    mkdirSync(join(project, "backend", "services", "auth"), { recursive: true });
+    writeFileSync(
+      join(project, "backend", "services", "auth", ".env"),
+      "MONGO_URI=mongodb://127.0.0.1:1/nexus-smoke-test\nFIREBASE_PROJECT_ID=nexus-smoke-project\n"
+    );
     writeFileSync(join(profile, "settings.json"), JSON.stringify({ projectFolder: project }, null, 2));
     const started = await page.evaluate(() => window.nexus.startServices());
     const stopped = await page.evaluate(() => window.nexus.stopServices());
@@ -453,8 +533,8 @@ async function main() {
       .filter((line) => line.startsWith(`${project}\t`))
       .map((line) => line.slice(project.length + 1));
     step(
-      "startServices() retires the gateway then runs compose up -d in the folder",
-      started.code === "started" && projectCalls[0] === "compose|rm|-sf|gateway" && projectCalls[1] === "compose|up|-d",
+      "startServices() retires gateway/auth/chat then runs compose up -d in the folder",
+      started.code === "started" && projectCalls[0] === "compose|rm|-sf|gateway|auth|chat" && projectCalls[1] === "compose|up|-d",
       projectCalls.join(" ; ")
     );
     step(
@@ -844,6 +924,25 @@ async function main() {
       port = await fetchHead("/");
     }
     step("port 4321 is released", port === null);
+    // The embedded core ports are released with the app — but only the
+    // ones this run bound (free at the precondition). Held ports stay
+    // with their real holders, untouched, and skip explicitly.
+    for (const [svc, svcPort, mode] of [
+      ["auth", 8001, authMode],
+      ["chat", 8002, chatMode],
+    ]) {
+      if (mode !== "free") {
+        skip(`port ${svcPort} is released`, `held (${mode}); not this app's to release (real stack untouched)`);
+        continue;
+      }
+      let held = await fetchPortApi(svcPort);
+      const releaseDeadline = Date.now() + 10000;
+      while (held !== null && Date.now() < releaseDeadline) {
+        await sleep(250);
+        held = await fetchPortApi(svcPort);
+      }
+      step(`port ${svcPort} is released`, held === null, svc);
+    }
     rmSync(run, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
   }
 }

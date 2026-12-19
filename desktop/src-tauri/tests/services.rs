@@ -10,10 +10,12 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use nexus_desktop::core::lifecycle::{CoreHandle, CoreState};
 use nexus_desktop::gateway::Gateway;
 use nexus_desktop::services::{
-    Compose, GatewayConfigurer, GatewayState, Health, KeyOutcome, Outcome, Settings,
-    ensure_service_key, load_gateway_config, start_services, start_without_folder, stop_services,
+    Compose, CoreConfigurer, GatewayConfigurer, GatewayState, Health, KeyOutcome, Outcome,
+    Settings, ensure_service_key, load_gateway_config, start_services, start_without_folder,
+    stop_services,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -81,6 +83,24 @@ fn write_gateway_env(project: &Path) {
     std::fs::write(gateway_dir.join(".env"), "JWT_SECRET=test-jwt-secret\n").unwrap();
 }
 
+// The auth service's env file with a synthetic (unreachable) Mongo URI and
+// project id, so loading the core config after a successful start succeeds.
+// Loading never connects: the URI is parsed only.
+fn write_core_env(project: &Path) {
+    let auth_dir = project.join("backend").join("services").join("auth");
+    std::fs::create_dir_all(&auth_dir).unwrap();
+    std::fs::write(
+        auth_dir.join(".env"),
+        "MONGO_URI=mongodb://127.0.0.1:1/nexus-smoke-test\nFIREBASE_PROJECT_ID=nexus-test-project\n",
+    )
+    .unwrap();
+}
+
+fn write_full_project(project: &Path) {
+    write_gateway_env(project);
+    write_core_env(project);
+}
+
 const LONG: Duration = Duration::from_secs(30);
 
 #[test]
@@ -100,7 +120,8 @@ fn compose_timeout_is_five_minutes_by_default() {
 async fn no_folder_never_spawns() {
     let f = fake("none", "ok", LONG);
     let gateway = Gateway::new();
-    let start = start_services(&f.compose, None, &gateway).await;
+    let core = CoreHandle::new();
+    let start = start_services(&f.compose, None, &gateway, &core).await;
     assert_eq!(
         start,
         Outcome::failed(
@@ -120,9 +141,10 @@ async fn no_folder_never_spawns() {
 async fn a_missing_folder_is_not_a_missing_binary() {
     let f = fake("gone", "ok", LONG);
     let gateway = Gateway::new();
+    let core = CoreHandle::new();
     let gone = temp_dir("gone").join("moved away");
     for outcome in [
-        start_services(&f.compose, Some(&gone), &gateway).await,
+        start_services(&f.compose, Some(&gone), &gateway, &core).await,
         stop_services(&f.compose, Some(&gone)).await,
     ] {
         assert_eq!(
@@ -137,7 +159,9 @@ async fn a_missing_folder_is_not_a_missing_binary() {
     let file = temp_dir("file").join("docker-compose.yml");
     std::fs::write(&file, "services: {}\n").unwrap();
     assert_eq!(
-        start_services(&f.compose, Some(&file), &gateway).await.code,
+        start_services(&f.compose, Some(&file), &gateway, &core)
+            .await
+            .code,
         "project-folder-missing"
     );
     assert_eq!(calls(&f.log), Vec::<String>::new());
@@ -148,8 +172,9 @@ async fn a_missing_binary_is_reported() {
     let compose = Compose::with_binary(temp_dir("nobin").join("docker.exe"), LONG);
     let project = temp_dir("nobin-project");
     let gateway = Gateway::new();
+    let core = CoreHandle::new();
     assert_eq!(
-        start_services(&compose, Some(&project), &gateway).await,
+        start_services(&compose, Some(&project), &gateway, &core).await,
         Outcome::failed(
             "docker-missing",
             "Docker Desktop is not installed on this machine."
@@ -162,14 +187,16 @@ async fn success_runs_the_fixed_commands_in_the_folder() {
     let f = fake("ok", "ok", LONG);
     let project = temp_dir("with spaces").join("Nexus AI project");
     std::fs::create_dir_all(&project).unwrap();
-    write_gateway_env(&project);
+    write_full_project(&project);
     let gateway = Gateway::new();
+    let core = CoreHandle::new();
 
     assert_eq!(
-        start_services(&f.compose, Some(&project), &gateway).await,
+        start_services(&f.compose, Some(&project), &gateway, &core).await,
         Outcome::succeeded("started", "Nexus AI services are starting.")
     );
     assert!(gateway.is_configured(), "start loads the gateway config");
+    assert!(core.is_configured(), "start loads the core config");
     assert_eq!(
         stop_services(&f.compose, Some(&project)).await,
         Outcome::succeeded("stopped", "Nexus AI services stopped.")
@@ -177,10 +204,11 @@ async fn success_runs_the_fixed_commands_in_the_folder() {
     let canonical = std::fs::canonicalize(&project).unwrap();
     let log = calls(&f.log);
     assert_eq!(log.len(), 3, "{log:?}");
-    for (line, args) in log
-        .iter()
-        .zip(["compose|rm|-sf|gateway", "compose|up|-d", "compose|stop"])
-    {
+    for (line, args) in log.iter().zip([
+        "compose|rm|-sf|gateway|auth|chat",
+        "compose|up|-d",
+        "compose|stop",
+    ]) {
         let (cwd, got) = line.split_once('\t').unwrap();
         assert_eq!(got, args);
         assert_eq!(
@@ -196,8 +224,9 @@ async fn a_stopped_daemon_is_reported_and_up_never_runs() {
     let f = fake("daemon", "daemon-down", LONG);
     let project = temp_dir("daemon-project");
     let gateway = Gateway::new();
+    let core = CoreHandle::new();
     assert_eq!(
-        start_services(&f.compose, Some(&project), &gateway).await,
+        start_services(&f.compose, Some(&project), &gateway, &core).await,
         Outcome::failed(
             "docker-not-running",
             "Docker Desktop is not running. Start it and try again."
@@ -205,7 +234,10 @@ async fn a_stopped_daemon_is_reported_and_up_never_runs() {
     );
     let log = calls(&f.log);
     assert_eq!(log.len(), 1, "{log:?}");
-    assert!(log[0].ends_with("compose|rm|-sf|gateway"), "{log:?}");
+    assert!(
+        log[0].ends_with("compose|rm|-sf|gateway|auth|chat"),
+        "{log:?}"
+    );
 }
 
 #[tokio::test]
@@ -221,8 +253,9 @@ async fn compose_failure_carries_trimmed_stderr() {
     );
     let f = fake("silent", "fail-silent", LONG);
     let gateway = Gateway::new();
+    let core = CoreHandle::new();
     assert_eq!(
-        start_services(&f.compose, Some(&project), &gateway).await,
+        start_services(&f.compose, Some(&project), &gateway, &core).await,
         Outcome::failed("compose-failed", "docker compose failed.")
     );
 }
@@ -232,8 +265,9 @@ async fn a_hung_compose_times_out_and_is_killed() {
     let f = fake("hang", "hang", Duration::from_millis(700));
     let project = temp_dir("hang-project");
     let gateway = Gateway::new();
+    let core = CoreHandle::new();
     let started = std::time::Instant::now();
-    let outcome = start_services(&f.compose, Some(&project), &gateway).await;
+    let outcome = start_services(&f.compose, Some(&project), &gateway, &core).await;
     assert!(started.elapsed() < Duration::from_secs(10));
     assert_eq!(
         outcome,
@@ -254,19 +288,24 @@ async fn a_hung_compose_times_out_and_is_killed() {
 async fn start_services_retires_the_gateway_and_ensures_the_key() {
     let f = fake("ensure", "ok", LONG);
     let project = temp_dir("ensure-project");
-    write_gateway_env(&project);
+    write_full_project(&project);
     let original = "REDIS_PASSWORD=x\n";
     std::fs::write(project.join(".env"), original).unwrap();
     let gateway = Gateway::new();
+    let core = CoreHandle::new();
 
     assert_eq!(
-        start_services(&f.compose, Some(&project), &gateway).await,
+        start_services(&f.compose, Some(&project), &gateway, &core).await,
         Outcome::succeeded("started", "Nexus AI services are starting.")
     );
     assert!(gateway.is_configured());
+    assert!(core.is_configured());
     let log = calls(&f.log);
     assert_eq!(log.len(), 2, "{log:?}");
-    assert!(log[0].ends_with("compose|rm|-sf|gateway"), "{log:?}");
+    assert!(
+        log[0].ends_with("compose|rm|-sf|gateway|auth|chat"),
+        "{log:?}"
+    );
     assert!(log[1].ends_with("compose|up|-d"), "{log:?}");
 
     let after_first = std::fs::read(project.join(".env")).unwrap();
@@ -286,7 +325,7 @@ async fn start_services_retires_the_gateway_and_ensures_the_key() {
 
     // A second start finds the key present and leaves the file byte-identical.
     assert_eq!(
-        start_services(&f.compose, Some(&project), &gateway).await,
+        start_services(&f.compose, Some(&project), &gateway, &core).await,
         Outcome::succeeded("started", "Nexus AI services are starting.")
     );
     assert_eq!(std::fs::read(project.join(".env")).unwrap(), after_first);
@@ -296,15 +335,19 @@ async fn start_services_retires_the_gateway_and_ensures_the_key() {
 async fn start_services_ignores_a_missing_gateway_service() {
     let f = fake("nosuch", "rm-no-service", LONG);
     let project = temp_dir("nosuch-project");
-    write_gateway_env(&project);
+    write_full_project(&project);
     let gateway = Gateway::new();
+    let core = CoreHandle::new();
     assert_eq!(
-        start_services(&f.compose, Some(&project), &gateway).await,
+        start_services(&f.compose, Some(&project), &gateway, &core).await,
         Outcome::succeeded("started", "Nexus AI services are starting.")
     );
     let log = calls(&f.log);
     assert_eq!(log.len(), 2, "{log:?}");
-    assert!(log[0].ends_with("compose|rm|-sf|gateway"), "{log:?}");
+    assert!(
+        log[0].ends_with("compose|rm|-sf|gateway|auth|chat"),
+        "{log:?}"
+    );
     assert!(log[1].ends_with("compose|up|-d"), "{log:?}");
 }
 
@@ -314,8 +357,9 @@ async fn start_services_does_not_ignore_other_rm_failures() {
     let project = temp_dir("rmfail-project");
     write_gateway_env(&project);
     let gateway = Gateway::new();
+    let core = CoreHandle::new();
     assert_eq!(
-        start_services(&f.compose, Some(&project), &gateway).await,
+        start_services(&f.compose, Some(&project), &gateway, &core).await,
         Outcome::failed(
             "compose-failed",
             "no configuration file provided: not found"
@@ -323,7 +367,10 @@ async fn start_services_does_not_ignore_other_rm_failures() {
     );
     let log = calls(&f.log);
     assert_eq!(log.len(), 1, "{log:?}");
-    assert!(log[0].ends_with("compose|rm|-sf|gateway"), "{log:?}");
+    assert!(
+        log[0].ends_with("compose|rm|-sf|gateway|auth|chat"),
+        "{log:?}"
+    );
 }
 
 #[tokio::test]
@@ -333,8 +380,9 @@ async fn start_services_reports_a_key_failure_without_spawning() {
     let project = temp_dir("keyfail-project");
     std::fs::create_dir_all(project.join(".env")).unwrap();
     let gateway = Gateway::new();
+    let core = CoreHandle::new();
     assert_eq!(
-        start_services(&f.compose, Some(&project), &gateway).await,
+        start_services(&f.compose, Some(&project), &gateway, &core).await,
         Outcome::failed(
             "compose-failed",
             "Could not prepare the service key in the project's .env file."
@@ -988,4 +1036,318 @@ async fn the_old_gateway_check_honours_an_injected_short_timeout() {
         "returned on the injected timeout, took {:?}",
         started.elapsed()
     );
+}
+
+// --- Task 8: the in-app core (auth + chat) ----------------------------------
+
+// One raw HTTP exchange with `Connection: close`. `None` is a refused
+// connection (nothing listening).
+async fn http(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(String, String)],
+    body: &str,
+) -> Option<(u16, String)> {
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let mut request =
+        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if !body.is_empty() {
+        request.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    request.push_str("\r\n");
+    request.push_str(body);
+    stream.write_all(request.as_bytes()).await.ok()?;
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => raw.extend_from_slice(&buf[..n]),
+        }
+    }
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let status: u16 = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())?;
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, rest)| rest.to_string())
+        .unwrap_or_default();
+    Some((status, body))
+}
+
+async fn until_http(port: u16, path: &str) -> (u16, String) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(got) = http(port, "GET", path, &[], "").await {
+            return got;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "nothing answered on port {port} in time"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[tokio::test]
+async fn start_loads_the_core_and_it_serves_degraded_until_mongo_answers() {
+    let f = fake("coreload", "ok", LONG);
+    let project = temp_dir("core-load");
+    write_full_project(&project);
+    let gateway = Gateway::new();
+    let core = CoreHandle::new();
+
+    assert_eq!(
+        start_services(&f.compose, Some(&project), &gateway, &core).await,
+        Outcome::succeeded("started", "Nexus AI services are starting.")
+    );
+    assert!(gateway.is_configured());
+    assert!(core.is_configured(), "start loads the core config too");
+
+    // The synthetic Mongo endpoint (127.0.0.1:1) never answers, so the core
+    // is in its degraded phase: servers bound, keyed routes failing fast.
+    let auth_port = closed_port().port();
+    let chat_port = closed_port().port();
+    let checker: std::sync::Arc<dyn nexus_desktop::core::lifecycle::PortHolderChecker> =
+        std::sync::Arc::new(f.compose.clone());
+    let loop_core = core.clone();
+    let bind = tokio::spawn(async move {
+        loop_core.run_bind_loop(auth_port, chat_port, checker).await;
+    });
+
+    let (auth_status, auth_body) = until_http(auth_port, "/api").await;
+    assert_eq!(auth_status, 200);
+    assert!(auth_body.contains("Hello from Auth"), "{auth_body}");
+    let (chat_status, chat_body) = until_http(chat_port, "/api").await;
+    assert_eq!(chat_status, 200);
+    assert!(chat_body.contains("Hello from Chat"), "{chat_body}");
+    assert_eq!(core.auth_state(), CoreState::Listening);
+    assert_eq!(core.chat_state(), CoreState::Listening);
+
+    let root_env = std::fs::read_to_string(project.join(".env")).unwrap();
+    let key = root_env
+        .lines()
+        .find_map(|line| line.strip_prefix("NEXUS_SERVICE_KEY="))
+        .expect("start ensured the key")
+        .to_string();
+    let keyed = vec![
+        ("x-nexus-service-key".to_string(), key.clone()),
+        ("content-type".to_string(), "application/json".to_string()),
+    ];
+
+    // Key before body, even while the database is unavailable.
+    let (status, body) = http(chat_port, "POST", "/conversations", &[], "{}")
+        .await
+        .expect("chat answers");
+    assert_eq!(status, 403, "{body}");
+    assert!(body.contains("FORBIDDEN"), "{body}");
+
+    // A malformed token is refused by the verifier before any database use.
+    let (status, body) = http(
+        auth_port,
+        "POST",
+        "/google",
+        &keyed,
+        "{\"idToken\":\"aaa.bbb.ccc.invalid\"}",
+    )
+    .await
+    .expect("auth answers");
+    assert_eq!(status, 401, "{body}");
+    assert!(body.contains("Invalid or expired token"), "{body}");
+
+    // A keyed chat read fails in seconds (the 500), with no URI disclosure.
+    let started = std::time::Instant::now();
+    let (status, body) = http(
+        chat_port,
+        "GET",
+        "/conversations",
+        &[
+            ("x-nexus-service-key".to_string(), key.clone()),
+            ("x-user-id".to_string(), "user-a".to_string()),
+        ],
+        "",
+    )
+    .await
+    .expect("chat answers");
+    assert_eq!(status, 500, "{body}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert!(!body.contains("nexus-smoke-test"), "no URI leak: {body}");
+    assert!(!body.contains("mongodb"), "no URI leak: {body}");
+
+    core.stop();
+    let _ = tokio::time::timeout(Duration::from_secs(5), bind).await;
+    core.shutdown_servers_bounded(Duration::from_secs(3)).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while http(auth_port, "GET", "/api", &[], "").await.is_some()
+        || http(chat_port, "GET", "/api", &[], "").await.is_some()
+    {
+        assert!(std::time::Instant::now() < deadline, "ports not released");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+#[tokio::test]
+async fn the_configurers_reload_both_and_clear_both_on_a_bad_folder() {
+    let gateway_loader = GatewayConfigurer::with_ttl(Duration::from_secs(60));
+    let core_loader = CoreConfigurer::with_ttl(Duration::from_secs(60));
+    let gateway = Gateway::new();
+    let core = CoreHandle::new();
+
+    let folder_a = temp_dir("cfg-both-a");
+    write_full_project(&folder_a);
+    std::fs::write(
+        folder_a.join(".env"),
+        "REDIS_PASSWORD=x\nNEXUS_SERVICE_KEY=key-a-test-value\n",
+    )
+    .unwrap();
+    gateway_loader.try_configure(&gateway, Some(&folder_a));
+    core_loader.try_configure(&core, Some(&folder_a)).await;
+    assert!(gateway.is_configured());
+    assert!(core.is_configured());
+    assert_eq!(core_loader.loaded_folder(), Some(folder_a.clone()));
+
+    // A different folder that cannot load: both configurations are cleared,
+    // neither the old credentials nor the old database stays available.
+    let folder_b = temp_dir("cfg-both-b");
+    gateway_loader.invalidate();
+    core_loader.invalidate();
+    gateway_loader.try_configure(&gateway, Some(&folder_b));
+    core_loader.try_configure(&core, Some(&folder_b)).await;
+    assert!(!gateway.is_configured(), "gateway cleared");
+    assert!(!core.is_configured(), "core cleared");
+    assert_eq!(core_loader.loaded_folder(), None);
+
+    // note_loaded (the startServices path): a manually applied core config
+    // is recorded, so the same folder is not reloaded-and-cleared.
+    let loading_core = CoreHandle::new();
+    loading_core
+        .apply_config(nexus_desktop::core::config::load(&folder_a).unwrap())
+        .await;
+    let loader = CoreConfigurer::with_ttl(Duration::from_secs(60));
+    loader.note_loaded(&folder_a);
+    loader.try_configure(&loading_core, Some(&folder_a)).await;
+    assert!(loading_core.is_configured());
+}
+
+#[tokio::test]
+async fn health_status_precedence_is_gateway_then_auth_then_chat() {
+    let (addrs, hits) = four_services().await;
+    let health = Health::new_services(addrs, Duration::from_secs(3), Duration::from_secs(5));
+
+    // The gateway wins over everything.
+    let status = health
+        .status_with_states(
+            GatewayState::PortBusy {
+                by_docker_gateway: true,
+            },
+            CoreState::PortBusy { by_docker: true },
+            CoreState::Listening,
+        )
+        .await;
+    assert!(!status.reachable);
+    assert_eq!(
+        status.detail,
+        "The old Docker gateway is still running on port 8005. Click Start services to replace it."
+    );
+
+    // Docker-held auth: unreachable with the old-service detail even though
+    // the healthy old container would answer its /api probe.
+    let status = health
+        .status_with_states(
+            GatewayState::Listening,
+            CoreState::PortBusy { by_docker: true },
+            CoreState::Listening,
+        )
+        .await;
+    assert!(!status.reachable);
+    assert_eq!(
+        status.detail,
+        "The old Docker auth service is still running on port 8001. Click Start services to replace it."
+    );
+    assert_eq!(hit_counts(&hits), [0, 0, 0, 0], "not even probed");
+
+    // Auth incomplete (pair retry) does not mask a Docker-held chat port.
+    let status = health
+        .status_with_states(
+            GatewayState::Listening,
+            CoreState::Starting,
+            CoreState::PortBusy { by_docker: true },
+        )
+        .await;
+    assert!(!status.reachable);
+    assert_eq!(
+        status.detail,
+        "The old Docker chat service is still running on port 8002. Click Start services to replace it."
+    );
+
+    // Another program holding chat is not trusted as the embedded listener.
+    let status = health
+        .status_with_states(
+            GatewayState::Listening,
+            CoreState::Listening,
+            CoreState::PortBusy { by_docker: false },
+        )
+        .await;
+    assert!(!status.reachable);
+    assert_eq!(status.detail, "Another program is using port 8002.");
+
+    // Both listening: the four real probes decide.
+    let status = health
+        .status_with_states(
+            GatewayState::Listening,
+            CoreState::Listening,
+            CoreState::Listening,
+        )
+        .await;
+    assert!(status.reachable);
+    assert_eq!(hit_counts(&hits), [1, 1, 1, 1]);
+}
+
+#[tokio::test]
+async fn the_docker_auth_and_chat_holders_are_detected_through_compose() {
+    let held = fake_with_env(
+        "psheldcore",
+        "ok",
+        LONG,
+        &[
+            ("NEXUS_FAKE_DOCKER_PS_AUTH", "sim-auth-1"),
+            ("NEXUS_FAKE_DOCKER_PS_CHAT", "sim-chat-1"),
+        ],
+    );
+    assert!(held.compose.docker_service_holds_port("auth", 8001).await);
+    assert!(held.compose.docker_service_holds_port("chat", 8002).await);
+    assert!(
+        !held
+            .compose
+            .docker_service_holds_port("gateway", 8005)
+            .await
+    );
+
+    let free = fake_with_env(
+        "psfreecore",
+        "ok",
+        LONG,
+        &[
+            ("NEXUS_FAKE_DOCKER_PS_AUTH", ""),
+            ("NEXUS_FAKE_DOCKER_PS_CHAT", ""),
+        ],
+    );
+    assert!(!free.compose.docker_service_holds_port("auth", 8001).await);
+    assert!(!free.compose.docker_service_holds_port("chat", 8002).await);
 }

@@ -4,9 +4,11 @@
 // including every code and message the services gate shows.
 
 use std::ffi::OsString;
+use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -15,6 +17,7 @@ use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use crate::core::lifecycle::{CoreHandle, CoreState, PortHolderChecker};
 use crate::gateway::{
     ConfigError, DEFAULT_ORIGINS, Gateway, GatewayConfig, Upstreams, upstream_uri,
 };
@@ -24,6 +27,10 @@ const SETTINGS_FILE: &str = "settings.json";
 const COMPOSE_TIMEOUT: Duration = Duration::from_secs(300);
 /// The port the in-app gateway listens on.
 pub const GATEWAY_PORT: u16 = 8005;
+/// The ports the in-app auth and chat services listen on.
+pub const AUTH_PORT: u16 = 8001;
+/// The chat port (see `AUTH_PORT`).
+pub const CHAT_PORT: u16 = 8002;
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
 const HEALTH_TTL: Duration = Duration::from_secs(5);
 /// Bound for the old-gateway `docker ps` check: long enough for a healthy
@@ -32,7 +39,7 @@ const GATEWAY_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The four services the gate waits for, in the order it names a failure.
 pub const SERVICE_NAMES: [&str; 4] = ["auth", "chat", "agent", "cookbook"];
-const SERVICE_PORTS: [u16; 4] = [8001, 8002, 8003, 8004];
+const SERVICE_PORTS: [u16; 4] = [AUTH_PORT, CHAT_PORT, 8003, 8004];
 const REDIS_PORT: u16 = 6379;
 
 /// The result of a service action, as RC3 returned it to the renderer.
@@ -230,11 +237,51 @@ impl Health {
         status
     }
 
-    /// The gate answer when the in-app gateway's own listener state is
-    /// known: a gateway that is not listening takes priority over the
-    /// services and is not probed at all.
+    /// The gate answer when the gateway-only listener state is known
+    /// (the core assumed listening). Kept for the Stage 2 callers.
     pub async fn status_with_gateway_state(&self, state: GatewayState) -> Status {
-        if let Some(detail) = state.unavailable_detail() {
+        self.status_with_states(state, CoreState::Listening, CoreState::Listening)
+            .await
+    }
+
+    /// The gate answer with every in-app listener state known.
+    /// Precedence: the gateway, then a busy auth or chat port (the old
+    /// Docker containers answer their `/api`, but the gate must still
+    /// say so and offer Start services — the renderer leaves on
+    /// `reachable` alone), then a starting/failed core port, then the
+    /// four real service probes. A listener that has not bound is
+    /// never probed at all.
+    pub async fn status_with_states(
+        &self,
+        gateway: GatewayState,
+        auth: CoreState,
+        chat: CoreState,
+    ) -> Status {
+        if let Some(detail) = gateway.unavailable_detail() {
+            return Status {
+                reachable: false,
+                detail,
+            };
+        }
+        if let Some(detail) = auth.busy_detail("auth", AUTH_PORT) {
+            return Status {
+                reachable: false,
+                detail,
+            };
+        }
+        if let Some(detail) = chat.busy_detail("chat", CHAT_PORT) {
+            return Status {
+                reachable: false,
+                detail,
+            };
+        }
+        if let Some(detail) = auth.unavailable_detail("auth", AUTH_PORT) {
+            return Status {
+                reachable: false,
+                detail,
+            };
+        }
+        if let Some(detail) = chat.unavailable_detail("chat", CHAT_PORT) {
             return Status {
                 reachable: false,
                 detail,
@@ -372,31 +419,61 @@ impl Compose {
     /// filters does not depend on the working folder). A timeout or any
     /// error reports not-held.
     pub async fn docker_gateway_holds_port_with_timeout(&self, timeout: Duration) -> bool {
+        self.docker_service_holds_port_with_timeout("gateway", GATEWAY_PORT, timeout)
+            .await
+    }
+
+    /// Whether a container of `service` currently publishes `port`.
+    /// Asked once per core bind-retry cycle, never on the UI thread.
+    pub async fn docker_service_holds_port(&self, service: &str, port: u16) -> bool {
+        self.docker_service_holds_port_with_timeout(service, port, GATEWAY_CHECK_TIMEOUT)
+            .await
+    }
+
+    /// `docker_service_holds_port` with an explicit bound, for tests.
+    pub async fn docker_service_holds_port_with_timeout(
+        &self,
+        service: &str,
+        port: u16,
+        timeout: Duration,
+    ) -> bool {
         let bounded = Compose {
             timeout,
             ..self.clone()
         };
+        let label = format!("label=com.docker.compose.service={service}");
+        let publish = format!("publish={port}");
         matches!(
             bounded
                 .run(
-                &std::env::temp_dir(),
-                &[
-                    "ps",
-                    "--filter",
-                    "label=com.docker.compose.service=gateway",
-                    "--filter",
-                    "publish=8005",
-                    "--format",
-                    "{{.Names}}",
-                ],
-            )
-            .await,
+                    &std::env::temp_dir(),
+                    &[
+                        "ps",
+                        "--filter",
+                        label.as_str(),
+                        "--filter",
+                        publish.as_str(),
+                        "--format",
+                        "{{.Names}}",
+                    ],
+                )
+                .await,
             Run::Finished {
                 success: true,
                 stdout,
                 ..
             } if !stdout.trim().is_empty()
         )
+    }
+}
+
+impl PortHolderChecker for Compose {
+    fn docker_holds<'a>(
+        &'a self,
+        service: &'a str,
+        port: u16,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move { self.docker_service_holds_port(service, port).await })
     }
 }
 
@@ -593,6 +670,117 @@ impl Default for GatewayConfigurer {
     }
 }
 
+/// The core twin of `GatewayConfigurer`: the same TTL, folder memory
+/// and clear-on-failure behavior, applied to
+/// `core::lifecycle::CoreHandle`. Folder configuration is a unit —
+/// `window.rs` drives both configurers from the same folder, so a
+/// failed change clears the gateway's credentials and the core's
+/// database together.
+pub struct CoreConfigurer {
+    ttl: Duration,
+    last_attempt: Mutex<Option<(Instant, PathBuf)>>,
+    loaded_folder: Mutex<Option<PathBuf>>,
+}
+
+impl CoreConfigurer {
+    pub fn new() -> Self {
+        Self::with_ttl(HEALTH_TTL)
+    }
+
+    pub fn with_ttl(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            last_attempt: Mutex::new(None),
+            loaded_folder: Mutex::new(None),
+        }
+    }
+
+    /// Records that `folder`'s configuration is the one now loaded
+    /// (the startServices path, which loads through `start_services`
+    /// itself).
+    pub fn note_loaded(&self, folder: &Path) {
+        *self
+            .loaded_folder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(folder.to_path_buf());
+    }
+
+    /// The folder whose configuration is currently loaded, if any.
+    pub fn loaded_folder(&self) -> Option<PathBuf> {
+        self.loaded_folder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Loads `folder`'s core config when the core is unconfigured or a
+    /// different folder's config is loaded — at most once per TTL per
+    /// folder, successful or not. A failed load for a different folder
+    /// clears the core rather than keeping the old folder's database.
+    pub async fn try_configure(&self, core: &CoreHandle, folder: Option<&Path>) {
+        let Some(folder) = folder else { return };
+        let loaded = self.loaded_folder();
+        let needs_load = !core.is_configured() || loaded.as_deref() != Some(folder);
+        if !needs_load {
+            return;
+        }
+        {
+            let mut last = self
+                .last_attempt
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((at, path)) = last.as_ref()
+                && path == folder
+                && at.elapsed() < self.ttl
+            {
+                return;
+            }
+            *last = Some((Instant::now(), folder.to_path_buf()));
+        }
+        match crate::core::config::load(folder) {
+            Ok(config) => {
+                core.apply_config(config).await;
+                if core.is_configured() {
+                    self.note_loaded(folder);
+                } else if loaded.as_deref() != Some(folder) {
+                    core.clear();
+                    self.forget_loaded();
+                }
+            }
+            Err(_) => {
+                if loaded.as_deref() != Some(folder) && core.is_configured() {
+                    core.clear();
+                    self.forget_loaded();
+                }
+            }
+        }
+    }
+
+    fn forget_loaded(&self) {
+        *self
+            .loaded_folder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Forget the cached attempt and the loaded folder: the next
+    /// `status()` reloads the settings folder's configuration at once
+    /// (the pick-folder path).
+    pub fn invalidate(&self) {
+        *self
+            .last_attempt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.forget_loaded();
+    }
+}
+
+impl Default for CoreConfigurer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// What `ensure_service_key` did. The key value itself is never returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyOutcome {
@@ -764,8 +952,9 @@ pub fn ensure_service_key(root_env: &Path) -> io::Result<KeyOutcome> {
     Ok(KeyOutcome::Created)
 }
 
-// `compose rm -sf gateway` may fail simply because no such service or
-// container exists (nothing to retire); only that failure is ignored.
+// `compose rm -sf gateway auth chat` may fail simply because no such
+// service or container exists (nothing to retire); only that failure
+// is ignored.
 fn is_no_such_service(run: &Run) -> bool {
     let Run::Finished {
         success: false,
@@ -788,6 +977,7 @@ pub async fn start_services(
     compose: &Compose,
     folder: Option<&Path>,
     gateway: &Gateway,
+    core: &CoreHandle,
 ) -> Outcome {
     let Some(folder) = folder else {
         return start_without_folder();
@@ -803,9 +993,10 @@ pub async fn start_services(
             "Could not prepare the service key in the project's .env file.",
         );
     }
-    // Retire the old Node gateway container: the app now serves 8005 itself.
+    // Retire the old Node containers: the app now serves 8005, 8001 and
+    // 8002 itself. One command, with the same narrow ignore as Stage 2.
     let retire = compose
-        .run(folder, &["compose", "rm", "-sf", "gateway"])
+        .run(folder, &["compose", "rm", "-sf", "gateway", "auth", "chat"])
         .await;
     let ignored = is_no_such_service(&retire);
     if !ignored && let Some(outcome) = classify(retire) {
@@ -814,10 +1005,28 @@ pub async fn start_services(
     if let Some(outcome) = classify(compose.run(folder, &["compose", "up", "-d"]).await) {
         return outcome;
     }
-    match load_gateway_config(folder) {
-        Ok(config) => gateway.configure(config),
-        Err(error) => return Outcome::failed("compose-failed", error.to_string()),
-    }
+    // Folder configuration is a unit: both configurations are loaded
+    // before either is installed, and a load failure clears both, so
+    // neither the old credentials nor the old database stays available
+    // for a folder that cannot load.
+    let gateway_config = match load_gateway_config(folder) {
+        Ok(config) => config,
+        Err(error) => {
+            gateway.clear();
+            core.clear();
+            return Outcome::failed("compose-failed", error.to_string());
+        }
+    };
+    let core_config = match crate::core::config::load(folder) {
+        Ok(config) => config,
+        Err(error) => {
+            gateway.clear();
+            core.clear();
+            return Outcome::failed("compose-failed", error.to_string());
+        }
+    };
+    gateway.configure(gateway_config);
+    core.apply_config(core_config).await;
     Outcome::succeeded("started", "Nexus AI services are starting.")
 }
 

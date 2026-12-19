@@ -2,12 +2,14 @@
 //
 // The UI server is bound before any window exists, so a failed bind never
 // shows a window that could load another program's page. The gateway on
-// port 8005 is bound later, in the background (window.rs): the old Docker
-// gateway may still hold that port, and the window must still open — the
-// listener retries until Start services retires that container.
+// port 8005 and the core pair on 8001/8002 are bound later, in the
+// background (window.rs): the old Docker containers may still hold those
+// ports, and the window must still open — the listeners retry until
+// Start services retires them.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use nexus_desktop::core::lifecycle::CoreHandle;
 use nexus_desktop::gateway::Gateway;
 use nexus_desktop::server::{Assets, Callback, DEFAULT_PORT, serve};
 use nexus_desktop::signin::SignIn;
@@ -33,7 +35,9 @@ fn main() {
         }
     };
     // Unconfigured at first: `/api` answers and everything else is 503
-    // until a project folder's config is loaded (start/status).
+    // (gateway) or refused (core) until a project folder's config is
+    // loaded (start/status).
     let gateway = Gateway::new();
-    window::run(tauri::generate_context!(), server, sign_in, gateway);
+    let core = CoreHandle::new();
+    window::run(tauri::generate_context!(), server, sign_in, gateway, core);
 }

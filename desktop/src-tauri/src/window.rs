@@ -22,6 +22,7 @@ use nexus_desktop::attendance::edit::{
 };
 use nexus_desktop::attendance::store::{Store, attendance_root};
 use nexus_desktop::attendance::worker::{BoxFut, PinnedWorker};
+use nexus_desktop::core::lifecycle::{CoreHandle, PortHolderChecker};
 use nexus_desktop::gateway::{Gateway, serve_gateway};
 use nexus_desktop::policy::{
     APP_DOCUMENT, APP_ORIGIN, Leases, MAIN, WindowLease, WindowOpen, is_allowed_navigation,
@@ -29,8 +30,8 @@ use nexus_desktop::policy::{
 };
 use nexus_desktop::server::Server;
 use nexus_desktop::services::{
-    Compose, GATEWAY_PORT, GatewayConfigurer, GatewayState, Health, Outcome, Settings,
-    start_services, stop_services,
+    AUTH_PORT, CHAT_PORT, Compose, CoreConfigurer, GATEWAY_PORT, GatewayConfigurer, GatewayState,
+    Health, Outcome, Settings, start_services, stop_services,
 };
 use nexus_desktop::signin::SignIn;
 
@@ -49,6 +50,8 @@ pub struct Shell {
     gateway_state: Arc<Mutex<GatewayState>>,
     gateway_stop: Arc<AtomicBool>,
     gateway_loader: GatewayConfigurer,
+    core: CoreHandle,
+    core_loader: CoreConfigurer,
     sign_in: SignIn,
     attendance_store: Store,
     attendance_in_flight: Arc<Mutex<HashSet<String>>>,
@@ -76,16 +79,24 @@ async fn nexus_status(
 ) -> Result<Value, String> {
     check(&webview, &shell, &lease)?;
     let folder = shell.settings.project_folder();
-    // A folder set since launch (or fixed since the last attempt) loads the
-    // gateway config here; failed attempts are cached for the health TTL.
+    // A folder set since launch (or fixed since the last attempt) loads
+    // the gateway and core configs here; failed attempts are cached for
+    // the health TTL, and a failed folder change clears both.
     shell
         .gateway_loader
         .try_configure(&shell.gateway, folder.as_deref());
+    shell
+        .core_loader
+        .try_configure(&shell.core, folder.as_deref())
+        .await;
     let state = *shell
         .gateway_state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let health = shell.health.status_with_gateway_state(state).await;
+    let health = shell
+        .health
+        .status_with_states(state, shell.core.auth_state(), shell.core.chat_state())
+        .await;
     Ok(json!({
         "reachable": health.reachable,
         "detail": health.detail,
@@ -101,14 +112,23 @@ async fn nexus_start_services(
 ) -> Result<Outcome, String> {
     check(&webview, &shell, &lease)?;
     let folder = shell.settings.project_folder();
-    let outcome = start_services(&shell.compose, folder.as_deref(), &shell.gateway).await;
+    let outcome = start_services(
+        &shell.compose,
+        folder.as_deref(),
+        &shell.gateway,
+        &shell.core,
+    )
+    .await;
     // Whatever the outcome, the next status() may retry loading the config.
     // On success start_services already loaded this folder's configuration
-    // into the gateway; record that so status() does not reload it.
+    // into the gateway and the core; record that so status() does not
+    // reload it.
     shell.gateway_loader.invalidate();
+    shell.core_loader.invalidate();
     if outcome.ok {
         if let Some(folder) = folder.as_deref() {
             shell.gateway_loader.note_loaded(folder);
+            shell.core_loader.note_loaded(folder);
         }
         shell.health.invalidate();
     }
@@ -157,9 +177,10 @@ async fn nexus_pick_project_folder(
         .settings
         .set_project_folder(&folder)
         .map_err(|error| error.to_string())?;
-    // The next status() reloads the gateway configuration from the new
-    // folder at once (or clears it if that folder cannot load).
+    // The next status() reloads the gateway and core configurations from
+    // the new folder at once (or clears both if it cannot load).
     shell.gateway_loader.invalidate();
+    shell.core_loader.invalidate();
     let mut outcome = Outcome::succeeded("project-folder-selected", "Project folder selected.");
     outcome.project_folder = Some(folder.to_string_lossy().into_owned());
     Ok(outcome)
@@ -315,10 +336,17 @@ fn nexus_sign_in_cancel(
     Ok(json!({ "ok": shell.sign_in.cancel(&held) }))
 }
 
-/// Runs the app until its window closes, then stops both servers. The
-/// gateway (port 8005) is bound in the background by `setup`: a held port
-/// must never stop the window from opening.
-pub fn run(context: tauri::Context, server: Server, sign_in: SignIn, gateway: Gateway) {
+/// Runs the app until its window closes, then stops every server. The
+/// gateway (8005) and the core pair (8001/8002) are bound in the
+/// background by `setup`: a held port must never stop the window from
+/// opening.
+pub fn run(
+    context: tauri::Context,
+    server: Server,
+    sign_in: SignIn,
+    gateway: Gateway,
+    core: CoreHandle,
+) {
     let mut server = Some(server);
     let gateway_state = Arc::new(Mutex::new(GatewayState::Starting));
     let gateway_server = Arc::new(Mutex::new(None::<Server>));
@@ -327,6 +355,7 @@ pub fn run(context: tauri::Context, server: Server, sign_in: SignIn, gateway: Ga
     let listener_state = gateway_state.clone();
     let listener_server = gateway_server.clone();
     let listener_stop = gateway_stop.clone();
+    let listener_core = core.clone();
     let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             nexus_claim,
@@ -361,6 +390,7 @@ pub fn run(context: tauri::Context, server: Server, sign_in: SignIn, gateway: Ga
                 listener_server.clone(),
                 listener_stop.clone(),
             );
+            spawn_core_listener(listener_core, Compose::docker());
             app.manage(Shell {
                 leases: leases.clone(),
                 settings: Settings::new(&profile.settings),
@@ -371,6 +401,8 @@ pub fn run(context: tauri::Context, server: Server, sign_in: SignIn, gateway: Ga
                 gateway_state: listener_state,
                 gateway_stop: listener_stop,
                 gateway_loader: GatewayConfigurer::new(),
+                core,
+                core_loader: CoreConfigurer::new(),
                 sign_in: sign_in.clone(),
                 attendance_store: Store::new(attendance_root_path),
                 attendance_in_flight: Arc::new(Mutex::new(HashSet::new())),
@@ -394,6 +426,7 @@ pub fn run(context: tauri::Context, server: Server, sign_in: SignIn, gateway: Ga
             // spawning `docker ps` (and hold the runtime) past exit.
             if let Some(shell) = app.try_state::<Shell>() {
                 shell.gateway_stop.store(true, Ordering::SeqCst);
+                shell.core.stop();
             }
             if let Some(server) = server.take() {
                 stop(server);
@@ -407,6 +440,10 @@ pub fn run(context: tauri::Context, server: Server, sign_in: SignIn, gateway: Ga
                 if let Some(gateway_server) = gateway_server {
                     stop(gateway_server);
                 }
+                let core = shell.core.clone();
+                tauri::async_runtime::block_on(async {
+                    core.shutdown_servers_bounded(SHUTDOWN_BOUND).await;
+                });
             }
         }
     });
@@ -475,6 +512,18 @@ fn spawn_gateway_listener(
                 }
             }
         }
+    });
+}
+
+/// Binds the core pair (8001/8002) in the background via the handle's
+/// retry loop, started before the window like the gateway: ports held
+/// by the old Docker containers are not a launch failure — the handle
+/// records who holds each port and `status()` shows the matching
+/// detail until Start services retires those containers.
+fn spawn_core_listener(core: CoreHandle, compose: Compose) {
+    let checker: Arc<dyn PortHolderChecker> = Arc::new(compose);
+    tauri::async_runtime::spawn(async move {
+        core.run_bind_loop(AUTH_PORT, CHAT_PORT, checker).await;
     });
 }
 

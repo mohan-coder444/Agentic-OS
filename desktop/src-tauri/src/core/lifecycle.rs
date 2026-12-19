@@ -1,0 +1,1264 @@
+// The desktop core's lifecycle (Task 8): the in-app auth (8001) and
+// chat (8002) listeners, bound in the background like the gateway and
+// configured from the project folder. One pair of outer routers is
+// bound once (both loopbacks or neither per port, and neither port
+// serving unless both bound); configuration installs inner routers
+// behind them by snapshot swap, so a folder change or a late database
+// connection never rebinds a port.
+//
+// While no configuration is loaded the outer routers answer each
+// service's `GET /api` and refuse everything else (fail closed, before
+// any body is read). Once a folder's configuration is applied, inner
+// routers serve immediately with stores that fail until MongoDB
+// answers: keyed auth sign-in reaches its 503 and keyed chat its 500
+// in milliseconds, a malformed token still gets its 401 from the
+// verifier before any database use, and the key check still runs
+// before any body. A background loop retries the connection every
+// 3 s (RC3's `connectDB.js` pattern) and swaps in the real stores
+// when it answers; superseded generations are discarded under the
+// slots lock, so a late result from a previous folder can never
+// become current again.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::{Request, State};
+use axum::http::{Method, StatusCode};
+use axum::response::Response;
+use serde_json::json;
+use tower_service::Service;
+
+use super::auth::{AuthState, InMemoryUserStore, MongoUserStore, UserStore, auth_router};
+use super::chat::{ChatState, ChatStore, FakeChatStore, MongoChatStore, chat_router};
+use super::config::CoreConfig;
+use super::db::Db;
+use super::errors::{Code, fail};
+use super::firebase::{GoogleVerifier, IdTokenVerifier};
+use super::http::json_response;
+use crate::gateway::config::Secret;
+use crate::gateway::session::RedisClient;
+use crate::server::Server;
+
+#[cfg(test)]
+use crate::gateway::config::RedisTarget;
+
+/// How often the bind loop retries a failed pair bind.
+const BIND_RETRY: Duration = Duration::from_secs(2);
+/// How often the database init loop retries until MongoDB answers.
+const CONNECT_RETRY: Duration = Duration::from_secs(3);
+
+/// How one of the core's ports stands. `Starting` is transient by
+/// construction (the first bind attempt settles it within
+/// milliseconds), exactly like `GatewayState::Starting`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreState {
+    Starting,
+    Listening,
+    PortBusy { by_docker: bool },
+    Failed,
+}
+
+impl CoreState {
+    /// The gate detail when this port is busy, or `None` otherwise.
+    pub fn busy_detail(&self, service: &str, port: u16) -> Option<String> {
+        match self {
+            CoreState::PortBusy { by_docker: true } => Some(format!(
+                "The old Docker {service} service is still running on port {port}. \
+                 Click Start services to replace it."
+            )),
+            CoreState::PortBusy { by_docker: false } => {
+                Some(format!("Another program is using port {port}."))
+            }
+            _ => None,
+        }
+    }
+
+    /// The gate detail for a port that is not listening, or `None`
+    /// when it is: the exact texts the start screen shows.
+    pub fn unavailable_detail(&self, service: &str, port: u16) -> Option<String> {
+        match self {
+            CoreState::Starting => Some(format!("The {service} service is starting.")),
+            CoreState::Listening => None,
+            CoreState::PortBusy { .. } => self.busy_detail(service, port),
+            CoreState::Failed => Some(format!("The {service} service could not start.")),
+        }
+    }
+}
+
+/// Who holds a port, asked once per failed bind-retry cycle (never on
+/// the UI thread). The desktop passes `services::Compose`; tests pass
+/// fakes. Kept in the core so the bind loop stays testable without
+/// Tauri or Docker.
+pub trait PortHolderChecker: Send + Sync {
+    fn docker_holds<'a>(
+        &'a self,
+        service: &'a str,
+        port: u16,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
+}
+
+/// One successful database connection: the shared client plus the two
+/// stores built over it.
+#[derive(Clone)]
+pub(crate) struct ConnectedCore {
+    pub db: Db,
+    pub users: Arc<dyn UserStore>,
+    pub chat: Arc<dyn ChatStore>,
+}
+
+/// Connects to MongoDB and builds the real stores. One attempt: the
+/// lifecycle owns the retry loop. The default implementation pings
+/// (bounded by the client's 3 s server-selection timeout) and verifies
+/// the indexes (Decision 12) before reporting success.
+pub(crate) type Connector = Arc<
+    dyn Fn(&CoreConfig) -> Pin<Box<dyn Future<Output = Result<ConnectedCore, ()>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// Builds the token verifier for a configuration. Production uses
+/// Google's certificates; unit tests inject a stub. Never public API:
+/// the desktop app itself has no test bypass.
+pub(crate) type VerifierFactory =
+    Arc<dyn Fn(&CoreConfig) -> Arc<dyn IdTokenVerifier> + Send + Sync>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Auth,
+    Chat,
+}
+
+impl Kind {
+    fn api_message(self) -> &'static str {
+        match self {
+            Kind::Auth => "Hello from Auth",
+            Kind::Chat => "Hello from Chat",
+        }
+    }
+
+    fn service(self) -> &'static str {
+        match self {
+            Kind::Auth => "auth",
+            Kind::Chat => "chat",
+        }
+    }
+}
+
+struct Slots {
+    generation: u64,
+    configured: bool,
+    auth: Option<Router>,
+    chat: Option<Router>,
+}
+
+struct Inner {
+    slots: Arc<Mutex<Slots>>,
+    auth_outer: Router,
+    chat_outer: Router,
+    auth_state: Mutex<CoreState>,
+    chat_state: Mutex<CoreState>,
+    servers: Mutex<Option<(Server, Server)>>,
+    stop: AtomicBool,
+    connector: Connector,
+    verifier_factory: VerifierFactory,
+    connect_retry: Duration,
+    bind_retry: Duration,
+}
+
+async fn dispatch(slots: &Arc<Mutex<Slots>>, kind: Kind, request: Request) -> Response {
+    let snapshot = {
+        let guard = slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match kind {
+            Kind::Auth => guard.auth.clone(),
+            Kind::Chat => guard.chat.clone(),
+        }
+    };
+    match snapshot {
+        Some(mut router) => router
+            .call(request)
+            .await
+            .expect("axum routers are infallible"),
+        None => {
+            // Unconfigured: /api answers (the health probe), everything
+            // else is refused before its body is read — the fail-closed
+            // twin of the key layer with no key configured yet.
+            if request.method() == Method::GET && request.uri().path() == "/api" {
+                json_response(StatusCode::OK, &json!({"message": kind.api_message()}))
+            } else {
+                fail(Code::Forbidden, None, None)
+            }
+        }
+    }
+}
+
+async fn auth_dispatch(State(slots): State<Arc<Mutex<Slots>>>, request: Request) -> Response {
+    dispatch(&slots, Kind::Auth, request).await
+}
+
+async fn chat_dispatch(State(slots): State<Arc<Mutex<Slots>>>, request: Request) -> Response {
+    dispatch(&slots, Kind::Chat, request).await
+}
+
+fn default_connector(
+    config: &CoreConfig,
+) -> Pin<Box<dyn Future<Output = Result<ConnectedCore, ()>> + Send>> {
+    let config = config.clone();
+    Box::pin(async move {
+        // Replay is refused here by construction: the desktop app never
+        // passes `replay = true`, and the loader has no such hook.
+        let db = Db::connect(&config.mongo_uri, false)
+            .await
+            .map_err(|_| ())?;
+        db.ping().await.map_err(|_| ())?;
+        db.ensure_indexes().await.map_err(|_| ())?;
+        Ok(ConnectedCore {
+            users: Arc::new(MongoUserStore::new(db.clone())),
+            chat: Arc::new(MongoChatStore::new(db.clone())),
+            db,
+        })
+    })
+}
+
+fn default_verifier(config: &CoreConfig) -> Arc<dyn IdTokenVerifier> {
+    Arc::new(GoogleVerifier::with_google_certs(config.project_id.clone()))
+}
+
+/// Builds the two inner routers for one configuration phase: `users`
+/// and `chat` are the stores in force (failing ones while the database
+/// connection is pending, the real ones after). `db` fills the auth
+/// state's client slot, which the handlers never query directly.
+fn build_routers(
+    config: &CoreConfig,
+    db: Db,
+    users: Arc<dyn UserStore>,
+    chat: Arc<dyn ChatStore>,
+    verifier: Arc<dyn IdTokenVerifier>,
+) -> (Router, Router) {
+    let auth = auth_router(AuthState::new(
+        db,
+        users,
+        RedisClient::new(config.redis.clone()),
+        config.jwt_secret.clone(),
+        config.service_key.clone(),
+        verifier,
+        config.project_id.clone(),
+    ));
+    let chat = chat_router(ChatState {
+        store: chat,
+        service_key: config.service_key.clone(),
+    });
+    (auth, chat)
+}
+
+fn failing_stores() -> (Arc<dyn UserStore>, Arc<dyn ChatStore>) {
+    let users = InMemoryUserStore::new();
+    users.set_fail(true);
+    let chat = FakeChatStore::new();
+    chat.set_fail(true);
+    (Arc::new(users), Arc::new(chat))
+}
+
+/// A parse-only handle for the auth state's unused client slot while
+/// the real connection is pending (the same lazy handle the auth
+/// tests build). Connecting is lazy in the driver, so this never
+/// waits on the network.
+async fn placeholder_db() -> Result<Db, ()> {
+    Db::connect(
+        &Secret::new("mongodb://127.0.0.1:1/nexus-core-placeholder"),
+        false,
+    )
+    .await
+    .map_err(|_| ())
+}
+
+/// The in-app core handle. Clone it freely: clones share one pair of
+/// listener slots, so configuring any clone reconfigures every clone.
+#[derive(Clone)]
+pub struct CoreHandle {
+    inner: Arc<Inner>,
+}
+
+impl CoreHandle {
+    /// An unconfigured core: `GET /api` answers on both services and
+    /// everything else is refused until `apply_config` installs a
+    /// project folder's configuration.
+    pub fn new() -> Self {
+        Self::from_parts(
+            Arc::new(default_connector),
+            Arc::new(default_verifier),
+            CONNECT_RETRY,
+            BIND_RETRY,
+        )
+    }
+
+    fn from_parts(
+        connector: Connector,
+        verifier_factory: VerifierFactory,
+        connect_retry: Duration,
+        bind_retry: Duration,
+    ) -> Self {
+        let slots = Arc::new(Mutex::new(Slots {
+            generation: 0,
+            configured: false,
+            auth: None,
+            chat: None,
+        }));
+        let auth_outer = Router::new()
+            .fallback(auth_dispatch)
+            .with_state(slots.clone());
+        let chat_outer = Router::new()
+            .fallback(chat_dispatch)
+            .with_state(slots.clone());
+        Self {
+            inner: Arc::new(Inner {
+                slots,
+                auth_outer,
+                chat_outer,
+                auth_state: Mutex::new(CoreState::Starting),
+                chat_state: Mutex::new(CoreState::Starting),
+                servers: Mutex::new(None),
+                stop: AtomicBool::new(false),
+                connector,
+                verifier_factory,
+                connect_retry,
+                bind_retry,
+            }),
+        }
+    }
+
+    /// Test-only construction with injected connector/verifier seams
+    /// and shortened retries. Crate-private: not a production bypass.
+    #[cfg(test)]
+    fn with_seams(
+        connector: Connector,
+        verifier_factory: VerifierFactory,
+        connect_retry: Duration,
+        bind_retry: Duration,
+    ) -> Self {
+        Self::from_parts(connector, verifier_factory, connect_retry, bind_retry)
+    }
+
+    fn lock_slots(&self) -> std::sync::MutexGuard<'_, Slots> {
+        self.inner
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether a folder's configuration is currently installed.
+    pub fn is_configured(&self) -> bool {
+        self.lock_slots().configured
+    }
+
+    pub fn auth_state(&self) -> CoreState {
+        *self
+            .inner
+            .auth_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn chat_state(&self) -> CoreState {
+        *self
+            .inner
+            .chat_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn set_auth_state(&self, state: CoreState) {
+        *self
+            .inner
+            .auth_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
+    }
+
+    fn set_chat_state(&self, state: CoreState) {
+        *self
+            .inner
+            .chat_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
+    }
+
+    fn install_if_current(
+        &self,
+        generation: u64,
+        auth: Option<Router>,
+        chat: Option<Router>,
+        configured: bool,
+    ) -> bool {
+        let mut slots = self.lock_slots();
+        if slots.generation != generation {
+            return false;
+        }
+        slots.auth = auth;
+        slots.chat = chat;
+        slots.configured = configured;
+        true
+    }
+
+    fn generation(&self) -> u64 {
+        self.lock_slots().generation
+    }
+
+    fn superseded(&self, generation: u64) -> bool {
+        self.inner.stop.load(Ordering::SeqCst) || self.generation() != generation
+    }
+
+    /// Sleeps `total` in slices, reporting whether the wait was cut
+    /// short by a stop or a newer generation. Exit and folder changes
+    /// therefore never wait out a full retry interval.
+    async fn sleep_sliced(&self, generation: Option<u64>, total: Duration) -> bool {
+        let steps = total.as_millis().div_ceil(100).max(1) as usize;
+        for _ in 0..steps {
+            let cut = match generation {
+                Some(g) => self.superseded(g),
+                None => self.inner.stop.load(Ordering::SeqCst),
+            };
+            if cut {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        match generation {
+            Some(g) => self.superseded(g),
+            None => self.inner.stop.load(Ordering::SeqCst),
+        }
+    }
+
+    /// Installs `config` as the current generation: degraded inner
+    /// routers at once (keyed routes fail fast until MongoDB answers),
+    /// then a background loop that retries the connection and swaps in
+    /// the real stores. Applying supersedes any pending init.
+    pub async fn apply_config(&self, config: CoreConfig) {
+        let generation = {
+            let mut slots = self.lock_slots();
+            slots.generation += 1;
+            slots.generation
+        };
+        let verifier = (self.inner.verifier_factory)(&config);
+        let db = match placeholder_db().await {
+            Ok(db) => db,
+            Err(()) => {
+                self.clear();
+                return;
+            }
+        };
+        let (users, chat) = failing_stores();
+        let (auth, chat_routers) = build_routers(&config, db, users, chat, verifier.clone());
+        if !self.install_if_current(generation, Some(auth), Some(chat_routers), true) {
+            return;
+        }
+        let handle = self.clone();
+        tokio::spawn(async move {
+            handle.init_loop(generation, config, verifier).await;
+        });
+    }
+
+    /// Returns to the unconfigured state and supersedes any pending
+    /// init: the previous folder's credentials and database become
+    /// unavailable at once, and a late connection result is discarded.
+    pub fn clear(&self) {
+        let mut slots = self.lock_slots();
+        slots.generation += 1;
+        slots.auth = None;
+        slots.chat = None;
+        slots.configured = false;
+    }
+
+    /// Stops the bind-retry and init loops (called on exit). Bound
+    /// servers are taken down by `shutdown_servers_bounded`.
+    pub fn stop(&self) {
+        self.inner.stop.store(true, Ordering::SeqCst);
+        let mut slots = self.lock_slots();
+        slots.generation += 1;
+    }
+
+    async fn init_loop(
+        &self,
+        generation: u64,
+        config: CoreConfig,
+        verifier: Arc<dyn IdTokenVerifier>,
+    ) {
+        loop {
+            if self.superseded(generation) {
+                return;
+            }
+            match (self.inner.connector)(&config).await {
+                Ok(connected) => {
+                    if self.superseded(generation) {
+                        return;
+                    }
+                    let (auth, chat) = build_routers(
+                        &config,
+                        connected.db,
+                        connected.users,
+                        connected.chat,
+                        verifier,
+                    );
+                    let _ = self.install_if_current(generation, Some(auth), Some(chat), true);
+                    return;
+                }
+                Err(()) => {
+                    if self
+                        .sleep_sliced(Some(generation), self.inner.connect_retry)
+                        .await
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Binds auth on `auth_port` and chat on `chat_port` — per port
+    /// both loopbacks or neither, and across the pair all or nothing:
+    /// if the chat bind fails the auth listeners shut down before the
+    /// retry. Runs until both bind (the servers are then held in the
+    /// handle) or until `stop`. A port held by anything is recorded
+    /// per port, refined by one bounded docker check per cycle.
+    pub async fn run_bind_loop(
+        self,
+        auth_port: u16,
+        chat_port: u16,
+        checker: Arc<dyn PortHolderChecker>,
+    ) {
+        while !self.inner.stop.load(Ordering::SeqCst) {
+            match crate::server::serve_router(self.inner.auth_outer.clone(), auth_port).await {
+                Ok(auth_server) => {
+                    self.set_auth_state(CoreState::Listening);
+                    match crate::server::serve_router(self.inner.chat_outer.clone(), chat_port)
+                        .await
+                    {
+                        Ok(chat_server) => {
+                            self.set_chat_state(CoreState::Listening);
+                            *self
+                                .inner
+                                .servers
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                Some((auth_server, chat_server));
+                            return;
+                        }
+                        Err(error) => {
+                            auth_server.shutdown().await;
+                            self.set_auth_state(CoreState::Starting);
+                            if error.kind() == std::io::ErrorKind::AddrInUse {
+                                let by_docker =
+                                    checker.docker_holds(Kind::Chat.service(), chat_port).await;
+                                self.set_chat_state(CoreState::PortBusy { by_docker });
+                            } else {
+                                self.set_chat_state(CoreState::Failed);
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    if error.kind() == std::io::ErrorKind::AddrInUse {
+                        let by_docker = checker.docker_holds(Kind::Auth.service(), auth_port).await;
+                        self.set_auth_state(CoreState::PortBusy { by_docker });
+                        if !matches!(self.chat_state(), CoreState::PortBusy { .. }) {
+                            self.set_chat_state(CoreState::Starting);
+                        }
+                    } else {
+                        self.set_auth_state(CoreState::Failed);
+                    }
+                }
+            }
+            if self.sleep_sliced(None, self.inner.bind_retry).await {
+                return;
+            }
+        }
+    }
+
+    /// Takes the bound servers (if any) down, bounded: a dying
+    /// connection must not keep the process alive past exit.
+    pub async fn shutdown_servers_bounded(&self, bound: Duration) {
+        let servers = self
+            .inner
+            .servers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some((auth, chat)) = servers {
+            let _ = tokio::time::timeout(bound, async move {
+                auth.shutdown().await;
+                chat.shutdown().await;
+            })
+            .await;
+        }
+    }
+}
+
+impl Default for CoreHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A `RedisTarget` on loopback for tests and the placeholder handle:
+/// the password is whatever the configuration carried.
+#[cfg(test)]
+fn loopback_redis(port: u16) -> RedisTarget {
+    RedisTarget {
+        host: "127.0.0.1".to_string(),
+        port,
+        password: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::chat::FakeChatStore;
+    use crate::core::conversations::ConversationRecord;
+    use crate::core::firebase::{VerifiedToken, VerifyError};
+    use axum::body::{Body, to_bytes};
+    use std::collections::VecDeque;
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::time::SystemTime;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // ---- seams -----------------------------------------------------------
+
+    struct StubVerifier {
+        valid_token: String,
+    }
+
+    impl IdTokenVerifier for StubVerifier {
+        fn verify<'a>(
+            &'a self,
+            id_token: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<VerifiedToken, VerifyError>> + Send + 'a>> {
+            let valid = self.valid_token.clone();
+            let token = id_token.to_string();
+            Box::pin(async move {
+                if token == valid {
+                    Ok(VerifiedToken {
+                        uid: "uid-1".to_string(),
+                        email: Some("ada@example.com".to_string()),
+                        name: Some("Ada".to_string()),
+                        picture: Some(String::new()),
+                    })
+                } else {
+                    Err(VerifyError::Rejected)
+                }
+            })
+        }
+    }
+
+    enum Step {
+        Fail,
+        Gated(Arc<tokio::sync::Notify>, ConnectedCore),
+        Ready(ConnectedCore),
+    }
+
+    struct Script {
+        steps: Mutex<VecDeque<Step>>,
+        calls: AtomicUsize,
+    }
+
+    impl Script {
+        fn new(steps: Vec<Step>) -> Arc<Self> {
+            Arc::new(Self {
+                steps: Mutex::new(steps.into()),
+                calls: AtomicUsize::new(0),
+            })
+        }
+
+        fn connector(self: &Arc<Self>) -> Connector {
+            let script = self.clone();
+            Arc::new(move |_config: &CoreConfig| {
+                let script = script.clone();
+                Box::pin(async move {
+                    script.calls.fetch_add(1, AtomicOrdering::SeqCst);
+                    let step = script
+                        .steps
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or(Step::Fail);
+                    match step {
+                        Step::Fail => Err(()),
+                        Step::Ready(core) => Ok(core),
+                        Step::Gated(gate, core) => {
+                            gate.notified().await;
+                            Ok(core)
+                        }
+                    }
+                })
+            })
+        }
+    }
+
+    async fn lazy_db() -> Db {
+        Db::connect(&Secret::new("mongodb://127.0.0.1:27017/test"), false)
+            .await
+            .expect("lazy db handle")
+    }
+
+    async fn working_core(title: &str) -> ConnectedCore {
+        let chat = Arc::new(FakeChatStore::new());
+        let now = SystemTime::now();
+        chat.insert_conversation(ConversationRecord {
+            id: "aaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            user_id: "uid-1".to_string(),
+            title: title.to_string(),
+            created_at: now,
+            updated_at: now,
+            version: 0,
+        });
+        ConnectedCore {
+            db: lazy_db().await,
+            users: Arc::new(InMemoryUserStore::new()),
+            chat,
+        }
+    }
+
+    fn verifier_factory() -> VerifierFactory {
+        Arc::new(|_config: &CoreConfig| {
+            Arc::new(StubVerifier {
+                valid_token: "valid-token".to_string(),
+            }) as Arc<dyn IdTokenVerifier>
+        })
+    }
+
+    fn test_config(redis_port: u16, service_key: &str) -> CoreConfig {
+        CoreConfig {
+            mongo_uri: Secret::new("mongodb://127.0.0.1:1/nexus-test-db"),
+            jwt_secret: Secret::new("jwt-test-secret"),
+            redis: loopback_redis(redis_port),
+            service_key: Secret::new(service_key),
+            project_id: "proj-test".to_string(),
+        }
+    }
+
+    // A stub RESP Redis (the pattern tests/auth.rs uses) so a recovered
+    // sign-in can complete its session create for real.
+    async fn start_stub_redis() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        match stream.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                // One command per read in these tests (the
+                                // client sends one command and waits).
+                                let text = String::from_utf8_lossy(&buf).into_owned();
+                                let reply = resp_reply(&text);
+                                if stream.write_all(reply.as_bytes()).await.is_err() {
+                                    break;
+                                }
+                                buf.clear();
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    fn resp_reply(command: &str) -> String {
+        let upper = command.to_ascii_uppercase();
+        if upper.contains("AUTH") || upper.contains("PING") || upper.contains("SET") {
+            "+OK\r\n".to_string()
+        } else if upper.contains("DEL") {
+            ":1\r\n".to_string()
+        } else if upper.contains("GET") {
+            // A miss is fine here: sign-in only SETs.
+            "$-1\r\n".to_string()
+        } else {
+            "-ERR unknown\r\n".to_string()
+        }
+    }
+
+    // ---- router calls -----------------------------------------------------
+
+    fn request(method: Method, path: &str, headers: &[(&str, &str)], body: &str) -> Request<Body> {
+        let mut builder = axum::http::Request::builder().method(method).uri(path);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        if !body.is_empty() {
+            builder = builder.header(axum::http::header::CONTENT_LENGTH, body.len());
+        }
+        builder.body(Body::from(body.to_string())).unwrap()
+    }
+
+    async fn call(router: &Router, request: Request<Body>) -> (StatusCode, String) {
+        let mut router = router.clone();
+        let response = router.call(request).await.expect("infallible");
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    async fn auth_call(handle: &CoreHandle, request: Request<Body>) -> (StatusCode, String) {
+        call(&handle.inner.auth_outer, request).await
+    }
+
+    async fn chat_call(handle: &CoreHandle, request: Request<Body>) -> (StatusCode, String) {
+        call(&handle.inner.chat_outer, request).await
+    }
+
+    const KEYED: [(&str, &str); 2] = [
+        ("x-nexus-service-key", "key-test"),
+        ("content-type", "application/json"),
+    ];
+
+    async fn until_chat_contains(handle: &CoreHandle, needle: &str, key: &str) {
+        let headers = [
+            ("x-nexus-service-key", key),
+            ("x-user-id", "uid-1"),
+            ("content-type", "application/json"),
+        ];
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let (status, body) =
+                chat_call(handle, request(Method::GET, "/conversations", &headers, "")).await;
+            if status == StatusCode::OK && body.contains(needle) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "chat never contained {needle:?} (last {status} {body})"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    // ---- pending init, recovery, folder switch ------------------------------
+
+    #[tokio::test]
+    async fn pending_init_degrades_without_hiding_health_key_order_or_secrets() {
+        let redis_port = start_stub_redis().await;
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let script = Script::new(vec![Step::Gated(
+            gate.clone(),
+            working_core("Recovered chat").await,
+        )]);
+        let handle = CoreHandle::with_seams(
+            script.connector(),
+            verifier_factory(),
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+        );
+        handle
+            .apply_config(test_config(redis_port, "key-test"))
+            .await;
+        assert!(handle.is_configured());
+
+        // Health answers while the database is still connecting.
+        let (status, body) = auth_call(&handle, request(Method::GET, "/api", &[], "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Hello from Auth"), "{body}");
+        let (status, body) = chat_call(&handle, request(Method::GET, "/api", &[], "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Hello from Chat"), "{body}");
+
+        // The key check runs before the body is read, even in an outage:
+        // a malformed body with no key is a 403, never a 400.
+        let (status, body) = auth_call(
+            &handle,
+            request(Method::POST, "/google", &[], "not json at all"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("FORBIDDEN"), "{body}");
+        let (status, body) = chat_call(
+            &handle,
+            request(Method::POST, "/conversations", &[], "not json"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+        // A valid token reaches the (absent) database: sign-in's 503.
+        let (status, body) = auth_call(
+            &handle,
+            request(
+                Method::POST,
+                "/google",
+                &KEYED,
+                "{\"idToken\":\"valid-token\"}",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(body.contains("Account database unavailable"), "{body}");
+        assert!(!body.contains("mongodb"), "no URI disclosure: {body}");
+        assert!(!body.contains("127.0.0.1:1"), "no URI disclosure: {body}");
+
+        // A malformed token is still the verifier's 401.
+        let (status, body) = auth_call(
+            &handle,
+            request(Method::POST, "/google", &KEYED, "{\"idToken\":\"garbage\"}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert!(body.contains("Invalid or expired token"), "{body}");
+
+        // Keyed chat fails fast with the 500, in well under a few seconds.
+        let started = std::time::Instant::now();
+        let (status, body) = chat_call(
+            &handle,
+            request(
+                Method::GET,
+                "/conversations",
+                &[("x-nexus-service-key", "key-test"), ("x-user-id", "uid-1")],
+                "",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert!(!body.contains("mongodb"), "no URI disclosure: {body}");
+
+        // Recovery: releasing the gated connection installs real stores.
+        // (`notify_one` stores a permit, so releasing before the init
+        // task's first poll cannot lose the wakeup.)
+        gate.notify_one();
+        until_chat_contains(&handle, "Recovered chat", "key-test").await;
+        let (status, body) = auth_call(
+            &handle,
+            request(
+                Method::POST,
+                "/google",
+                &KEYED,
+                "{\"idToken\":\"valid-token\"}",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("\"user\""), "{body}");
+        handle.stop();
+    }
+
+    #[tokio::test]
+    async fn failed_connect_retries_until_the_database_answers() {
+        let redis_port = start_stub_redis().await;
+        let script = Script::new(vec![
+            Step::Fail,
+            Step::Fail,
+            Step::Ready(working_core("After retries").await),
+        ]);
+        let handle = CoreHandle::with_seams(
+            script.connector(),
+            verifier_factory(),
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+        );
+        handle
+            .apply_config(test_config(redis_port, "key-test"))
+            .await;
+        until_chat_contains(&handle, "After retries", "key-test").await;
+        assert_eq!(script.calls.load(AtomicOrdering::SeqCst), 3);
+        handle.stop();
+    }
+
+    #[tokio::test]
+    async fn folder_switch_during_delayed_init_discards_the_late_result() {
+        let redis_port = start_stub_redis().await;
+        let gate_a = Arc::new(tokio::sync::Notify::new());
+        let core_a = working_core("A-stale").await;
+        let core_b = working_core("B-current").await;
+        // Keyed by configuration, not call order: the two init tasks race
+        // freely, but folder A's connection always waits at the gate and
+        // folder B's always answers at once.
+        let connector: Connector = {
+            let gate_a = gate_a.clone();
+            Arc::new(move |config: &CoreConfig| {
+                let gate_a = gate_a.clone();
+                let core_a = core_a.clone();
+                let core_b = core_b.clone();
+                let gated = config.service_key.as_str() == "key-a";
+                Box::pin(async move {
+                    if gated {
+                        gate_a.notified().await;
+                        Ok(core_a)
+                    } else {
+                        Ok(core_b)
+                    }
+                })
+            })
+        };
+        let handle = CoreHandle::with_seams(
+            connector,
+            verifier_factory(),
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+        );
+        // Folder A: init blocked at the gate.
+        handle.apply_config(test_config(redis_port, "key-a")).await;
+        // Folder B takes over and connects at once.
+        handle.apply_config(test_config(redis_port, "key-b")).await;
+        until_chat_contains(&handle, "B-current", "key-b").await;
+
+        // A's late connection completes now — and must be discarded.
+        gate_a.notify_one();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let headers = [("x-nexus-service-key", "key-b"), ("x-user-id", "uid-1")];
+        let (status, body) = chat_call(
+            &handle,
+            request(Method::GET, "/conversations", &headers, ""),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("B-current"), "{body}");
+        assert!(!body.contains("A-stale"), "late result installed: {body}");
+        handle.stop();
+    }
+
+    #[tokio::test]
+    async fn clear_during_pending_init_leaves_no_old_database() {
+        let redis_port = start_stub_redis().await;
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let script = Script::new(vec![Step::Gated(
+            gate.clone(),
+            working_core("Should never serve").await,
+        )]);
+        let handle = CoreHandle::with_seams(
+            script.connector(),
+            verifier_factory(),
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+        );
+        handle
+            .apply_config(test_config(redis_port, "key-test"))
+            .await;
+        assert!(handle.is_configured());
+        handle.clear();
+        assert!(!handle.is_configured());
+        gate.notify_one();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Unconfigured again: keyed routes refused, /api still answers.
+        let (status, _) = chat_call(
+            &handle,
+            request(
+                Method::GET,
+                "/conversations",
+                &[("x-nexus-service-key", "key-test"), ("x-user-id", "uid-1")],
+                "",
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, body) = auth_call(&handle, request(Method::GET, "/api", &[], "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Hello from Auth"), "{body}");
+        handle.stop();
+    }
+
+    // ---- bind loop -----------------------------------------------------------
+
+    struct FakeChecker {
+        auth: bool,
+        chat: bool,
+    }
+
+    impl PortHolderChecker for FakeChecker {
+        fn docker_holds<'a>(
+            &'a self,
+            service: &'a str,
+            _port: u16,
+        ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+            let held = match service {
+                "auth" => self.auth,
+                _ => self.chat,
+            };
+            Box::pin(async move { held })
+        }
+    }
+
+    fn spare_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    async fn tcp_get(port: u16, path: &str) -> Option<(u16, String)> {
+        let mut stream = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::net::TcpStream::connect(("127.0.0.1", port)),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let request =
+            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.ok()?;
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 2048];
+        loop {
+            match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(n)) => raw.extend_from_slice(&buf[..n]),
+            }
+        }
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let status: u16 = text.split_whitespace().nth(1)?.parse().ok()?;
+        let body = text
+            .split_once("\r\n\r\n")
+            .map(|(_, rest)| rest.to_string())
+            .unwrap_or_default();
+        Some((status, body))
+    }
+
+    async fn until<F: FnMut() -> bool>(what: &str, mut probe: F) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !probe() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_busy_chat_port_releases_auth_then_both_recover() {
+        let auth_port = spare_port();
+        let chat_port = spare_port();
+        // Another program holds only chat's IPv4 loopback.
+        let occupier = std::net::TcpListener::bind(("127.0.0.1", chat_port)).unwrap();
+
+        let never = Script::new(vec![]);
+        let handle = CoreHandle::with_seams(
+            never.connector(),
+            verifier_factory(),
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+        );
+        let loop_handle = handle.clone();
+        let bind = tokio::spawn(async move {
+            loop_handle
+                .run_bind_loop(
+                    auth_port,
+                    chat_port,
+                    Arc::new(FakeChecker {
+                        auth: false,
+                        chat: true,
+                    }),
+                )
+                .await;
+        });
+
+        until("chat busy by docker", || {
+            handle.chat_state() == CoreState::PortBusy { by_docker: true }
+        })
+        .await;
+        // Both-or-neither across the pair: auth was bound, then released,
+        // so nothing answers on the auth port either.
+        assert!(
+            tcp_get(auth_port, "/api").await.is_none(),
+            "auth must not serve while chat is busy"
+        );
+
+        drop(occupier);
+        until("both listening", || {
+            handle.auth_state() == CoreState::Listening
+                && handle.chat_state() == CoreState::Listening
+        })
+        .await;
+        let (status, body) = tcp_get(auth_port, "/api").await.expect("auth answers");
+        assert_eq!(status, 200);
+        assert!(body.contains("Hello from Auth"), "{body}");
+        let (status, body) = tcp_get(chat_port, "/api").await.expect("chat answers");
+        assert_eq!(status, 200);
+        assert!(body.contains("Hello from Chat"), "{body}");
+
+        // Bounded shutdown releases both ports.
+        handle.stop();
+        let _ = tokio::time::timeout(Duration::from_secs(5), bind).await;
+        handle
+            .shutdown_servers_bounded(Duration::from_secs(3))
+            .await;
+        assert!(tcp_get(auth_port, "/api").await.is_none());
+        assert!(tcp_get(chat_port, "/api").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn stop_cuts_a_long_bind_retry_short() {
+        let auth_port = spare_port();
+        let occupier = std::net::TcpListener::bind(("127.0.0.1", auth_port)).unwrap();
+        let never = Script::new(vec![]);
+        let handle = CoreHandle::with_seams(
+            never.connector(),
+            verifier_factory(),
+            Duration::from_millis(50),
+            Duration::from_secs(30),
+        );
+        let loop_handle = handle.clone();
+        let bind = tokio::spawn(async move {
+            loop_handle
+                .run_bind_loop(
+                    auth_port,
+                    spare_port(),
+                    Arc::new(FakeChecker {
+                        auth: false,
+                        chat: false,
+                    }),
+                )
+                .await;
+        });
+        until("auth busy by another program", || {
+            handle.auth_state() == CoreState::PortBusy { by_docker: false }
+        })
+        .await;
+        let started = std::time::Instant::now();
+        handle.stop();
+        let joined = tokio::time::timeout(Duration::from_secs(3), bind).await;
+        assert!(joined.is_ok(), "bind loop did not stop promptly");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "took {:?}",
+            started.elapsed()
+        );
+        drop(occupier);
+    }
+
+    #[test]
+    fn state_details_name_the_service_and_port() {
+        assert_eq!(
+            CoreState::PortBusy { by_docker: true }.unavailable_detail("auth", 8001),
+            Some(
+                "The old Docker auth service is still running on port 8001. \
+                 Click Start services to replace it."
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            CoreState::PortBusy { by_docker: false }.unavailable_detail("chat", 8002),
+            Some("Another program is using port 8002.".to_string())
+        );
+        assert_eq!(
+            CoreState::Starting.unavailable_detail("auth", 8001),
+            Some("The auth service is starting.".to_string())
+        );
+        assert_eq!(
+            CoreState::Failed.unavailable_detail("chat", 8002),
+            Some("The chat service could not start.".to_string())
+        );
+        assert_eq!(CoreState::Listening.unavailable_detail("auth", 8001), None);
+        let _ = std::io::stdout().flush();
+    }
+}

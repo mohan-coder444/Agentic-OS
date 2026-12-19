@@ -438,23 +438,64 @@ async function saveRecord(page, slug, status) {
   }
 }
 
+// Read-only, sanitized snapshot of what the page shows when an outcome never
+// renders: booleans, fixed attribute values and the pathname only. Never text
+// content, tokens, cookies or request bodies.
+async function describePageState(page) {
+  return page
+    .evaluate(() => {
+      const outcome = document.querySelector('[data-testid="attendance-outcome"]');
+      const text = document.body ? document.body.innerText : "";
+      return {
+        path: location.pathname || "/",
+        outcome: !!outcome,
+        run: outcome ? outcome.getAttribute("data-run") || "-" : "-",
+        pending: outcome ? outcome.getAttribute("data-pending") || "-" : "-",
+        ok: outcome ? outcome.getAttribute("data-ok") || "-" : "-",
+        workspace: !!document.querySelector('[data-testid="attendance-workspace"]'),
+        entry: !!document.querySelector('[data-testid="attendance-entry"]'),
+        gate: text.includes("Services are not running"),
+        signIn: text.includes("Welcome back"),
+      };
+    })
+    .catch(() => null);
+}
+
 async function submitBrief(page, brief) {
   const previous = await readOutcome(page);
   await page.getByTestId("attendance-brief").fill(brief);
   await page.getByTestId("attendance-submit").click();
   const previousRun = previous?.run || "";
-  await page.waitForFunction(
-    (run) => {
-      const root = document.querySelector('[data-testid="attendance-outcome"]');
-      return (
-        root &&
-        root.getAttribute("data-pending") === "false" &&
-        (root.getAttribute("data-run") || "") !== run
+  try {
+    await page.waitForFunction(
+      (run) => {
+        const root = document.querySelector('[data-testid="attendance-outcome"]');
+        return (
+          root &&
+          root.getAttribute("data-pending") === "false" &&
+          (root.getAttribute("data-run") || "") !== run
+        );
+      },
+      previousRun,
+      { timeout: VERIFICATION_TIMEOUT_MS + 60000 },
+    );
+  } catch (error) {
+    const timedOut =
+      error?.name === "TimeoutError" || /timeout/i.test(String(error?.message || ""));
+    if (timedOut) {
+      const state = await describePageState(page);
+      note(
+        state
+          ? `Flow B timeout: previousRun=${previousRun || "-"} outcome=${state.outcome} ` +
+              `run=${state.run} pending=${state.pending} ok=${state.ok} ` +
+              `workspace=${state.workspace} entry=${state.entry} ` +
+              `servicesGate=${state.gate} signIn=${state.signIn} path=${state.path}`
+          : "Flow B timeout: page state unavailable",
       );
-    },
-    previousRun,
-    { timeout: VERIFICATION_TIMEOUT_MS + 60000 },
-  );
+      await screenshot(page, "flow-b-timeout.png");
+    }
+    throw error;
+  }
   return readOutcome(page);
 }
 

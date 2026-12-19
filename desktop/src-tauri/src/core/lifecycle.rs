@@ -22,7 +22,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -211,12 +211,35 @@ struct Slots {
     chat: Option<Router>,
 }
 
+/// All forwarding-authority state under one lock, so every
+/// transition is a single consistent step: the retirement owner
+/// (`Some` = retiring, legacy grants suspended), the observation
+/// epoch (bumped by every acquire, release and stop, invalidating
+/// observations captured before it), the permanent stop revocation,
+/// and each port's published state with the epoch its bind cycle
+/// captured. There is no gap in which the owner slot is free while
+/// stale epoch/retiring data still looks current, and no separate
+/// flag a finishing drop could overwrite after a reacquisition.
+struct Forwarding {
+    owner: Option<u64>,
+    next_token: u64,
+    epoch: u64,
+    revoked: bool,
+    auth: (CoreState, u64),
+    chat: (CoreState, u64),
+}
+
+fn lock_forwarding(inner: &Inner) -> std::sync::MutexGuard<'_, Forwarding> {
+    inner
+        .forwarding
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 struct Inner {
     slots: Arc<Mutex<Slots>>,
     auth_outer: Router,
     chat_outer: Router,
-    auth_state: Mutex<CoreState>,
-    chat_state: Mutex<CoreState>,
     servers: Mutex<Option<(Server, Server)>>,
     stop: AtomicBool,
     connector: Connector,
@@ -226,33 +249,25 @@ struct Inner {
     init_cancel: Mutex<Option<InitCancel>>,
     init_task: Mutex<Option<tokio::task::AbortHandle>>,
     ownership: Mutex<Option<Arc<dyn OwnershipSink>>>,
-    /// Legacy forwarding grants are suspended while Start services
-    /// retires the old containers (own listeners keep forwarding).
-    retiring: AtomicBool,
-    /// After stop, no state publication may reauthorize anything.
-    revoked: AtomicBool,
-    /// Observation generation for docker-confirmed legacy grants:
-    /// captured before a bind/check cycle and bumped by every
-    /// retirement transition, so a result observed before or during
-    /// retirement can never (re)grant legacy forwarding afterwards.
-    obs_generation: AtomicU64,
-    auth_obs: Mutex<u64>,
-    chat_obs: Mutex<u64>,
+    forwarding: Mutex<Forwarding>,
     /// Serializes effective-decision computation + sink delivery, so a
     /// delayed stale callback can never undo a revocation.
     deliver: Mutex<()>,
-    retirement_owner: Mutex<Option<u64>>,
-    retirement_next: AtomicU64,
+    /// Test-only handoff seam: invoked during guard drop at the point
+    /// the old owner has been made available, so a test can force a
+    /// back-to-back reacquisition into exactly that interval.
+    #[cfg(test)]
+    retirement_handoff_seam: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// Computes and delivers the effective forwarding ownership under
-/// the delivery lock: the decision reads the latest flags/states/
-/// observations, and deliveries are serialized, so a delayed stale
+/// the delivery lock: the decision reads one coherent forwarding
+/// snapshot, and deliveries are serialized, so a delayed stale
 /// callback can never undo a stop/retirement revocation. Legacy
-/// (docker-confirmed) grants additionally require a current
-/// observation generation — one issued by a cycle that started
-/// before or during retirement is stale the moment either
-/// transition bumps the generation.
+/// (docker-confirmed) grants additionally require no retirement
+/// owner and a current observation epoch — one issued by a cycle
+/// that started before or during retirement is stale the moment
+/// either transition bumps the epoch.
 fn notify_ownership_inner(inner: &Inner) {
     let _deliver = inner
         .deliver
@@ -266,37 +281,23 @@ fn notify_ownership_inner(inner: &Inner) {
     let Some(sink) = sink else {
         return;
     };
-    if inner.revoked.load(Ordering::SeqCst) {
-        sink.set_core_ownership(false, false);
-        return;
-    }
-    let retiring = inner.retiring.load(Ordering::SeqCst);
-    let current_obs = inner.obs_generation.load(Ordering::SeqCst);
-    let effective = |state: CoreState, obs: u64| match state {
-        CoreState::Listening => true,
-        CoreState::PortBusy { by_docker: true } => !retiring && obs == current_obs,
-        _ => false,
+    // One coherent snapshot: owner, epoch, revoked and both ports'
+    // state+observation are read together under the forwarding lock,
+    // which is released before the sink is called.
+    let (auth_allowed, chat_allowed) = {
+        let fwd = lock_forwarding(inner);
+        if fwd.revoked {
+            (false, false)
+        } else {
+            let effective = |(state, obs): (CoreState, u64)| match state {
+                CoreState::Listening => true,
+                CoreState::PortBusy { by_docker: true } => fwd.owner.is_none() && obs == fwd.epoch,
+                _ => false,
+            };
+            (effective(fwd.auth), effective(fwd.chat))
+        }
     };
-    let auth_obs = *inner
-        .auth_obs
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let chat_obs = *inner
-        .chat_obs
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let auth_state = *inner
-        .auth_state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let chat_state = *inner
-        .chat_state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    sink.set_core_ownership(
-        effective(auth_state, auth_obs),
-        effective(chat_state, chat_obs),
-    );
+    sink.set_core_ownership(auth_allowed, chat_allowed);
 }
 
 /// Single-flight retirement ownership for Start services. Dropping
@@ -311,22 +312,32 @@ pub struct RetirementGuard {
 
 impl Drop for RetirementGuard {
     fn drop(&mut self) {
+        // Owner release and epoch bump are one lock-protected
+        // transition: once the lock is dropped the state is already
+        // consistent, so a back-to-back reacquisition can never be
+        // overwritten by this drop (and no stale observation from
+        // before the bump can grant afterwards).
         let released = {
-            let mut owner = self
-                .inner
-                .retirement_owner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if *owner == Some(self.token) {
-                *owner = None;
+            let mut fwd = lock_forwarding(&self.inner);
+            if fwd.owner == Some(self.token) {
+                fwd.owner = None;
+                fwd.epoch = fwd.epoch.wrapping_add(1);
                 true
             } else {
                 false
             }
         };
         if released {
-            self.inner.retiring.store(false, Ordering::SeqCst);
-            self.inner.obs_generation.fetch_add(1, Ordering::SeqCst);
+            #[cfg(test)]
+            if let Some(seam) = self
+                .inner
+                .retirement_handoff_seam
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+            {
+                seam();
+            }
             notify_ownership_inner(&self.inner);
         }
     }
@@ -485,8 +496,6 @@ impl CoreHandle {
                 slots,
                 auth_outer,
                 chat_outer,
-                auth_state: Mutex::new(CoreState::Starting),
-                chat_state: Mutex::new(CoreState::Starting),
                 servers: Mutex::new(None),
                 stop: AtomicBool::new(false),
                 connector,
@@ -496,14 +505,17 @@ impl CoreHandle {
                 init_cancel: Mutex::new(None),
                 init_task: Mutex::new(None),
                 ownership: Mutex::new(None),
-                retiring: AtomicBool::new(false),
-                revoked: AtomicBool::new(false),
-                obs_generation: AtomicU64::new(0),
-                auth_obs: Mutex::new(0),
-                chat_obs: Mutex::new(0),
+                forwarding: Mutex::new(Forwarding {
+                    owner: None,
+                    next_token: 1,
+                    epoch: 0,
+                    revoked: false,
+                    auth: (CoreState::Starting, 0),
+                    chat: (CoreState::Starting, 0),
+                }),
                 deliver: Mutex::new(()),
-                retirement_owner: Mutex::new(None),
-                retirement_next: AtomicU64::new(1),
+                #[cfg(test)]
+                retirement_handoff_seam: Mutex::new(None),
             }),
         }
     }
@@ -533,52 +545,29 @@ impl CoreHandle {
     }
 
     pub fn auth_state(&self) -> CoreState {
-        *self
-            .inner
-            .auth_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock_forwarding(&self.inner).auth.0
     }
 
     pub fn chat_state(&self) -> CoreState {
-        *self
-            .inner
-            .chat_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock_forwarding(&self.inner).chat.0
     }
 
-    /// The current legacy-observation generation (bind cycles capture
-    /// it before attempting binds/checks; retirement transitions bump
-    /// it, invalidating in-flight observations).
+    /// The current legacy-observation epoch (bind cycles capture it
+    /// before attempting binds/checks; acquire, release and stop bump
+    /// it under the same lock, invalidating in-flight observations).
     fn current_observation(&self) -> u64 {
-        self.inner.obs_generation.load(Ordering::SeqCst)
+        lock_forwarding(&self.inner).epoch
     }
 
     /// Publishes both port states as one step (the bind loop's cycle
-    /// outcome, stamped with the observation generation captured
-    /// before the cycle), then notifies the ownership sink once.
+    /// outcome, stamped with the observation epoch captured before
+    /// the cycle), then notifies the ownership sink once.
     fn publish_states(&self, auth: CoreState, auth_obs: u64, chat: CoreState, chat_obs: u64) {
-        *self
-            .inner
-            .auth_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = auth;
-        *self
-            .inner
-            .auth_obs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = auth_obs;
-        *self
-            .inner
-            .chat_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = chat;
-        *self
-            .inner
-            .chat_obs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = chat_obs;
+        {
+            let mut fwd = lock_forwarding(&self.inner);
+            fwd.auth = (auth, auth_obs);
+            fwd.chat = (chat, chat_obs);
+        }
         self.notify_ownership();
     }
 
@@ -603,21 +592,20 @@ impl CoreHandle {
     /// forwarding from any pre-retirement observation — only a fresh
     /// post-retirement bind-cycle confirmation can grant it again.
     pub fn try_begin_retirement(&self) -> Option<RetirementGuard> {
+        // Owner acquisition and epoch bump are one transition: the
+        // moment the owner is set, pre-retirement observations are
+        // already stale and legacy grants are already suspended.
         let token = {
-            let mut owner = self
-                .inner
-                .retirement_owner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if owner.is_some() {
+            let mut fwd = lock_forwarding(&self.inner);
+            if fwd.owner.is_some() {
                 return None;
             }
-            let token = self.inner.retirement_next.fetch_add(1, Ordering::SeqCst);
-            *owner = Some(token);
+            let token = fwd.next_token;
+            fwd.next_token = fwd.next_token.wrapping_add(1);
+            fwd.owner = Some(token);
+            fwd.epoch = fwd.epoch.wrapping_add(1);
             token
         };
-        self.inner.retiring.store(true, Ordering::SeqCst);
-        self.inner.obs_generation.fetch_add(1, Ordering::SeqCst);
         self.notify_ownership();
         Some(RetirementGuard {
             inner: self.inner.clone(),
@@ -627,6 +615,15 @@ impl CoreHandle {
 
     fn notify_ownership(&self) {
         notify_ownership_inner(&self.inner);
+    }
+
+    #[cfg(test)]
+    fn set_retirement_handoff_seam(&self, seam: Arc<dyn Fn() + Send + Sync>) {
+        *self
+            .inner
+            .retirement_handoff_seam
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(seam);
     }
 
     fn install_if_current(
@@ -767,7 +764,11 @@ impl CoreHandle {
     /// Bound servers are taken down by `shutdown_servers_bounded`.
     pub fn stop(&self) {
         self.inner.stop.store(true, Ordering::SeqCst);
-        self.inner.revoked.store(true, Ordering::SeqCst);
+        {
+            let mut fwd = lock_forwarding(&self.inner);
+            fwd.revoked = true;
+            fwd.epoch = fwd.epoch.wrapping_add(1);
+        }
         {
             let mut slots = self.lock_slots();
             slots.generation += 1;
@@ -1693,6 +1694,7 @@ mod tests {
     #[derive(Default)]
     struct RecordSink {
         events: Mutex<Vec<(bool, bool)>>,
+        changed: tokio::sync::Notify,
     }
 
     impl OwnershipSink for RecordSink {
@@ -1701,6 +1703,33 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((auth_allowed, chat_allowed));
+            self.changed.notify_waiters();
+        }
+    }
+
+    impl RecordSink {
+        fn snapshot(&self) -> Vec<(bool, bool)> {
+            self.events.lock().unwrap().clone()
+        }
+
+        /// Waits until a real sink delivery satisfies `pred` — the
+        /// observation is the sink event itself, never port state
+        /// published ahead of the notify. Callers wrap this in a
+        /// timeout used only as a liveness bound.
+        async fn wait_for<F: FnMut(&[(bool, bool)]) -> bool>(
+            &self,
+            mut pred: F,
+        ) -> Vec<(bool, bool)> {
+            loop {
+                let notified = self.changed.notified();
+                tokio::pin!(notified);
+                let _ = notified.as_mut().enable();
+                let snap = self.snapshot();
+                if pred(&snap) {
+                    return snap;
+                }
+                notified.await;
+            }
         }
     }
 
@@ -1943,13 +1972,19 @@ mod tests {
         let guard = handle
             .try_begin_retirement()
             .expect("retirement guard acquired");
+        // Wait on the sink delivery the stale publication produces —
+        // not on auth_state(), which publish_states writes before it
+        // notifies and could therefore be read ahead of the event.
+        let before_release = sink.snapshot().len();
         release.notify_one();
-        until("stale busy state published", || {
-            handle.auth_state() == (CoreState::PortBusy { by_docker: true })
-        })
-        .await;
+        let events = tokio::time::timeout(
+            Duration::from_secs(10),
+            sink.wait_for(|events| events.len() > before_release),
+        )
+        .await
+        .expect("liveness: stale publication never reached the sink");
         assert!(
-            !last_event(&sink).0,
+            !events.last().expect("stale event").0,
             "legacy grant suppressed while retiring"
         );
         drop(guard);
@@ -1957,20 +1992,115 @@ mod tests {
             !last_event(&sink).0,
             "stale pre-retirement observation re-granted on guard drop"
         );
-        // A FRESH cycle (post-retirement observation) may grant again.
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            if last_event(&sink).0 {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "fresh post-retirement confirmation never granted"
-            );
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        // A FRESH cycle (post-retirement observation) may grant again:
+        // wait for that actual sink grant, deadline only for liveness.
+        let events = tokio::time::timeout(
+            Duration::from_secs(10),
+            sink.wait_for(|events| events.last().is_some_and(|(auth, _)| *auth)),
+        )
+        .await
+        .expect("liveness: fresh post-retirement confirmation never granted");
+        assert!(events.last().expect("fresh grant").0);
         handle.stop();
         let _ = tokio::time::timeout(Duration::from_secs(5), bind).await;
         drop(occupier);
+    }
+
+    #[tokio::test]
+    async fn back_to_back_retirement_handoff_never_grants_legacy_while_second_guard_held() {
+        let never = Script::new(vec![]);
+        let handle = CoreHandle::with_seams(
+            never.connector(),
+            verifier_factory(),
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+        );
+        let sink = Arc::new(RecordSink::default());
+        handle.set_ownership_sink(sink.clone());
+        // A current legacy observation grants before any retirement.
+        let obs0 = handle.current_observation();
+        handle.publish_states(
+            CoreState::PortBusy { by_docker: true },
+            obs0,
+            CoreState::PortBusy { by_docker: true },
+            obs0,
+        );
+        assert_eq!(last_event(&sink), (true, true));
+
+        // Force the exact handoff interval: the first guard's drop is
+        // paused (test seam) at the point the old owner has been made
+        // available, before that drop completes. The first guard is
+        // dropped on its own thread so this thread can reacquire.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let fired = Arc::new(AtomicBool::new(false));
+        handle.set_retirement_handoff_seam(Arc::new(move || {
+            if !fired.swap(true, AtomicOrdering::SeqCst) {
+                let _ = entered_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+            }
+        }));
+        let guard1 = handle
+            .try_begin_retirement()
+            .expect("first retirement acquires");
+        assert_eq!(last_event(&sink), (false, false));
+        let dropper = std::thread::spawn(move || drop(guard1));
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("liveness: first drop never reached the handoff seam");
+
+        // Back-to-back reacquisition inside the handoff interval.
+        let guard2 = handle
+            .try_begin_retirement()
+            .expect("second retirement reacquires in the handoff interval");
+        release_tx.send(()).expect("release first drop");
+        dropper.join().expect("first drop thread");
+
+        // A bind cycle capturing the generation after both handoffs
+        // publishes now, while the second guard is still held (its
+        // retirement `rm` would be running): legacy must not grant.
+        let obs_after_handoff = handle.current_observation();
+        handle.publish_states(
+            CoreState::PortBusy { by_docker: true },
+            obs_after_handoff,
+            CoreState::PortBusy { by_docker: true },
+            obs_after_handoff,
+        );
+        assert_eq!(
+            last_event(&sink),
+            (false, false),
+            "legacy granted while the second retirement guard was held"
+        );
+
+        // After the second guard drops, the observation captured
+        // while it was held is stale and still cannot grant.
+        drop(guard2);
+        handle.publish_states(
+            CoreState::PortBusy { by_docker: true },
+            obs_after_handoff,
+            CoreState::PortBusy { by_docker: true },
+            obs_after_handoff,
+        );
+        assert_eq!(
+            last_event(&sink),
+            (false, false),
+            "observation from the second retirement re-granted after its drop"
+        );
+
+        // Only a fresh post-retirement observation grants again.
+        let fresh = handle.current_observation();
+        handle.publish_states(
+            CoreState::PortBusy { by_docker: true },
+            fresh,
+            CoreState::PortBusy { by_docker: true },
+            fresh,
+        );
+        assert_eq!(
+            last_event(&sink),
+            (true, true),
+            "fresh post-retirement observation did not grant"
+        );
+        handle.stop();
     }
 }

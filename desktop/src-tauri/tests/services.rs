@@ -1970,9 +1970,19 @@ async fn overlapping_start_fails_cleanly_without_a_second_rm() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
+    // The rejected call gets its own synthetic folder and fake log, so
+    // any side effect from it is independently observable: its root
+    // `.env` has no service key (a rejected Start must not write one),
+    // and its fake docker log must stay empty (no `rm`, no `up`).
+    let second_fake = fake("overlap-second", "ok", LONG);
+    let second_project = temp_dir("overlap-second-project");
+    write_full_project(&second_project);
+    let second_env = second_project.join(".env");
+    let second_env_before = "REDIS_PASSWORD=x\n";
+    std::fs::write(&second_env, second_env_before).unwrap();
     let second = start_services(
-        &f.compose,
-        Some(&project),
+        &second_fake.compose,
+        Some(&second_project),
         &gateway,
         &core,
         &configs,
@@ -1989,17 +1999,40 @@ async fn overlapping_start_fails_cleanly_without_a_second_rm() {
         "message: {}",
         second.message
     );
+    assert_eq!(
+        calls(&second_fake.log),
+        Vec::<String>::new(),
+        "rejected Start issued no Compose call (no rm, no up)"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&second_env).unwrap(),
+        second_env_before,
+        "rejected Start wrote no service key"
+    );
 
     let first_outcome = first.await.expect("first start task");
     assert!(first_outcome.ok, "{first_outcome:?}");
-    let rm_lines = calls(&f.log)
+    let first_calls = calls(&f.log);
+    let rm_lines = first_calls
         .iter()
         .filter(|line| line.contains("compose|rm"))
         .count();
+    assert_eq!(rm_lines, 1, "exactly one retirement ran: {first_calls:?}");
+    let up_lines = first_calls
+        .iter()
+        .filter(|line| line.contains("compose|up"))
+        .count();
     assert_eq!(
-        rm_lines,
-        1,
-        "exactly one retirement ran: {:?}",
-        calls(&f.log)
+        up_lines, 1,
+        "the accepted Start alone ran up: {first_calls:?}"
+    );
+    assert_eq!(
+        calls(&second_fake.log),
+        Vec::<String>::new(),
+        "rejected Start issued no Compose call by completion"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&second_env).unwrap(),
+        second_env_before
     );
 }

@@ -36,7 +36,7 @@ Each pass row names the revision it ran at when the record shows one.
   335 passed, 0 failed, 2 ignored. `cargo fmt --check` and
   `cargo clippy --locked --all-targets -- -D warnings` were clean.
 - Node totals grew with each fix round: 82 (round 4), 86 (round 5), 89 (round 6),
-  94 (round 7, at `8590b67`). The 94 suites cover Stage 0, the Stage 2 case
+  94 (round 7, at `8590b67`). The 94 tests cover Stage 0, the Stage 2 case
   103 checker, and the Stage 3 suites.
 - Redaction and lifecycle rules, all tested with synthetic canaries through fake
   children: URI tokens are removed up to the next whitespace; secrets of 8 or more
@@ -54,9 +54,13 @@ Each pass row names the revision it ran at when the record shows one.
   `db` effects file per case. The dump guard in `rust/stage0/dump-test-db.mjs`
   failed silently when the stage 0 folder was reached through a junction. So the
   first 25 extras held no stored-document evidence.
-- Re-record (7d2, commit `607ec45`): the 25 extras were recorded again against
-  the real database. Only the `.effects` files changed. The `.toml` files, the
-  `rust-anything.json` files and the normalizers did not change.
+- Re-record (7d2, commit `607ec45`): the incomplete Task 1 capture was repaired by
+  recording identical inputs through the RC3 Node stack in the isolated
+  `nexus-record` / `nexus_rust_record` setup, not production. Only the `.effects`
+  files changed. No expectations were derived from Rust or edited to pass, and no
+  original or normalizer changed. This record makes no claim of separate owner
+  sign-off. The `.toml` files, the `rust-anything.json` files and the normalizers
+  did not change.
   `rust/stage3/compare-recordings.mjs` found no non-effects differences across the
   25 cases. The recording used the Node stack, with `--db-reset` and `--db-dump`
   steps. Dump guards in `dump-test-db.mjs` and `model-stub.mjs` now use
@@ -73,16 +77,20 @@ Each pass row names the revision it ran at when the record shows one.
 | Extras, 2 runs (7h) | same | 25/25 both runs. |
 | Originals, 2 runs (7f) | `607ec45` | 97/98 both runs. Only 103 failed. |
 | Extras, second pass (7f) | `607ec45` | 25/25. |
-| Extras (7b3) | not recorded, 2026-12-17 | 25/25. |
+| Extras (7b3) | not recorded, post-recapture | 25/25. |
 | Originals, 2 runs (7b) | not recorded | 97/98 both runs. Only 103 failed. |
 | Extras (7b) | not recorded, before the 413 fix | Stopped at case 216 with 504 instead of 413. Not counted. |
 | Storage and ownership comparison (7g2) | `c4f9bd4` binaries | Pass, see below. |
 | Offline suite (`8590b67`) | offline | 94/94. No live replay. |
 
-The 7h runs are the primary record. The controller read the four valid 7h
-JSON reports, ran the unchanged checker twice with exit 0, and compared 103
-bodies after wildcard handling. Outside `models`, both 7h originals match the
-recording. The `models` list has five entries, and its values differ.
+The 7h runs are the primary record. The controller ledger addendum in
+`progress.md` covers the controller's review of the four valid 7h JSON reports.
+That review is separate from the operator's checker. It ran the unchanged checker
+twice with exit 0 and compared 103 bodies after wildcard handling. All four valid
+passes skipped zero cases. Normalized `db_dump` effects matched on writes through
+the harness. Direct BSON evidence is recorded separately under stored documents.
+Outside `models`, both 7h originals match the recording. The `models` list has
+five entries, and its values differ.
 
 Two 7h invocation attempts used `Start-Process` with `-ArgumentList`. That split
 the multi-word `--build` value. Those outputs are not replay results and are
@@ -113,13 +121,15 @@ chat service answered 413 from the declared `Content-Length` without reading
 the body. The socket closed with about 5 MB unread, and the gateway mapped the
 reset to 504.
 
-`c5fe49e` drains the body before answering. The drain stops at a 16 MiB hard
-cap, a 5 s idle wait or a 10 s total deadline. A declared length above the hard
-cap gets 413 at once, without a drain.
+`c5fe49e` drains the body before answering. The drain stops at each service limit plus
+16 MiB, a 5 s idle wait or a 10 s total deadline (`core/http.rs:137`). A declared
+length above that limit gets 413 at once, without a drain.
 
 Live check (7e): a 5,242,881 byte body to `/chat/builds` returned 413 with
 `{"message":"Request body is too large","code":"PAYLOAD_TOO_LARGE","retryable":false}`,
-with plain and chunked framing. `POST /auth/google` with 65,537 bytes returned
+with plain and chunked framing. The 7c test used a declared Content-Length. In
+7e, the ordinary request's headers were not captured, and the chunked request
+used chunked framing. `POST /auth/google` with 65,537 bytes returned
 the same 413 body.
 
 The replays confirm case 216 only through the pass result. The replay output
@@ -209,27 +219,37 @@ Driver `mongodb` 3.10.0 and `bson` 2.15.0, measured with a throwaway
 
 ## Reproducing the replays
 
+Setup: set `NEXUS_TEST_ROOT` to the configured reference checkout. This document
+does not record private paths. Set `RUST_ANYTHING_COMMAND_TIMEOUT=300`. Rebuild
+matching debug binaries under `C:\nexus-target\stage3`.
+
 1. Originals:
-   `rust-anything app replay . --build "node rust/stage3/start-rust-core.mjs" --json`,
-   then `node rust/stage0/reset-test-db.mjs`.
-2. Case 103: the replay JSON is UTF-16 with a BOM, and `check-case-103.mjs`
-   reads UTF-8 only. Decode the output to a copy, run
+   `rust-anything app replay . --build "node rust/stage3/start-rust-core.mjs" --json`.
+2. Case 103: the replay JSON may be UTF-16 with a BOM, and `check-case-103.mjs`
+   reads UTF-8 only. If the output has a BOM, decode it to a UTF-8 copy, run
    `node rust/stage2/check-case-103.mjs <copy>`, and keep the original file.
 3. Extras: create a throwaway root with real copies of `rust/stage0`,
-   `rust/stage3`, `frontend/scripts`, the compose files and the stage 3 cases.
-   Link `backend` as a junction, since it is the Docker build context. Remove the
-   junction with `rmdir` before deleting the root. Run the same replay command.
-4. Reset the database after every run.
+   `rust/stage3`, `frontend/scripts`, the compose files, and the stage 3 cases.
+   Copy `rust/app-cases-stage3` in as `rust/app-cases` under that root. Link
+   `backend` as a junction, since it is the Docker build context. Keep the
+   manifests intact, and work from the throwaway root. Run the same replay command.
+   Remove the junction with `rmdir` before deleting the root.
+4. Database reset is already handled by `seed-record-db.mjs`. Run
+   `node rust/stage0/reset-test-db.mjs` after every run, including failed runs.
 
 The `--build` value overrides the recorded command. Use direct invocation, not
 `Start-Process` with `-ArgumentList`.
 
 ## Commits
 
+Ancestry was verified: `git merge-base --is-ancestor c5fe49e c4f9bd4` exits 0.
+The rebuilt `c4f9bd4` includes the oversize fix.
+
 | Commit | Change |
 | --- | --- |
-| `607ec45` | Extra case effects re-recorded against the real database. |
 | `c5fe49e` | Oversize body answers 413 with a bounded drain. |
+| `ac4b89b` | Dump and model-stub scripts run through junctions, and a recording comparer is added. |
+| `607ec45` | Extra case effects repaired by recording identical inputs through the RC3 Node stack in the isolated setup. |
 | `c4f9bd4` | Project id from the auth env, compose output redaction, over-cap URI tokens. |
 | `596608e` | Starter settles its children on close, so late stream data is redacted whole. |
 | `cb29cdf` | Starter suppresses post-failure stream data and tracks signal exits. |
@@ -243,11 +263,15 @@ These limits come from the Task 5 ledger. The replays do not cover them.
   the Rust parser. Node accepts it and replaces the surrogate.
 - A lone surrogate that Node stores is stored as U+FFFD. The Rust side matches
   that storage behavior.
-- Non-UTF-8 header bytes and some duplicate-header edge cases differ from Node.
-  The ledger records them as differences.
+- Non-UTF-8 header bytes differ from Node. The ledger records them as differences.
 
 ## Not yet covered
 
+- 7e Part C was skipped for time and RAM. The live 500 response and the check that
+  no URI appears in stderr were not tested. Per code, standalone `nexus-core` exits
+  before listening on an index failure. It checks indexes and creates only missing
+  ones. Task 8 must test desktop unavailable 500/503 responses, redaction, retry
+  and recovery.
 - Task 8: unavailable-at-launch 500 and 503 responses, retry behavior, and Tauri
   integration.
 - Task 9: sign-in and rollback, attendance, runtime and measurements.
@@ -257,11 +281,10 @@ These limits come from the Task 5 ledger. The replays do not cover them.
 - Case 103 cause: not established. Its `models` values differ at the recorded
   time, and no live check has confirmed the cause.
 - The 7b and 7f reports disagree on whether the 103 `system` block differs.
-- Declared lengths above the 16 MiB hard cap get 413 without a drain, so the
-  gateway may still see a reset for such bodies.
+- Declared lengths above each service limit plus 16 MiB get 413 without a drain,
+  so the gateway may still see a reset for such bodies.
 - The 103 checker reads UTF-8 only, and the replay output is UTF-16 with a BOM.
 - LAN reachability of port 18102 was not tested.
 - Free RAM was 1.55 GB at the start of 7f. The margin was thin.
 - The stored-document key order was not compared with the Node dump, because
   the dump is alphabetical.
-- Task 7 stays open until review finishes.

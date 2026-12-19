@@ -46,9 +46,23 @@ with `"available_ram_gb":6.2`. That value is a test input inferred from the
 recording (only 6.2 of the 75 tenths reproduced the full case-103 body); it is a
 profile input, never an injected answer.
 
-`apple-mps` pins `backend: "mps"` on purpose. Hardware detection reports Apple
-Silicon as `metal`, and `fit.py` treats `mps`, `metal` and `apple` identically,
-so the profile exercises the `mps` alias rather than a second detection path.
+`apple-mps` pins the literal `backend: "mps"` because the brief requires it. Real
+detection never emits that string: the Apple path returns `"metal"`
+(`hardware.py:351`), and only the GGUF-only filter at `fit.py:577` treats `mps`,
+`metal` and `apple` alike. Everywhere else the backend string is read literally:
+`_estimate_speed` falls through to `FALLBACK_K.get(backend, 70)` (`fit.py:38`,
+`fit.py:115`), so `mps` gets 70 where `metal` gets 150 whenever the bandwidth
+lookup does not apply (it only serves the `gpu` and `cpu_offload` run modes). The
+oracle shows the difference: in the `gpu_count=0` case Qwen/Qwen3.6-35B-A3B runs
+`cpu_only` at 26.8 tok/s under `mps`, where `metal` would give 57.5. The Rust
+port must treat the backend string literally — reproduce the `mps` default of 70
+and never map `mps` to `metal`.
+
+The discrete-GPU profiles carry `"unified_memory": false`, a key the Windows
+detection path does not emit for discrete CUDA or ROCm GPUs (`_detect_windows`
+never sets it; only the Linux GPU block in `detect_system` adds it). It is inert
+for scoring: `fit.py` never reads it and sizes GPU models from `gpu_vram_gb`
+alone.
 
 ## Outputs: `oracle/`
 
@@ -67,7 +81,9 @@ limit. `cases` covers the request surface the routes expose:
 - every key of `SORT_KEYS` (`score`, `speed`, `vram`, `params`, `context`,
   `newest`).
 - `quant` `Q4_K_M`, `Q8_0` and `AWQ-4bit`.
-- `target_context` `0`, `2048` and `1000000` (`0` means "no target context").
+- `target_context` `0`, `2048` and `1000000` (`0` is the scorer-level "no target
+  context"). The route clamps a real request `ctx=0` to 1024 (`app.py:413-417`),
+  so this case is not the input a `ctx=0` request produces.
 - `search` hit (`qwen`) and miss (`zzzz-no-such-model`).
 - `fit_only: true`.
 - `limit` `1` and `5`, with `20` on the broad cases.

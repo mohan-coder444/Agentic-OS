@@ -51,9 +51,11 @@ Use that verified cache file. The Ollama layer matches its own manifest; this do
 not establish that inference quality is correct. Leave it alone.
 
 1. During the controlled transition, verify the selected project, pinned image and
-   existing volume identities. Refuse active jobs. Quiesce Python and read only the
-   named volumes through a network-disabled, read-only export. Never create a missing
-   source, execute imported content, follow links or copy environment files.
+   existing volume identities with `docker inspect`. Refuse active jobs, asked of the
+   running Python service through its own `/downloads`. Stop Python, then read the named
+   files with `docker cp` from the stopped container: no network, no new container, and
+   nothing written to a volume. Never create a missing source, execute imported content,
+   follow links or copy environment files.
 2. Stage on the destination filesystem under `%LOCALAPPDATA%\Nexus AI\Cookbook\<project-id>`,
    scoped to the Windows user and canonical selected runtime folder. Derive a stable
    opaque ID from that folder; moving the source checkout alone must not change it.

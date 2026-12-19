@@ -1144,6 +1144,18 @@ pub async fn start_services(
     if generation != configs.generation() {
         return stale_start_outcome();
     }
+    // Single-flight per core, before any side effect (service-key or
+    // Compose): an overlapping Start fails cleanly here instead of
+    // racing the first Start's retirement — ending one Start's
+    // retirement must never re-grant legacy forwarding while another
+    // Start is still retiring the containers. The guard also revokes
+    // legacy grants before retirement begins (ports the app itself
+    // owns keep forwarding); its drop at the end of this function —
+    // success, failure or cancellation — releases the slot WITHOUT
+    // re-granting legacy from any stale observation.
+    let Some(_retirement) = core.try_begin_retirement() else {
+        return Outcome::failed("already-starting", "Services are already starting.");
+    };
     // The services refuse every keyed route without this key, so it must
     // exist before compose reads the folder's `.env`.
     if ensure_service_key(&folder.join(".env")).is_err() {
@@ -1152,12 +1164,6 @@ pub async fn start_services(
             "Could not prepare the service key in the project's .env file.",
         );
     }
-    // Revoke legacy forwarding grants BEFORE retirement begins: while
-    // Compose awaits below, the gateway must not forward auth/chat
-    // traffic to the containers being retired. Ports the app itself
-    // owns keep forwarding; fresh ownership is determined again when
-    // retirement ends (bind-loop revalidation publishes it).
-    core.begin_retirement();
     let outcome = async {
         // Retire the old Node containers: the app now serves 8005, 8001
         // and 8002 itself. One command, the Stage 2 narrow ignore.
@@ -1167,6 +1173,10 @@ pub async fn start_services(
         let ignored = is_no_such_service(&retire);
         if !ignored && let Some(outcome) = classify(retire) {
             outcome
+        } else if generation != configs.generation() {
+            // Selection changed during `rm`: do not initiate `up` (or
+            // any further Compose effect) for the old folder.
+            stale_start_outcome()
         } else if let Some(outcome) = classify(compose.run(folder, &["compose", "up", "-d"]).await)
         {
             outcome
@@ -1214,7 +1224,9 @@ pub async fn start_services(
         }
     }
     .await;
-    core.end_retirement();
+    // `_retirement` drops here: the single-flight slot frees and the
+    // observation generation advances, so legacy forwarding can only
+    // return via a fresh post-retirement bind-cycle confirmation.
     outcome
 }
 

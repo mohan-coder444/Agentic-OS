@@ -1930,3 +1930,76 @@ async fn start_revokes_legacy_grants_before_retirement_and_restores_after() {
     core.shutdown_servers_bounded(Duration::from_secs(3)).await;
     drop(occupier);
 }
+
+// --- fix round 3: overlapping Starts ------------------------------------------
+
+#[tokio::test]
+async fn overlapping_start_fails_cleanly_without_a_second_rm() {
+    let f = fake("overlap", "hang", LONG);
+    let project = full_folder("overlap", "key-test-value");
+    let gateway = Gateway::new();
+    let core = CoreHandle::new();
+    let configs = Arc::new(DesktopConfigs::new());
+    let first_gateway = gateway.clone();
+    let first_core = core.clone();
+    let first_configs = configs.clone();
+    let first_compose = f.compose.clone();
+    let first_project = project.clone();
+    let generation = configs.generation();
+    let first = tokio::spawn(async move {
+        start_services(
+            &first_compose,
+            Some(&first_project),
+            &first_gateway,
+            &first_core,
+            &first_configs,
+            generation,
+        )
+        .await
+    });
+    // Wait until the first Start is inside Compose (`rm` in flight).
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if calls(&f.log).iter().any(|line| line.contains("compose|rm")) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "first Start never reached rm"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let second = start_services(
+        &f.compose,
+        Some(&project),
+        &gateway,
+        &core,
+        &configs,
+        configs.generation(),
+    )
+    .await;
+    assert!(
+        !second.ok,
+        "overlapping Start must fail cleanly: {second:?}"
+    );
+    assert_eq!(second.code, "already-starting");
+    assert!(
+        second.message.contains("already"),
+        "message: {}",
+        second.message
+    );
+
+    let first_outcome = first.await.expect("first start task");
+    assert!(first_outcome.ok, "{first_outcome:?}");
+    let rm_lines = calls(&f.log)
+        .iter()
+        .filter(|line| line.contains("compose|rm"))
+        .count();
+    assert_eq!(
+        rm_lines,
+        1,
+        "exactly one retirement ran: {:?}",
+        calls(&f.log)
+    );
+}

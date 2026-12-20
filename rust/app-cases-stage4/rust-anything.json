@@ -1,0 +1,36 @@
+{
+  "schema": "rust-anything/app-cases@1",
+  "name": "start-rc3",
+  "run": [
+    "node",
+    "rust/stage0/start-rc3.mjs"
+  ],
+  "normalize": [
+    "timestamps",
+    "uuids"
+  ],
+  "normalizers": {
+    "objectid": "[0-9a-f]{24}"
+  },
+  "timeout_secs": 120,
+  "http": {
+    "port": 18005,
+    "ready_secs": 180
+  },
+  "effects": {
+    "db_reset": "node rust/stage0/reset-test-db.mjs",
+    "db_dump": "node rust/stage0/dump-test-db.mjs"
+  },
+  "recorded": [
+    "125-cookbook-serve-active-set-full-tag",
+    "126-cookbook-serve-active-get",
+    "127-cookbook-serve-config-set-filtered",
+    "128-cookbook-serve-config-get",
+    "129-cookbook-serve-stop",
+    "130-cookbook-serve-start",
+    "131-cookbook-serve-running-loaded",
+    "132-cookbook-serve-delete-removes-api",
+    "133-cookbook-serve-command-sglang",
+    "134-cookbook-download-invalid-include"
+  ]
+}

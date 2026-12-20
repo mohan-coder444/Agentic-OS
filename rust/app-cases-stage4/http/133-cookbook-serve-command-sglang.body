@@ -1,0 +1,1 @@
+{"backend":"sglang","port":8080,"repo_id":"qwen2.5-coder","command":"pip install sglang[all]  # once, on the CUDA host\npython -m sglang.launch_server --model-path qwen2.5-coder --port 8080 --mem-fraction-static 0.85 --context-length 8192"}

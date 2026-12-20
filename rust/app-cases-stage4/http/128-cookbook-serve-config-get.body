@@ -1,0 +1,1 @@
+{"backend":"ollama","port":8000,"options":{"temperature":0.3,"top_p":0.95,"top_k":20,"min_p":0.05,"repeat_penalty":1.05,"presence_penalty":0.0,"frequency_penalty":0.0,"seed":-1,"num_predict":-1,"num_ctx":4096,"num_batch":512,"num_keep":4,"use_mmap":true,"num_gpu":999,"num_thread":8,"main_gpu":0,"repeat_last_n":64}}

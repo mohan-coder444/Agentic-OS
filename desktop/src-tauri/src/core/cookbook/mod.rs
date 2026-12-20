@@ -18,6 +18,7 @@ pub mod ollama;
 pub mod paths;
 pub mod routes;
 pub mod state;
+pub mod tls;
 
 pub use routes::{CookbookContext, cookbook_router};
 

@@ -235,6 +235,136 @@ fn listener_host(listener: &std::net::TcpListener) -> IpAddr {
         .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
 }
 
+/// How long a client may take to finish the TLS handshake before its socket is
+/// dropped: a silent or stalled client cannot pin a task.
+pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The most connections one TLS listener keeps open at once; beyond this a new
+/// connection is closed immediately instead of queued without bound.
+pub const TLS_MAX_CONNECTIONS: usize = 32;
+/// How long live connections may take to finish once shutdown starts.
+const TLS_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+/// Serves `app` over TLS on both loopback addresses on `port` (0 picks one) or
+/// neither, returning the same `Server` handle `serve_router` does.
+///
+/// TLS 1.2 and 1.3 with the one crypto provider compiled in (ring: no aws-lc
+/// or OpenSSL is in the graph), HTTP/1.1 only — the Docker agent's fetch is the
+/// only client. Mirrors `serve_router`'s all-or-nothing bind and bounded,
+/// graceful shutdown: on stop the listeners close, handshakes in flight are
+/// abandoned, and live connections get [`TLS_SHUTDOWN_GRACE`] to finish before
+/// their sockets are closed.
+pub async fn serve_tls_router(
+    app: Router,
+    port: u16,
+    material: &crate::core::cookbook::tls::TlsMaterial,
+) -> Result<Server, Error> {
+    let listeners = crate::net::bind_both(port)?;
+    let port = listeners[0].local_addr().map(|a| a.port()).unwrap_or(port);
+    let config = tls_server_config(material)
+        .map_err(|source| Error::new(listener_host(&listeners[0]), port, source))?;
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let permits = Arc::new(tokio::sync::Semaphore::new(TLS_MAX_CONNECTIONS));
+
+    let (stop, _) = watch::channel(());
+    let mut tasks = Vec::with_capacity(listeners.len());
+    let mut ready = Vec::with_capacity(listeners.len());
+    for listener in listeners {
+        let host = listener_host(&listener);
+        ready.push(
+            tokio::net::TcpListener::from_std(listener)
+                .map_err(|source| Error::new(host, port, source))?,
+        );
+    }
+    for listener in ready {
+        let acceptor = acceptor.clone();
+        let app = app.clone();
+        let permits = Arc::clone(&permits);
+        let mut stopped = stop.subscribe();
+        tasks.push(tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                let (stream, _peer) = tokio::select! {
+                    _ = stopped.changed() => break,
+                    accepted = listener.accept() => match accepted {
+                        Ok(accepted) => accepted,
+                        // A borrowed socket that went away is not the end of
+                        // the listener; anything else is.
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => break,
+                    },
+                };
+                let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                    // At the cap: close now rather than hold an unbounded
+                    // backlog of clients the listener will never reach.
+                    drop(stream);
+                    continue;
+                };
+                let acceptor = acceptor.clone();
+                let app = app.clone();
+                let mut closed = stopped.clone();
+                connections.spawn(async move {
+                    let _permit = permit;
+                    let handshake = tokio::select! {
+                        outcome = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)) => outcome,
+                        _ = closed.changed() => return,
+                    };
+                    let Ok(Ok(stream)) = handshake else {
+                        return;
+                    };
+                    let connection = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(
+                            hyper_util::rt::TokioIo::new(stream),
+                            hyper_util::service::TowerToHyperService::new(app),
+                        );
+                    tokio::pin!(connection);
+                    tokio::select! {
+                        _ = connection.as_mut() => {}
+                        _ = closed.changed() => {
+                            connection.as_mut().graceful_shutdown();
+                            let _ = tokio::time::timeout(TLS_SHUTDOWN_GRACE, connection.as_mut()).await;
+                        }
+                    }
+                });
+            }
+            while connections.join_next().await.is_some() {}
+        }));
+    }
+    Ok(Server { port, stop, tasks })
+}
+
+/// The rustls server configuration for `material`: TLS 1.2 and 1.3 only.
+///
+/// rustls 0.23.48 deprecated the ring provider constructor because ring has no
+/// post-quantum algorithms. Stage 4 may not add a second TLS stack, and ring is
+/// the only provider in the graph (`cargo tree` shows no aws-lc or OpenSSL), so
+/// the constructor is used on purpose; `with_safe_default_protocol_versions`
+/// keeps TLS 1.2 and 1.3 (the `tls12` feature) and nothing older.
+fn tls_server_config(
+    material: &crate::core::cookbook::tls::TlsMaterial,
+) -> Result<rustls::ServerConfig, io::Error> {
+    let certificate = rustls::pki_types::CertificateDer::from(
+        crate::core::cookbook::tls::certificate_der(&material.cert_pem)?,
+    );
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+        material.key_der.clone(),
+    ));
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], key)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
 /// Serves `app` on both loopback addresses on `port` (0 picks one) or
 /// neither, returning the Stage 1 `Server` handle. The gateway shares this
 /// bind so both servers fail the same way when a port is taken.

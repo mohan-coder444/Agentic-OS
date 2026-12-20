@@ -37,7 +37,9 @@ use nexus_desktop::core::cookbook::tls::{
     read_only_router,
 };
 use nexus_desktop::gateway::config::Secret;
-use nexus_desktop::server::{TLS_MAX_CONNECTIONS, serve_tls_router};
+use nexus_desktop::server::{
+    TLS_MAX_CONNECTIONS, TlsServerLimits, serve_tls_router, serve_tls_router_with,
+};
 
 const SERVICE_KEY: &str = "test-service-key-0123456789abcdef01";
 const PROFILE: &str = include_str!("../../../rust/stage4/profiles/case-103.json");
@@ -170,6 +172,32 @@ fn status_line(response: &str) -> &str {
     response.lines().next().unwrap_or_default()
 }
 
+/// Reads until the response head ends, or the deadline passes. Used where the
+/// request declares a body that is deliberately never sent: a server that read
+/// the body first could not answer in time.
+async fn read_head(
+    stream: &mut tokio_rustls::client::TlsStream<TcpStream>,
+    deadline: Duration,
+) -> String {
+    let mut response = Vec::new();
+    let mut buffer = [0u8; 512];
+    let _ = tokio::time::timeout(deadline, async {
+        loop {
+            match stream.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    response.extend_from_slice(&buffer[..read]);
+                    if response.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    String::from_utf8_lossy(&response).into_owned()
+}
+
 fn response_body(response: &str) -> &str {
     response
         .split_once("\r\n\r\n")
@@ -286,16 +314,24 @@ async fn tls_rejects_plain_http() {
         .write_all(b"GET /serve/active HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .await
         .expect("the plaintext request is written");
-    let mut buffer = [0u8; 128];
-    let read = tokio::time::timeout(Duration::from_secs(6), stream.read(&mut buffer))
-        .await
-        .expect("a plaintext client is answered with a close, not silence")
-        .unwrap_or(0);
-    let text = String::from_utf8_lossy(&buffer[..read]);
-    assert!(
-        !text.contains("HTTP/1.1"),
-        "plaintext must never be served: {text:?}"
-    );
+    // The listener must either close the socket or answer with a TLS alert /
+    // garbage; the one thing it must never do is speak HTTP. A zero-byte read is
+    // a close, and only counts as a failure if it never arrives within 2 s.
+    let mut buffer = [0u8; 256];
+    let read = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buffer)).await;
+    match read {
+        Err(_) => panic!("a plaintext client was neither answered nor closed within 2 s"),
+        Ok(Ok(0)) => {}
+        Ok(Ok(read)) => {
+            let text = String::from_utf8_lossy(&buffer[..read]);
+            assert!(
+                !text.contains("HTTP/1.1"),
+                "plaintext must never be served: {text:?}"
+            );
+        }
+        // A reset is a rejection as well.
+        Ok(Err(_)) => {}
+    }
     server.shutdown().await;
 }
 
@@ -337,6 +373,71 @@ async fn key_still_required_on_tls() {
 
     let response = got("127.0.0.1", port, &material, "/serve/active").await;
     assert!(status_line(&response).contains("200"), "{response}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn blocked_path_without_key_over_tls_is_404() {
+    let dir = TempDir::new("blocked-over-tls");
+    let material = ensure_material(dir.path()).expect("material");
+    let (router, _store) = read_only_cookbook(dir.path()).await;
+    let server = serve_tls_router(router, 0, &material)
+        .await
+        .expect("the TLS listener binds");
+    let port = server.port();
+
+    // A blocked path answers the gate's 404 whether or not the key is there:
+    // the read-only decision comes before the key check.
+    for key in [None, Some(SERVICE_KEY)] {
+        let stream = connect("127.0.0.1", port, &roots(&material))
+            .await
+            .expect("handshake");
+        let response = get(stream, port, "/system", key).await;
+        assert!(status_line(&response).contains("404"), "{response}");
+        assert_eq!(response_body(&response), r#"{"detail":"Not Found"}"#);
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn allowed_path_without_key_over_tls_is_403_without_reading_a_body() {
+    let dir = TempDir::new("no-key-body");
+    let material = ensure_material(dir.path()).expect("material");
+    let (router, _store) = read_only_cookbook(dir.path()).await;
+    let server = serve_tls_router(router, 0, &material)
+        .await
+        .expect("the TLS listener binds");
+    let port = server.port();
+
+    let mut stream = connect("127.0.0.1", port, &roots(&material))
+        .await
+        .expect("handshake");
+    // The head declares a body that is never sent. The key check runs before
+    // any body is read, so the 403 still arrives within the deadline.
+    stream
+        .write_all(
+            format!(
+                "GET /serve/active HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Length: 10\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("the request head is written");
+    let response = read_head(&mut stream, Duration::from_secs(2)).await;
+    assert!(status_line(&response).contains("403"), "{response}");
+    assert!(response_body(&response).contains("FORBIDDEN"), "{response}");
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tls_server_url_is_https() {
+    let dir = TempDir::new("url");
+    let material = ensure_material(dir.path()).expect("material");
+    let (router, _store) = read_only_cookbook(dir.path()).await;
+    let server = serve_tls_router(router, 0, &material)
+        .await
+        .expect("the TLS listener binds");
+    assert_eq!(server.url(), format!("https://localhost:{}", server.port()));
     server.shutdown().await;
 }
 
@@ -533,9 +634,9 @@ async fn connection_cap_refuses_extra_clients() {
         held.push(stream);
     }
 
-    let extra = tokio::time::timeout(Duration::from_secs(6), connect("127.0.0.1", port, &roots))
+    let extra = tokio::time::timeout(Duration::from_secs(3), connect("127.0.0.1", port, &roots))
         .await
-        .expect("the capped connection is refused, not left waiting");
+        .expect("the capped connection is refused within 3 s, not left waiting");
     assert!(
         extra.is_err(),
         "connection {} over the cap of {TLS_MAX_CONNECTIONS} must be dropped",
@@ -543,5 +644,77 @@ async fn connection_cap_refuses_extra_clients() {
     );
 
     drop(held);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_connection_after_handshake_is_dropped() {
+    let dir = TempDir::new("idle");
+    let material = ensure_material(dir.path()).expect("material");
+    let (router, _store) = read_only_cookbook(dir.path()).await;
+    let limits = TlsServerLimits {
+        header_read_timeout: Duration::from_millis(300),
+        ..TlsServerLimits::default()
+    };
+    let server = serve_tls_router_with(router, 0, &material, limits)
+        .await
+        .expect("the TLS listener binds");
+
+    // A completed handshake with no request line: the connection is held by the
+    // request-header deadline, not forever.
+    let mut stream = connect("127.0.0.1", server.port(), &roots(&material))
+        .await
+        .expect("handshake");
+    let started = Instant::now();
+    let mut buffer = [0u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buffer))
+        .await
+        .expect("the idle connection is closed by the header-read timeout");
+    assert_eq!(
+        read.unwrap_or(0),
+        0,
+        "the server closes an idle connection instead of writing to it"
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(250),
+        "the header deadline is what closed it: {:?}",
+        started.elapsed()
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn slow_clients_cannot_exhaust_the_cap() {
+    let dir = TempDir::new("slow");
+    let material = ensure_material(dir.path()).expect("material");
+    let (router, _store) = read_only_cookbook(dir.path()).await;
+    let limits = TlsServerLimits {
+        header_read_timeout: Duration::from_millis(300),
+        max_connections: 4,
+        ..TlsServerLimits::default()
+    };
+    let server = serve_tls_router_with(router, 0, &material, limits)
+        .await
+        .expect("the TLS listener binds");
+    let port = server.port();
+    let roots = roots(&material);
+
+    // Fill every permit with a handshaken connection that never sends a request.
+    let mut slow = Vec::with_capacity(limits.max_connections);
+    for index in 0..limits.max_connections {
+        slow.push(
+            connect("127.0.0.1", port, &roots)
+                .await
+                .unwrap_or_else(|error| panic!("slow handshake {index}: {error}")),
+        );
+    }
+
+    // Past the header deadline the permits are back, so a real agent request
+    // still succeeds while the slow sockets are still open on this side.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let response = got("127.0.0.1", port, &material, "/serve/active").await;
+    assert!(status_line(&response).contains("200"), "{response}");
+
+    drop(slow);
     server.shutdown().await;
 }

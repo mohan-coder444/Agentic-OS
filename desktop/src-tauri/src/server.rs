@@ -155,6 +155,7 @@ impl std::error::Error for Error {
 /// sockets are released.
 pub struct Server {
     port: u16,
+    scheme: &'static str,
     stop: watch::Sender<()>,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -165,9 +166,12 @@ impl Server {
     }
 
     // The literal hostname matters: `localhost` keeps the UI same-site with
-    // the gateway, so the SameSite=lax session cookie is still sent.
+    // the gateway, so the SameSite=lax session cookie is still sent. The scheme
+    // is the one the listeners actually speak (`http` for the UI and gateway,
+    // `https` for the read-only Cookbook listener), so a caller can never build
+    // an http:// URL for a TLS port.
     pub fn url(&self) -> String {
-        format!("http://localhost:{}", self.port)
+        format!("{}://localhost:{}", self.scheme, self.port)
     }
 
     pub async fn shutdown(mut self) {
@@ -225,7 +229,12 @@ pub async fn serve_on(assets: Assets, callback: Callback, port: u16) -> Result<S
                 .await;
         }));
     }
-    Ok(Server { port, stop, tasks })
+    Ok(Server {
+        port,
+        scheme: "http",
+        stop,
+        tasks,
+    })
 }
 
 fn listener_host(listener: &std::net::TcpListener) -> IpAddr {
@@ -238,32 +247,80 @@ fn listener_host(listener: &std::net::TcpListener) -> IpAddr {
 /// How long a client may take to finish the TLS handshake before its socket is
 /// dropped: a silent or stalled client cannot pin a task.
 pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a client may take to deliver a complete request head after the
+/// handshake. Without it a socket that never sends a request line would hold its
+/// connection permit forever.
+pub const TLS_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// The most connections one TLS listener keeps open at once; beyond this a new
 /// connection is closed immediately instead of queued without bound.
 pub const TLS_MAX_CONNECTIONS: usize = 32;
 /// How long live connections may take to finish once shutdown starts.
 const TLS_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
+/// The bounds a TLS listener runs under. `Default` is what the app uses; the
+/// tests shorten the timeouts and the cap so a bound is observable in
+/// milliseconds.
+#[derive(Clone, Copy, Debug)]
+pub struct TlsServerLimits {
+    /// From accept to a finished TLS handshake.
+    pub handshake_timeout: Duration,
+    /// From a finished handshake to a complete request head, and again for each
+    /// kept-alive request. hyper needs a timer for this to take effect.
+    pub header_read_timeout: Duration,
+    /// Sockets open at once; a new one beyond this is closed immediately.
+    pub max_connections: usize,
+    /// How long a live connection may hold up shutdown.
+    pub shutdown_grace: Duration,
+}
+
+impl Default for TlsServerLimits {
+    fn default() -> Self {
+        Self {
+            handshake_timeout: TLS_HANDSHAKE_TIMEOUT,
+            header_read_timeout: TLS_HEADER_READ_TIMEOUT,
+            max_connections: TLS_MAX_CONNECTIONS,
+            shutdown_grace: TLS_SHUTDOWN_GRACE,
+        }
+    }
+}
+
+/// Serves `app` over TLS under the app's [`TlsServerLimits::default`].
+pub async fn serve_tls_router(
+    app: Router,
+    port: u16,
+    material: &crate::core::cookbook::tls::TlsMaterial,
+) -> Result<Server, Error> {
+    serve_tls_router_with(app, port, material, TlsServerLimits::default()).await
+}
+
 /// Serves `app` over TLS on both loopback addresses on `port` (0 picks one) or
-/// neither, returning the same `Server` handle `serve_router` does.
+/// neither, returning the same `Server` handle `serve_router` does (whose `url()`
+/// is then `https://localhost:<port>`).
 ///
 /// TLS 1.2 and 1.3 with the one crypto provider compiled in (ring: no aws-lc
 /// or OpenSSL is in the graph), HTTP/1.1 only — the Docker agent's fetch is the
 /// only client. Mirrors `serve_router`'s all-or-nothing bind and bounded,
 /// graceful shutdown: on stop the listeners close, handshakes in flight are
-/// abandoned, and live connections get [`TLS_SHUTDOWN_GRACE`] to finish before
+/// abandoned, and live connections get `limits.shutdown_grace` to finish before
 /// their sockets are closed.
-pub async fn serve_tls_router(
+///
+/// Every connection is bounded three ways: the handshake deadline, the request
+/// head deadline (hyper's `header_read_timeout` with a real timer, which also
+/// closes a connection that stays idle between requests), and the connection
+/// count. Without the header deadline the cap would be enough to hold every
+/// permit with sockets that never send anything.
+pub async fn serve_tls_router_with(
     app: Router,
     port: u16,
     material: &crate::core::cookbook::tls::TlsMaterial,
+    limits: TlsServerLimits,
 ) -> Result<Server, Error> {
     let listeners = crate::net::bind_both(port)?;
     let port = listeners[0].local_addr().map(|a| a.port()).unwrap_or(port);
     let config = tls_server_config(material)
         .map_err(|source| Error::new(listener_host(&listeners[0]), port, source))?;
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-    let permits = Arc::new(tokio::sync::Semaphore::new(TLS_MAX_CONNECTIONS));
+    let permits = Arc::new(tokio::sync::Semaphore::new(limits.max_connections));
 
     let (stop, _) = watch::channel(());
     let mut tasks = Vec::with_capacity(listeners.len());
@@ -312,23 +369,29 @@ pub async fn serve_tls_router(
                 connections.spawn(async move {
                     let _permit = permit;
                     let handshake = tokio::select! {
-                        outcome = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)) => outcome,
+                        outcome = tokio::time::timeout(limits.handshake_timeout, acceptor.accept(stream)) => outcome,
                         _ = closed.changed() => return,
                     };
                     let Ok(Ok(stream)) = handshake else {
                         return;
                     };
-                    let connection = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(
-                            hyper_util::rt::TokioIo::new(stream),
-                            hyper_util::service::TowerToHyperService::new(app),
-                        );
+                    // The timer is what makes `header_read_timeout` effective;
+                    // hyper panics if the timeout is configured without one.
+                    let mut builder = hyper::server::conn::http1::Builder::new();
+                    builder
+                        .timer(hyper_util::rt::TokioTimer::new())
+                        .header_read_timeout(limits.header_read_timeout)
+                        .keep_alive(true);
+                    let connection = builder.serve_connection(
+                        hyper_util::rt::TokioIo::new(stream),
+                        hyper_util::service::TowerToHyperService::new(app),
+                    );
                     tokio::pin!(connection);
                     tokio::select! {
                         _ = connection.as_mut() => {}
                         _ = closed.changed() => {
                             connection.as_mut().graceful_shutdown();
-                            let _ = tokio::time::timeout(TLS_SHUTDOWN_GRACE, connection.as_mut()).await;
+                            let _ = tokio::time::timeout(limits.shutdown_grace, connection.as_mut()).await;
                         }
                     }
                 });
@@ -336,7 +399,12 @@ pub async fn serve_tls_router(
             while connections.join_next().await.is_some() {}
         }));
     }
-    Ok(Server { port, stop, tasks })
+    Ok(Server {
+        port,
+        scheme: "https",
+        stop,
+        tasks,
+    })
 }
 
 /// The rustls server configuration for `material`: TLS 1.2 and 1.3 only.
@@ -392,7 +460,12 @@ pub(crate) async fn serve_router(app: Router, port: u16) -> Result<Server, Error
                 .await;
         }));
     }
-    Ok(Server { port, stop, tasks })
+    Ok(Server {
+        port,
+        scheme: "http",
+        stop,
+        tasks,
+    })
 }
 
 struct State {

@@ -15,13 +15,14 @@
 // and no second CA file. Ten years of validity; a certificate inside the last
 // 30 days, unreadable, or not matching its key is replaced.
 //
-// The leaf keeps `basicConstraints: CA:FALSE` and `digitalSignature`, i.e. it
-// is a proper end-entity certificate that is trusted directly. That is what
-// OpenSSL does with a self-signed certificate taken from its trust store (see
-// `backend/services/agent/utils/cookbookClient.test.mjs`), and a CA-flagged
-// end-entity certificate is rejected by rustls/webpki
-// (`CaUsedAsEndEntity`), which would leave the listener unusable by any Rust
-// client.
+// The generated certificate carries no BasicConstraints extension at all:
+// rcgen's default `IsCa::NoCa` writes none, and `openssl x509 -text` shows only
+// Subject Alternative Name, Key Usage and Extended Key Usage. It is therefore a
+// plain end-entity certificate that is trusted directly. OpenSSL accepts a
+// self-signed certificate taken from its trust store that way (see
+// `backend/services/agent/utils/cookbookClient.test.mjs`), while a CA-flagged
+// server certificate is rejected by rustls/webpki (`CaUsedAsEndEntity`), which
+// would leave the listener unusable by any Rust client.
 //
 // The private key file is written into the user's own `%LOCALAPPDATA%` tree.
 // Rust's standard library cannot set a Windows DACL, so the key inherits that

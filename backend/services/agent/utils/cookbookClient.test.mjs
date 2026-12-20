@@ -53,21 +53,29 @@ function material(tag) {
   };
 }
 
-/** A local HTTPS server on 127.0.0.1 with the given material. */
-async function serve(material, handler) {
+/**
+ * A local HTTPS server with the given material. `host` defaults to IPv4
+ * loopback; `"::"` binds the IPv6 wildcard (which includes `::1`) so the one
+ * case that dials the name `localhost` resolves to an address that is actually
+ * bound, without depending on Node's family auto-selection.
+ */
+async function serve(material, handler, { host = "127.0.0.1" } = {}) {
   const requests = [];
   const server = https.createServer({ cert: material.cert, key: material.key }, (req, res) => {
     requests.push({ method: req.method, url: req.url, headers: req.headers });
     handler(req, res);
   });
-  server.listen(0, "127.0.0.1");
+  server.listen(0, host);
   await new Promise((resolve, reject) => {
     server.once("listening", resolve);
     server.once("error", reject);
   });
+  const port = server.address().port;
   return {
-    port: server.address().port,
+    port,
     requests,
+    // The address to dial: the name only where it is pinned by the bind.
+    url: `https://${host === "::" ? "localhost" : host}:${port}`,
     async close() {
       await new Promise((resolve) => server.close(resolve));
     },
@@ -134,14 +142,20 @@ async function settle() {
 test("sends_key_and_uses_error_redirect", async (t) => {
   const trusted = material("trusted");
   t.after(() => trusted.remove());
-  const server = await serve(trusted, (req, res) => {
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ name: "qwen2.5-coder:3b" }));
-  });
+  // The one case that dials the name `localhost`; the IPv6 wildcard makes it
+  // independent of how this machine orders `localhost`'s addresses.
+  const server = await serve(
+    trusted,
+    (req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ name: "qwen2.5-coder:3b" }));
+    },
+    { host: "::" }
+  );
   t.after(() => server.close());
 
   const result = await callInChild({
-    url: `https://localhost:${server.port}`,
+    url: server.url,
     extraCa: trusted.certPath,
     key: "service-key-abc",
   });
@@ -166,7 +180,7 @@ test("a_redirect_response_is_an_error_and_key_is_not_resent", async (t) => {
   });
   t.after(() => target.close());
   const redirector = await serve(trusted, (req, res) => {
-    res.writeHead(302, { location: `https://localhost:${target.port}/serve/active` });
+    res.writeHead(302, { location: `${target.url}/serve/active` });
     res.end();
   });
   t.after(() => redirector.close());
@@ -174,7 +188,7 @@ test("a_redirect_response_is_an_error_and_key_is_not_resent", async (t) => {
   // Both hosts share the trusted certificate, so only the redirect policy can
   // stop the second request.
   const result = await callInChild({
-    url: `https://localhost:${redirector.port}`,
+    url: redirector.url,
     extraCa: trusted.certPath,
   });
   await settle();
@@ -196,7 +210,7 @@ test("untrusted_certificate_fails_closed", async (t) => {
   t.after(() => server.close());
 
   const result = await callInChild({
-    url: `https://localhost:${server.port}`,
+    url: server.url,
     extraCa: trusted.certPath,
   });
   await settle();
@@ -214,7 +228,7 @@ test("timeout_is_enforced", async (t) => {
 
   const started = Date.now();
   const result = await callInChild({
-    url: `https://localhost:${server.port}`,
+    url: server.url,
     extraCa: trusted.certPath,
     timeoutMs: 250,
   });
@@ -232,7 +246,7 @@ test("missing_extra_ca_fails_closed", async (t) => {
   });
   t.after(() => server.close());
 
-  const result = await callInChild({ url: `https://localhost:${server.port}` });
+  const result = await callInChild({ url: server.url });
   await settle();
   assert.equal(result.ok, false, JSON.stringify(result));
   assert.equal(server.requests.length, 0, "an unverified listener never sees the service key");

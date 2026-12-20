@@ -487,14 +487,14 @@ pub fn infer_quantization_from_name(name: &str) -> &'static str {
 /// and end, while the prequantized checks (`models.py:130-131`) also accept
 /// whitespace on the trailing side.
 #[derive(Clone, Copy)]
-enum Boundary {
+pub(crate) enum Boundary {
     Strict,
     WithSpace,
 }
 
 /// Python `re` token match: `(^|[-_/])token($|[-_/])` for [`Boundary::Strict`],
 /// with `\s` added to the trailing class for [`Boundary::WithSpace`].
-fn has_bounded(text: &str, token: &str, boundary: Boundary) -> bool {
+pub(crate) fn has_bounded(text: &str, token: &str, boundary: Boundary) -> bool {
     let mut from = 0;
     while let Some(pos) = text[from..].find(token) {
         let start = from + pos;
@@ -522,7 +522,7 @@ fn has_bounded(text: &str, token: &str, boundary: Boundary) -> bool {
 }
 
 /// Python truthiness for the JSON values these helpers test.
-fn truthy(value: Option<&Value>) -> bool {
+pub(crate) fn truthy(value: Option<&Value>) -> bool {
     match value {
         None | Some(Value::Null) => false,
         Some(Value::Bool(flag)) => *flag,

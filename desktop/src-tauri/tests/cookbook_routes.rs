@@ -174,6 +174,20 @@ impl OllamaApi for StubOllama {
         let reachable = self.tags.lock().expect("tags lock").is_ok();
         Box::pin(async move { reachable })
     }
+
+    // The read-route stub never mutates; Task 9's write tests use their own
+    // recording stub in `cookbook_serve.rs`.
+    fn delete(&self, _name: &str) -> BoxFut<'_, Result<(), OllamaError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn unload(&self, _name: &str) -> BoxFut<'_, Result<(), OllamaError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn load(&self, _name: &str) -> BoxFut<'_, Result<(), OllamaError>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// One router over a fresh temp state root, the pinned profile and a stub
@@ -1490,8 +1504,9 @@ async fn active_name_constraints_match_fastapi() {
     assert_eq!(body, r#"{"detail":"name is required"}"#);
 
     let (status, body) = app.post("/serve/active", r#"{"name":" m "}"#).await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(body, NOT_IMPLEMENTED);
+    // No live tags: the trimmed name matches nothing and is not registered.
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body, r#"{"detail":"unknown model: m"}"#);
 }
 
 #[tokio::test]
@@ -1520,8 +1535,8 @@ async fn config_body_constraints_match_fastapi() {
     );
 
     let (status, body) = app.post("/serve/m/config", r#"{"port":"8080"}"#).await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(body, NOT_IMPLEMENTED);
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body, r#"{"detail":"unknown model: m"}"#);
 
     let (status, _, body) = app
         .send(Method::POST, "/serve/m/config", None, Some(SERVICE_KEY))
@@ -1545,8 +1560,8 @@ async fn config_body_ints_match_pydantic() {
         r#"{"port":8000.0}"#,
     ] {
         let (status, body) = app.post("/serve/m/config", payload).await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{payload}: {body}");
-        assert_eq!(body, NOT_IMPLEMENTED, "{payload}");
+        assert_eq!(status, StatusCode::NOT_FOUND, "{payload}: {body}");
+        assert_eq!(body, r#"{"detail":"unknown model: m"}"#, "{payload}");
     }
 
     // `false` is 0, which fails the lower bound with the original value shown.
@@ -1652,6 +1667,8 @@ async fn command_port_must_be_an_integer() {
 
 #[tokio::test]
 async fn mutations_answer_the_501_stub_after_validation() {
+    // Downloads and `POST /serve` (registration from a local file) still await
+    // their own build steps; the serve writes are covered in cookbook_serve.rs.
     let app = App::new();
     for (method, path, body, status, expected) in [
         (
@@ -1665,34 +1682,6 @@ async fn mutations_answer_the_501_stub_after_validation() {
             Method::POST,
             "/serve",
             Some(r#"{"repo_id":"org/name"}"#),
-            StatusCode::NOT_IMPLEMENTED,
-            NOT_IMPLEMENTED,
-        ),
-        (
-            Method::POST,
-            "/serve/m/stop",
-            None,
-            StatusCode::NOT_IMPLEMENTED,
-            NOT_IMPLEMENTED,
-        ),
-        (
-            Method::POST,
-            "/serve/m/start",
-            None,
-            StatusCode::NOT_IMPLEMENTED,
-            NOT_IMPLEMENTED,
-        ),
-        (
-            Method::DELETE,
-            "/serve/m",
-            None,
-            StatusCode::NOT_IMPLEMENTED,
-            NOT_IMPLEMENTED,
-        ),
-        (
-            Method::POST,
-            "/serve/m/config",
-            Some("{}"),
             StatusCode::NOT_IMPLEMENTED,
             NOT_IMPLEMENTED,
         ),
@@ -1940,4 +1929,175 @@ async fn ollama_wire_redirect_is_not_followed() {
         .expect_err("redirects are not followed");
     assert_eq!(error, OllamaError::Status(302));
     task.await.expect("server task");
+}
+
+/// Like `serve_once`, but reads the whole request (head and declared body) and
+/// hands its bytes back, so a write can be checked on the wire.
+async fn serve_once_capturing(reply: Vec<u8>) -> (u16, tokio::task::JoinHandle<Vec<u8>>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let port = listener.local_addr().expect("local addr").port();
+    let task = tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return Vec::new();
+        };
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let mut wanted: Option<usize> = None;
+        loop {
+            match socket.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(read) => {
+                    request.extend_from_slice(&chunk[..read]);
+                    if wanted.is_none() {
+                        if let Some(head_end) =
+                            request.windows(4).position(|window| window == b"\r\n\r\n")
+                        {
+                            let head = String::from_utf8_lossy(&request[..head_end]).to_lowercase();
+                            let length = head
+                                .split("\r\n")
+                                .find_map(|line| line.strip_prefix("content-length:"))
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            wanted = Some(head_end + 4 + length);
+                        }
+                    }
+                    if wanted.is_some_and(|total| request.len() >= total) {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = socket.write_all(&reply).await;
+        let _ = socket.shutdown().await;
+        request
+    });
+    (port, task)
+}
+
+fn captured_body(request: &[u8]) -> Value {
+    let text = String::from_utf8_lossy(request);
+    let (_, body) = text.split_once("\r\n\r\n").expect("head and body");
+    serde_json::from_str(body).expect("JSON body")
+}
+
+#[tokio::test]
+async fn ollama_wire_delete_sends_the_api_delete_for_the_tag() {
+    let (port, task) = serve_once_capturing(ok_reply("{}")).await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        HttpOllama::loopback(port).delete("nomic-embed-text:latest"),
+    )
+    .await
+    .expect("bounded call");
+    assert_eq!(result, Ok(()));
+    let request = task.await.expect("server task");
+    let text = String::from_utf8_lossy(&request);
+    assert!(
+        text.starts_with("DELETE /api/delete HTTP/1.1\r\n"),
+        "the API delete is the only call: {text}"
+    );
+    assert_eq!(
+        captured_body(&request),
+        json!({"model": "nomic-embed-text:latest"})
+    );
+}
+
+#[tokio::test]
+async fn ollama_wire_delete_treats_404_as_already_removed() {
+    let (port, task) = serve_once_capturing(
+        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+    )
+    .await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        HttpOllama::loopback(port).delete("m:7b"),
+    )
+    .await
+    .expect("bounded call");
+    assert_eq!(result, Ok(()));
+    task.await.expect("server task");
+}
+
+#[tokio::test]
+async fn ollama_wire_unload_and_load_post_generate_with_keep_alive() {
+    let (port, task) = serve_once_capturing(ok_reply(r#"{"done":true}"#)).await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        HttpOllama::loopback(port).unload("qwen2.5-coder:3b"),
+    )
+    .await
+    .expect("bounded call");
+    assert_eq!(result, Ok(()));
+    let request = task.await.expect("server task");
+    assert!(
+        String::from_utf8_lossy(&request).starts_with("POST /api/generate HTTP/1.1\r\n"),
+        "unload is a generate with keep_alive 0"
+    );
+    assert_eq!(
+        captured_body(&request),
+        json!({"model": "qwen2.5-coder:3b", "keep_alive": 0})
+    );
+
+    let (port, task) = serve_once_capturing(ok_reply(r#"{"done":true}"#)).await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        HttpOllama::loopback(port).load("qwen2.5-coder:3b"),
+    )
+    .await
+    .expect("bounded call");
+    assert_eq!(result, Ok(()));
+    let request = task.await.expect("server task");
+    assert!(String::from_utf8_lossy(&request).starts_with("POST /api/generate HTTP/1.1\r\n"));
+    assert_eq!(
+        captured_body(&request),
+        json!({"model": "qwen2.5-coder:3b", "keep_alive": "30m"})
+    );
+}
+
+#[tokio::test]
+async fn ollama_wire_write_status_and_closed_port_are_errors() {
+    let (port, task) = serve_once_capturing(
+        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .to_vec(),
+    )
+    .await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        HttpOllama::loopback(port).unload("m:7b"),
+    )
+    .await
+    .expect("bounded call");
+    assert_eq!(result, Err(OllamaError::Status(500)));
+    task.await.expect("server task");
+
+    let (port, task) = serve_once_capturing(
+        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+    )
+    .await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        HttpOllama::loopback(port).delete("m:7b"),
+    )
+    .await
+    .expect("bounded call");
+    assert_eq!(result, Err(OllamaError::Status(400)));
+    task.await.expect("server task");
+
+    let port = closed_port().await;
+    for call in ["delete", "unload", "load"] {
+        let client = HttpOllama::loopback(port);
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            match call {
+                "delete" => client.delete("m:7b").await,
+                "unload" => client.unload("m:7b").await,
+                _ => client.load("m:7b").await,
+            }
+        })
+        .await
+        .expect("bounded call");
+        assert_eq!(result, Err(OllamaError::Unreachable), "{call}");
+    }
 }

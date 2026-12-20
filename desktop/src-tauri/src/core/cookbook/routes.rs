@@ -10,10 +10,12 @@
 // non-FastAPI answer is the 403, which is `core::key::protect`'s and happens
 // before the route (or the body) is reached.
 //
-// This build step covers the read paths and the validation of the write paths.
-// Downloads, registration and removal arrive with later tasks; until then a
-// write path that passes its validation answers 501 with the same detail shape
-// so the UI can show "not in this build" instead of failing.
+// The read paths, the validation of the write paths and the serve writes
+// (`serve.rs`: selection, configuration, load/unload, removal). `POST /serve`
+// (registering a local GGUF) and the download manager arrive with later tasks;
+// until then a download or registration request that passes its validation
+// answers 501 with the same detail shape so the UI can show "not in this
+// build" instead of failing.
 //
 // `/cached` lists only complete managed files: a repo folder holding a
 // `.partial` directory or a `*.parts.json` sidecar is still downloading and is
@@ -39,7 +41,8 @@ use super::hardware::HardwareCache;
 use super::identity;
 use super::ollama::OllamaApi;
 use super::paths::{valid_include, valid_repo_id};
-use super::state::{Registry, Store};
+use super::serve::{self, ServeError};
+use super::state::Store;
 use crate::core::key;
 use crate::gateway::config::Secret;
 
@@ -188,6 +191,45 @@ async fn not_found() -> Response {
 
 async fn method_not_allowed() -> Response {
     detail_response(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed")
+}
+
+/// The serve writes' refusals as HTTP: 400 for a request refused outright, 404
+/// for an unknown name, 409 with the live candidates when the name is
+/// ambiguous or the target moved, 502 when Ollama cannot answer, and 500 only
+/// when Cookbook's own state cannot be written.
+fn serve_error(error: ServeError) -> Response {
+    match error {
+        ServeError::BadRequest(message) => detail_response(StatusCode::BAD_REQUEST, &message),
+        ServeError::NotFound(requested) => detail_response(
+            StatusCode::NOT_FOUND,
+            &format!("unknown model: {requested}"),
+        ),
+        ServeError::Ambiguous {
+            requested,
+            candidates,
+        } => json_response(
+            StatusCode::CONFLICT,
+            &json!({"detail": {
+                "message": format!("ambiguous model name: {requested}"),
+                "candidates": candidates,
+            }}),
+        ),
+        ServeError::Changed {
+            requested,
+            candidates,
+        } => json_response(
+            StatusCode::CONFLICT,
+            &json!({"detail": {
+                "message": format!("model changed before the operation: {requested}"),
+                "candidates": candidates,
+            }}),
+        ),
+        ServeError::Ollama(error) => detail_response(StatusCode::BAD_GATEWAY, &error.to_string()),
+        ServeError::Storage => detail_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not write Cookbook state",
+        ),
+    }
 }
 
 // ── Query strings and FastAPI's scalar parsing ─────────────────────────────
@@ -945,7 +987,7 @@ async fn get_active(State(context): State<CookbookContext>) -> Response {
 }
 
 async fn set_active(
-    State(_context): State<CookbookContext>,
+    State(context): State<CookbookContext>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
@@ -960,9 +1002,10 @@ async fn set_active(
     if request.trim().is_empty() {
         return detail_response(StatusCode::BAD_REQUEST, "name is required");
     }
-    // The write itself arrives with the selection task; the answer is the
-    // stub until then.
-    not_implemented()
+    match serve::set_active(&context, &request).await {
+        Ok(name) => json_response(StatusCode::OK, &json!({"ok": true, "name": name})),
+        Err(error) => serve_error(error),
+    }
 }
 
 /// `SetActiveRequest`: one required string, 1 to 200 characters.
@@ -1029,13 +1072,22 @@ fn options_schema_backends() -> Vec<Value> {
     ]
 }
 
-fn option_defaults() -> Map<String, Value> {
+pub(crate) fn option_defaults() -> Map<String, Value> {
     let mut defaults = Map::new();
     for flag in options_schema_flags() {
         let key = flag["key"].as_str().unwrap_or("").to_string();
         defaults.insert(key, flag["default"].clone());
     }
     defaults
+}
+
+/// The option keys the run-config schema knows; anything else a request sends
+/// is dropped and reported back as rejected.
+pub(crate) fn option_keys() -> Vec<String> {
+    options_schema_flags()
+        .iter()
+        .map(|flag| flag["key"].as_str().unwrap_or("").to_string())
+        .collect()
 }
 
 async fn options_schema(State(_context): State<CookbookContext>) -> Response {
@@ -1055,42 +1107,21 @@ async fn options_schema(State(_context): State<CookbookContext>) -> Response {
 }
 
 /// `_run_config` (`app.py:988-996`): the stored entry's configuration over the
-/// schema defaults. An unknown model reads as the defaults, as RC3 did.
-fn run_config(registry: &Registry, name: &str) -> Value {
-    let stored = registry.0.get(name).and_then(|entry| entry.get("config"));
-    let backend = stored
-        .and_then(|config| config.get("backend"))
-        .cloned()
-        .unwrap_or_else(|| Value::from("ollama"));
-    let port = stored
-        .and_then(|config| config.get("port"))
-        .cloned()
-        .unwrap_or_else(|| Value::from(8000));
-    let mut options = option_defaults();
-    if let Some(Value::Object(stored)) = stored.and_then(|config| config.get("options")) {
-        for (key, value) in stored {
-            options.insert(key.clone(), value.clone());
-        }
-    }
-    json!({"backend": backend, "port": port, "options": Value::Object(options)})
-}
-
+/// schema defaults, resolved by `serve::config` (a short name reads the full
+/// saved entry when exactly one live tag matches it).
 async fn get_run_config(
     State(context): State<CookbookContext>,
     Path(name): Path<String>,
 ) -> Response {
-    let registry = context.store.registry().await;
-    json_response(StatusCode::OK, &run_config(&registry, &name))
+    match serve::config(&context, &name).await {
+        Ok(config) => json_response(StatusCode::OK, &config),
+        Err(error) => serve_error(error),
+    }
 }
 
 /// `SetRunConfigRequest` (`app.py:731-750`): the backend, the port and the
-/// option map, validated before the handler sees them.
-///
-/// The fields are the request contract and are checked here; no handler reads
-/// them yet because the merge and write arrive with the registration task, so
-/// they are deliberately exempt from the dead-code lint rather than dropped
-/// (dropping them would drop the validation the recordings pin).
-#[allow(dead_code)]
+/// option map, validated before the handler sees them; `serve::set_config`
+/// then writes the entry under the full resolved tag.
 struct RunConfigRequest {
     backend: String,
     port: i64,
@@ -1174,8 +1205,8 @@ fn run_config_request(parsed: Option<Value>) -> Result<RunConfigRequest, Respons
 }
 
 async fn set_run_config(
-    State(_context): State<CookbookContext>,
-    Path(_name): Path<String>,
+    State(context): State<CookbookContext>,
+    Path(name): Path<String>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
@@ -1183,11 +1214,18 @@ async fn set_run_config(
         Ok(parsed) => parsed,
         Err(response) => return response,
     };
-    // Validation only in this step; the merge and write arrive with the
-    // registration task, so the request is checked and then stubbed.
-    match run_config_request(parsed) {
-        Ok(_request) => not_implemented(),
-        Err(response) => response,
+    let request = match run_config_request(parsed) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    // The port was validated into 1..=65535 above, so the cast is exact.
+    let port = u16::try_from(request.port).unwrap_or(8000);
+    match serve::set_config(&context, &name, &request.backend, port, request.options).await {
+        Ok((config, rejected)) => json_response(
+            StatusCode::OK,
+            &json!({"ok": true, "config": config, "rejected": rejected}),
+        ),
+        Err(error) => serve_error(error),
     }
 }
 
@@ -1246,27 +1284,40 @@ fn valid_model_name(name: &str) -> bool {
 }
 
 async fn delete_served(
-    State(_context): State<CookbookContext>,
+    State(context): State<CookbookContext>,
     Path(name): Path<String>,
 ) -> Response {
     if !valid_model_name(&name) {
         return detail_response(StatusCode::BAD_REQUEST, "invalid model name");
     }
-    not_implemented()
+    match serve::remove_registration(&context, &name).await {
+        Ok(removed) => {
+            let mut body = Map::new();
+            body.insert("ok".to_string(), Value::Bool(true));
+            if let Value::Object(fields) = removed {
+                body.extend(fields);
+            }
+            json_response(StatusCode::OK, &Value::Object(body))
+        }
+        Err(error) => serve_error(error),
+    }
 }
 
-async fn stop_served(
-    State(_context): State<CookbookContext>,
-    Path(_name): Path<String>,
-) -> Response {
-    not_implemented()
+async fn stop_served(State(context): State<CookbookContext>, Path(name): Path<String>) -> Response {
+    match serve::stop(&context, &name).await {
+        Ok(()) => json_response(StatusCode::OK, &json!({"ok": true, "loaded": false})),
+        Err(error) => serve_error(error),
+    }
 }
 
 async fn start_served(
-    State(_context): State<CookbookContext>,
-    Path(_name): Path<String>,
+    State(context): State<CookbookContext>,
+    Path(name): Path<String>,
 ) -> Response {
-    not_implemented()
+    match serve::start(&context, &name).await {
+        Ok(()) => json_response(StatusCode::OK, &json!({"ok": true, "loaded": true})),
+        Err(error) => serve_error(error),
+    }
 }
 
 // ── Downloads and serve requests: validation, then the stub ────────────────

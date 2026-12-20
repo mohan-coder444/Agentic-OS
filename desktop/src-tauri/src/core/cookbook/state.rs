@@ -211,6 +211,26 @@ impl Store {
         }
     }
 
+    /// Clears the selection only when `matches` accepts the stored name, and
+    /// reports whether it did. The read and the unlink happen under the one
+    /// state mutex, so a concurrent `set_active` for a different model is never
+    /// erased by a removal that was decided before that write.
+    pub async fn clear_active_if(&self, matches: impl FnOnce(&str) -> bool) -> io::Result<bool> {
+        let _guard = self.state.lock().await;
+        let path = self.paths.active_file();
+        let Some(name) = read_active(&path) else {
+            return Ok(false);
+        };
+        if !matches(&name) {
+            return Ok(false);
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+
     /// The persisted download history, newest first.
     pub async fn jobs_history(&self) -> Vec<Value> {
         let _guard = self.state.lock().await;

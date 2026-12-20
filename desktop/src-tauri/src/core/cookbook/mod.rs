@@ -17,6 +17,7 @@ pub mod models;
 pub mod ollama;
 pub mod paths;
 pub mod routes;
+pub mod serve;
 pub mod state;
 pub mod tls;
 

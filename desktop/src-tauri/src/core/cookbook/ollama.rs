@@ -6,21 +6,23 @@
 // port, never a host. A client-supplied destination would let a hosted page
 // point the app at any address it liked.
 //
-// Two calls are used by the read routes, each with the same timeout Python
-// gave httpx: `/api/tags` (registered models) and `/api/ps` (loaded models),
-// plus `reachable()` for the `ollama_reachable` field. Nothing here writes to
-// Ollama; registration, loading and removal arrive with later build steps.
+// Two calls serve the read routes, each with the same timeout Python gave
+// httpx: `/api/tags` (registered models) and `/api/ps` (loaded models), plus
+// `reachable()` for the `ollama_reachable` field. The three writes are the
+// whole of Cookbook's mutation of Ollama — `/api/delete`, and `/api/generate`
+// with `keep_alive` 0 (unload) or `"30m"` (load) — over the same loopback
+// client, with Python's 30 s / 120 s / 600 s bounds.
 
 use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::http::Uri;
 use futures_util::StreamExt as _;
-use http_body_util::{BodyExt as _, Empty};
+use http_body_util::{BodyExt as _, Empty, Full};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::BoxFut;
 
@@ -28,6 +30,11 @@ use super::BoxFut;
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// `_ollama_ok`'s shorter probe (`app.py:708`).
 const REACHABLE_TIMEOUT: Duration = Duration::from_secs(8);
+/// RC3's write bounds: 30 s for a delete, 120 s for an unload (stop) and 600 s
+/// for a load (start), which may pull a model from disk into memory.
+const DELETE_TIMEOUT: Duration = Duration::from_secs(30);
+const UNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+const LOAD_TIMEOUT: Duration = Duration::from_secs(600);
 /// The largest body we will read. Ollama's answers are a few KiB; a runaway or
 /// hostile one is refused at 4 MiB instead of growing without bound.
 pub const MAX_BODY: usize = 4 * 1024 * 1024;
@@ -75,12 +82,21 @@ impl std::fmt::Display for OllamaError {
 
 impl std::error::Error for OllamaError {}
 
-/// The read surface the routes depend on. Kept as a trait so the router tests
-/// run without an Ollama server.
+/// The surface the routes depend on. Kept as a trait so the router tests run
+/// without an Ollama server. The three writes are the whole of Cookbook's
+/// mutation of Ollama: unload and load keep the registration, delete removes
+/// it through the API only.
 pub trait OllamaApi: Send + Sync {
     fn tags(&self) -> BoxFut<'_, Result<Vec<OllamaModel>, OllamaError>>;
     fn ps(&self) -> BoxFut<'_, Result<Vec<Loaded>, OllamaError>>;
     fn reachable(&self) -> BoxFut<'_, bool>;
+    /// `DELETE /api/delete`. A 404 means the model is already gone and counts
+    /// as success, exactly as `_ollama_purge_model` treated it.
+    fn delete(&self, name: &str) -> BoxFut<'_, Result<(), OllamaError>>;
+    /// `POST /api/generate` with `keep_alive: 0`: unload, registration kept.
+    fn unload(&self, name: &str) -> BoxFut<'_, Result<(), OllamaError>>;
+    /// `POST /api/generate` with `keep_alive: "30m"`: load, registration kept.
+    fn load(&self, name: &str) -> BoxFut<'_, Result<(), OllamaError>>;
 }
 
 /// The real client: plain HTTP/1.1 to `127.0.0.1:<port>` through
@@ -93,6 +109,7 @@ pub struct HttpOllama {
 }
 
 type GetClient = Client<HttpConnector, Empty<Bytes>>;
+type WriteClient = Client<HttpConnector, Full<Bytes>>;
 
 impl HttpOllama {
     /// The default loopback client: the port the configured Ollama listens
@@ -167,6 +184,87 @@ impl HttpOllama {
         serde_json::from_slice(&bytes).map_err(|_| OllamaError::Invalid)
     }
 
+    /// One request with a JSON body, bounded by `timeout`. Only 200 is success;
+    /// every other status is `Status`. The answer body is drained under the
+    /// same cap as a read, so a hostile answer cannot grow without bound even
+    /// though its content is unused.
+    async fn write_json(
+        &self,
+        method: &str,
+        path: &str,
+        body: &Value,
+        timeout: Duration,
+    ) -> Result<(), OllamaError> {
+        let client: WriteClient = Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+        let payload = serde_json::to_vec(body).map_err(|_| OllamaError::Invalid)?;
+        let request = hyper::Request::builder()
+            .method(method)
+            .uri(self.uri(path))
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(payload)))
+            .map_err(|_| OllamaError::Invalid)?;
+        let exchange = async {
+            let response = client
+                .request(request)
+                .await
+                .map_err(|_| OllamaError::Unreachable)?;
+            let status = response.status().as_u16();
+            let mut stream = response.into_body().into_data_stream();
+            let mut bytes = 0usize;
+            while let Some(frame) = stream.next().await {
+                let frame = frame.map_err(|_| OllamaError::Invalid)?;
+                bytes += frame.len();
+                if bytes > MAX_BODY {
+                    return Err(OllamaError::Invalid);
+                }
+            }
+            Ok::<_, OllamaError>(status)
+        };
+        let status = tokio::time::timeout(timeout, exchange)
+            .await
+            .map_err(|_| OllamaError::Unreachable)??;
+        if status != 200 {
+            return Err(OllamaError::Status(status));
+        }
+        Ok(())
+    }
+
+    async fn delete_model(&self, name: &str) -> Result<(), OllamaError> {
+        let result = self
+            .write_json(
+                "DELETE",
+                "/api/delete",
+                &json!({"model": name}),
+                DELETE_TIMEOUT,
+            )
+            .await;
+        // `_ollama_purge_model` accepted 404: the model is already gone.
+        match result {
+            Err(OllamaError::Status(404)) => Ok(()),
+            other => other,
+        }
+    }
+
+    async fn unload_model(&self, name: &str) -> Result<(), OllamaError> {
+        self.write_json(
+            "POST",
+            "/api/generate",
+            &json!({"model": name, "keep_alive": 0}),
+            UNLOAD_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn load_model(&self, name: &str) -> Result<(), OllamaError> {
+        self.write_json(
+            "POST",
+            "/api/generate",
+            &json!({"model": name, "keep_alive": "30m"}),
+            LOAD_TIMEOUT,
+        )
+        .await
+    }
+
     async fn read_tags(&self) -> Result<Vec<OllamaModel>, OllamaError> {
         let value = self.read_json("/api/tags").await?;
         Ok(entries(&value)
@@ -217,6 +315,21 @@ impl OllamaApi for HttpOllama {
 
     fn reachable(&self) -> BoxFut<'_, bool> {
         Box::pin(self.is_reachable())
+    }
+
+    fn delete(&self, name: &str) -> BoxFut<'_, Result<(), OllamaError>> {
+        let name = name.to_string();
+        Box::pin(async move { self.delete_model(&name).await })
+    }
+
+    fn unload(&self, name: &str) -> BoxFut<'_, Result<(), OllamaError>> {
+        let name = name.to_string();
+        Box::pin(async move { self.unload_model(&name).await })
+    }
+
+    fn load(&self, name: &str) -> BoxFut<'_, Result<(), OllamaError>> {
+        let name = name.to_string();
+        Box::pin(async move { self.load_model(&name).await })
     }
 }
 

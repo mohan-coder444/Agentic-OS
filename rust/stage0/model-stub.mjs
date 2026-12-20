@@ -25,12 +25,24 @@ function baseName(name) {
   return name.split(":")[0];
 }
 
-// Ollama's `DELETE /api/delete` accepts a tag; a short base name is accepted
-// only when it names exactly one tag, the same rule Cookbook resolves with.
-function deleteTarget(models, requested) {
+// A request may name a model by its full tag or by a short base name (RC3's
+// stop/start send the path name verbatim, Rust sends the resolved tag). The
+// stub keeps one canonical tag for loaded state and deletion: the exact tag
+// when live, a short name only when it names exactly one tag, else the name
+// as given (an unknown model still loads/unloads under its own key, as
+// Ollama would try to load it).
+function canonicalName(models, requested) {
   if (models.includes(requested)) return requested;
   const matches = models.filter((name) => baseName(name) === requested);
-  return matches.length === 1 ? matches[0] : null;
+  return matches.length === 1 ? matches[0] : requested;
+}
+
+// Ollama's `DELETE /api/delete` accepts a tag; a short base name is accepted
+// only when it names exactly one live tag, the same rule Cookbook resolves
+// with.
+function deleteTarget(models, requested) {
+  const target = canonicalName(models, requested);
+  return models.includes(target) ? target : null;
 }
 
 // `keep_alive: 0` unloads; any other explicit keep_alive loads. A generate
@@ -76,9 +88,14 @@ async function handle(req, res, state) {
   }
   if (req.method === "POST" && path === "/api/generate") {
     const body = await readJson(req);
-    const model = body.model ?? state.models[0];
-    state.loaded = loadedAfter(state.loaded, model, body.keep_alive);
-    return send(res, 200, { model, response: answerFor(body.prompt), done: true });
+    const requested = body.model ?? state.models[0];
+    // RC3's stop/start send no prompt (only model and keep_alive); a missing
+    // prompt answers from the empty prompt instead of hashing `undefined`.
+    const prompt = body.prompt ?? "";
+    // Loaded state is keyed by the canonical tag, so a short-name load and a
+    // full-tag unload (or the reverse) act on the same model.
+    state.loaded = loadedAfter(state.loaded, canonicalName(state.models, requested), body.keep_alive);
+    return send(res, 200, { model: requested, response: answerFor(prompt), done: true });
   }
   if (req.method === "GET" && path === "/api/ps") {
     return send(res, 200, {

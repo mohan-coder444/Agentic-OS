@@ -168,18 +168,65 @@ test("a fresh stub has an empty loaded list; keep_alive loads and zero unloads",
   const own = await startStub(t);
   assert.deepEqual(await ps(own), []);
 
-  // The load Ollama performs for `POST /serve/{name}/start`.
-  await send(own, "POST", "/api/generate", { model: "qwen2.5-coder:3b", keep_alive: "30m" });
+  // The load Ollama performs for `POST /serve/{name}/start`. RC3 sends only
+  // model and keep_alive: no prompt, and the answer must still be a 200.
+  const loaded = await send(own, "POST", "/api/generate", { model: "qwen2.5-coder:3b", keep_alive: "30m" });
+  assert.equal(loaded.status, 200);
+  assert.equal(loaded.body.done, true);
+  assert.equal(loaded.body.model, "qwen2.5-coder:3b");
+  assert.match(loaded.body.response, /^stub:[0-9a-f]{12}$/);
   assert.deepEqual(await ps(own), [
     { model: "qwen2.5-coder:3b", size_vram: 0, size: 0, context_length: 0, expires_at: "" },
   ]);
 
   // A plain prompt without keep_alive does not change what is loaded.
-  await send(own, "POST", "/api/generate", { model: "qwen2.5-coder:3b", prompt: "hi" });
+  const prompted = await send(own, "POST", "/api/generate", { model: "qwen2.5-coder:3b", prompt: "hi" });
+  assert.equal(prompted.status, 200);
+  assert.equal(prompted.body.done, true);
+  assert.match(prompted.body.response, /^stub:[0-9a-f]{12}$/);
   assert.equal((await ps(own)).length, 1);
 
-  // The unload Ollama performs for `POST /serve/{name}/stop`.
-  await send(own, "POST", "/api/generate", { model: "qwen2.5-coder:3b", keep_alive: 0 });
+  // The unload Ollama performs for `POST /serve/{name}/stop`: also promptless,
+  // also a 200, and the empty prompt answers deterministically like the load.
+  const unloaded = await send(own, "POST", "/api/generate", { model: "qwen2.5-coder:3b", keep_alive: 0 });
+  assert.equal(unloaded.status, 200);
+  assert.equal(unloaded.body.done, true);
+  assert.match(unloaded.body.response, /^stub:[0-9a-f]{12}$/);
+  assert.deepEqual(await ps(own), []);
+  assert.equal(unloaded.body.response, loaded.body.response, "the empty prompt has one answer");
+  assert.notEqual(prompted.body.response, loaded.body.response, "a defined prompt still answers itself");
+});
+
+test("a short-name load and a full-tag unload act on the same model", async (t) => {
+  const own = await startStub(t);
+
+  // RC3 stops/starts by the path name, which is short; the loaded set keeps
+  // the full tag so `/api/ps` reports the same identity in either client.
+  const shortLoad = await send(own, "POST", "/api/generate", { model: "qwen2.5-coder", keep_alive: "30m" });
+  assert.equal(shortLoad.status, 200);
+  assert.equal(shortLoad.body.model, "qwen2.5-coder");
+  assert.deepEqual(await ps(own), [
+    { model: "qwen2.5-coder:3b", size_vram: 0, size: 0, context_length: 0, expires_at: "" },
+  ]);
+
+  // Rust sends the resolved full tag.
+  const fullUnload = await send(own, "POST", "/api/generate", { model: "qwen2.5-coder:3b", keep_alive: 0 });
+  assert.equal(fullUnload.status, 200);
+  assert.deepEqual(await ps(own), []);
+
+  // The reverse direction works too: load by full tag, unload by short name.
+  await send(own, "POST", "/api/generate", { model: "qwen2.5-coder:3b", keep_alive: "30m" });
+  assert.equal((await ps(own)).length, 1);
+  const shortUnload = await send(own, "POST", "/api/generate", { model: "qwen2.5-coder", keep_alive: 0 });
+  assert.equal(shortUnload.status, 200);
+  assert.deepEqual(await ps(own), []);
+
+  // A load then a delete by the other spelling also sees one model.
+  await send(own, "POST", "/api/generate", { model: "qwen2.5-coder", keep_alive: "30m" });
+  assert.equal((await ps(own)).length, 1);
+  const deleted = await send(own, "DELETE", "/api/delete", { model: "qwen2.5-coder:3b" });
+  assert.equal(deleted.status, 200);
+  assert.deepEqual(await tags(own), ["nomic-embed-text:latest"]);
   assert.deepEqual(await ps(own), []);
 });
 

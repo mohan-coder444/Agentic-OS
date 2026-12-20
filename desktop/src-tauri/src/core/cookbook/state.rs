@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
-use super::paths::{CookbookPaths, is_reparse_point};
+use super::paths::{CookbookPaths, is_reparse_point, refuse_state_link};
 
 /// `app.py:1102`: the history keeps the newest 50 rows.
 pub const HISTORY_CAP: usize = 50;
@@ -139,8 +139,12 @@ pub struct Store {
 
 impl Store {
     /// Opens `paths` as the state root, making sure the layout exists even when
-    /// an older build created only part of it.
+    /// an older build created only part of it. A linked root or folder is
+    /// refused, exactly as `CookbookPaths::new` refuses one.
     pub fn open(paths: CookbookPaths) -> io::Result<Self> {
+        refuse_state_link(paths.root())?;
+        refuse_state_link(&paths.downloads_dir())?;
+        refuse_state_link(&paths.tls_dir())?;
         std::fs::create_dir_all(paths.downloads_dir())?;
         std::fs::create_dir_all(paths.tls_dir())?;
         Ok(Self {
@@ -216,6 +220,10 @@ impl Store {
     /// Records `job` as the newest history row: an existing row for the same
     /// job id is replaced, the row keeps only `_record_job`'s fields and the
     /// history is capped at 50 rows.
+    ///
+    /// A job without `job_id` compares equal to every row without one, so those
+    /// rows are dropped rather than accumulating — the same behaviour as
+    /// Python's list comprehension at `app.py:1100`.
     pub async fn record_job(&self, job: Value) -> io::Result<()> {
         let _guard = self.state.lock().await;
         let path = self.paths.jobs_file();
@@ -300,6 +308,7 @@ impl KeyedLocks {
     /// # Panics
     ///
     /// In a debug build, when this task already holds a `KeyGuard`.
+    #[must_use = "dropping the future locks nothing"]
     pub async fn lock(&self, key: &str) -> KeyGuard {
         #[cfg(debug_assertions)]
         assert_holds_no_key();
@@ -326,6 +335,7 @@ impl KeyedLocks {
 
 /// One held key. Dropping it releases the key and, in debug builds, clears the
 /// task's marker.
+#[must_use = "dropping the guard releases the key immediately"]
 pub struct KeyGuard(
     // Held, never read: the guard's own `Drop` releases the mutex, and no
     // caller has any reason to touch the inner lock. `dead_code` only sees

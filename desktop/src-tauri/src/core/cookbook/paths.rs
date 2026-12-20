@@ -11,6 +11,13 @@
 //       downloads\org--name\…   managed files, repo id with `/` as `--`
 //       tls\                    the per-runtime certificate material
 //
+// The `org/name` → `org--name` mapping is reversible on purpose: splitting a
+// folder name at its **first** `--` gives the repo id back, so a reader such as
+// `/cached` can recover the id for every folder this code created. An id whose
+// folder name does not split back to itself (`a--b/c` would own `a/b--c`'s
+// folder `a--b--c`; `a-/b` would own `a---b`, which splits back to `a/-b`) is
+// refused instead of sharing another model's folder.
+//
 // `project_id` is derived from the runtime folder the user picks, never from
 // the source checkout, so moving or rebuilding the checkout keeps the same
 // state. Renaming the runtime folder starts empty; that is a documented
@@ -54,7 +61,10 @@ pub enum PathError {
     /// backslash-separated path.
     Traversal,
     /// A name that reaches another file: a drive letter, a colon (alternate
-    /// data stream) or a verbatim `\\?\` path.
+    /// data stream), a verbatim `\\?\` path, or a repo id whose folder name is
+    /// ambiguous. `org/name` is stored as `org--name`, so `a--b/c` (whose name
+    /// `a--b--c` splits back to `a/b--c`) is refused rather than sharing
+    /// another model's folder.
     Alias,
     /// An existing path component is a symlink or junction. Cookbook state
     /// never writes through one.
@@ -69,7 +79,7 @@ impl std::fmt::Display for PathError {
         let text = match self {
             Self::Reserved => "not a name the managed downloads folder can hold",
             Self::Traversal => "the name tries to leave the managed downloads folder",
-            Self::Alias => "the name addresses another file through an alias",
+            Self::Alias => "the name addresses another file or another model's folder",
             Self::Reparse => "the name resolves through a link",
             Self::Collision => "the name differs only by case from an existing folder",
         };
@@ -89,8 +99,15 @@ pub struct CookbookPaths {
 
 impl CookbookPaths {
     /// Takes ownership of `root`, creating `root`, `downloads` and `tls`.
+    ///
+    /// The root and both folders are refused when they are symlinks or
+    /// junctions: a link here would redirect every state file, including the
+    /// runtime-folder marker, somewhere this app does not own.
     pub fn new(root: PathBuf) -> io::Result<Self> {
         let paths = Self { root };
+        refuse_state_link(paths.root())?;
+        refuse_state_link(&paths.downloads_dir())?;
+        refuse_state_link(&paths.tls_dir())?;
         std::fs::create_dir_all(paths.downloads_dir())?;
         std::fs::create_dir_all(paths.tls_dir())?;
         Ok(paths)
@@ -103,6 +120,11 @@ impl CookbookPaths {
     /// folder. A later call on a root whose marker names a different folder is
     /// refused with `InvalidData`, so the app and the importer provably agree
     /// on the folder before either reads or writes state.
+    ///
+    /// A root that already holds state but has no marker is refused as well
+    /// and left untouched: adopting it would merge this app's state with
+    /// whatever wrote that root. Only an empty root — or one holding just the
+    /// empty `downloads`/`tls` folders of a partial start — is adopted.
     pub fn for_project(local_app_data: &Path, runtime_folder: &Path) -> io::Result<Self> {
         let id = project_id(runtime_folder)?;
         let root = local_app_data
@@ -110,17 +132,14 @@ impl CookbookPaths {
             .join(PROJECT_FOLDER)
             .join(id);
         let canonical = canonical_text(runtime_folder)?;
+        // Checked before any directory is created or listed, so a linked root
+        // is never written through and a foreign root is left exactly as found.
+        refuse_state_link(&root)?;
+        refuse_state_link(&root.join("downloads"))?;
+        refuse_state_link(&root.join("tls"))?;
         let marker = root.join(MARKER_FILE);
-        // The marker is checked before any directory is created, so a root
-        // that belongs to another folder is left exactly as it was found.
+        refuse_state_link(&marker)?;
         match std::fs::symlink_metadata(&marker) {
-            Ok(metadata) if is_reparse_point(&metadata) => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "{} is a link; Cookbook state never follows one",
-                    marker.display()
-                ),
-            )),
             Ok(_) => {
                 let found = std::fs::read_to_string(&marker)?;
                 if found != canonical {
@@ -135,6 +154,7 @@ impl CookbookPaths {
                 Self::new(root)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                refuse_unknown_state(&root)?;
                 let paths = Self::new(root)?;
                 state::write_atomic(&paths.marker_file(), canonical.as_bytes())?;
                 Ok(paths)
@@ -186,6 +206,12 @@ impl CookbookPaths {
     /// Where the repository `org/name` lives: `downloads\org--name`, the same
     /// layout Python used (`app.py:71`, `app.py:619`). Nothing is created; the
     /// checks are the whole point.
+    ///
+    /// The mapping is reversible by construction: splitting the folder name at
+    /// its first `--` gives the repo id back, so `/cached` may reverse it for
+    /// every folder this code created. An id that does not split back to
+    /// itself (`a--b/c`, `a-/b`) is refused with `Alias`: its folder name
+    /// already belongs to a different id.
     pub fn repo_dir(&self, repo_id: &str) -> Result<PathBuf, PathError> {
         let name = repo_dir_name(repo_id)?;
         let downloads = self.downloads_dir();
@@ -310,7 +336,19 @@ fn repo_dir_name(repo_id: &str) -> Result<String, PathError> {
     if parts.len() != 2 || !valid_repo_id(repo_id) {
         return Err(PathError::Reserved);
     }
-    Ok(format!("{}--{}", parts[0], parts[1]))
+    let name = format!("{}--{}", parts[0], parts[1]);
+    // The folder name must split back to exactly this id at its FIRST `--`.
+    // Otherwise two distinct ids would own one folder: `a--b/c` and `a/b--c`
+    // both give `a--b--c`. `a-/b` gives `a---b`, which splits back to `a/-b`
+    // (not a valid repo id itself), so the ambiguous spelling is refused and
+    // `a---b` is simply a name this code never hands out.
+    let reversible = name
+        .split_once("--")
+        .is_some_and(|(org, rest)| format!("{org}/{rest}") == repo_id);
+    if !reversible {
+        return Err(PathError::Alias);
+    }
+    Ok(name)
 }
 
 /// The `/`-separated parts of a path below a repo folder, all of them legal on
@@ -379,6 +417,52 @@ fn refuse_reparse(path: &Path) -> Result<(), PathError> {
         Ok(metadata) if is_reparse_point(&metadata) => Err(PathError::Reparse),
         _ => Ok(()),
     }
+}
+
+/// The `io::Result` twin for the state root itself, its marker and its folders:
+/// a link there would redirect every state file somewhere this app does not
+/// own, so it is refused before anything is created or listed.
+pub(crate) fn refuse_state_link(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if is_reparse_point(&metadata) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} is a link; Cookbook state never follows one",
+                path.display()
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses a root that already holds state but has no runtime-folder marker.
+/// An empty root, or one holding only the empty `downloads`/`tls` folders a
+/// partial start leaves behind, is a fresh root and is adopted; anything else
+/// belongs to someone else and must not be merged with this app's state.
+fn refuse_unknown_state(root: &Path) -> io::Result<()> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let fresh_folder = (name == "downloads" || name == "tls")
+            && entry.file_type()?.is_dir()
+            && std::fs::read_dir(entry.path())?.next().is_none();
+        if fresh_folder {
+            continue;
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} holds state but no {MARKER_FILE}; refusing to adopt it",
+                root.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Whether metadata describes a symlink, a junction or another reparse point.

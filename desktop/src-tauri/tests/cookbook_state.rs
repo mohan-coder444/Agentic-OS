@@ -9,6 +9,7 @@
 // own temp directory; the real %LOCALAPPDATA% profile is never touched.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -79,6 +80,45 @@ fn junction(link: &Path, target: &Path) -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
+/// `cmd /c rmdir <link>`: removes a junction itself, never what it points at.
+#[cfg(windows)]
+fn remove_junction(link: &Path) -> bool {
+    std::process::Command::new("cmd")
+        .arg("/c")
+        .arg("rmdir")
+        .arg(link)
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+/// Every entry below `dir`, relative, sorted, with file bytes: a test can then
+/// prove that a refused call changed nothing.
+fn tree(dir: &Path) -> Vec<(String, Option<Vec<u8>>)> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Option<Vec<u8>>)>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let relative = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if fs::symlink_metadata(&path).unwrap().is_dir() {
+                out.push((format!("{relative}/"), None));
+                walk(root, &path, out);
+            } else {
+                out.push((relative, Some(fs::read(&path).unwrap_or_default())));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
 #[test]
 fn repo_dir_rejects_hostile_names() {
     let temp = TempDir::new("hostile");
@@ -114,9 +154,14 @@ fn repo_dir_rejects_hostile_names() {
         ("C:/x", PathError::Alias),
         // a case-folded duplicate of a folder that already exists
         ("ORG/Name", PathError::Collision),
-        // not an org/name pair at all
+        // a folder name that does not split back to the id: `a--b/c` and
+        // `a/b--c` would both own `a--b--c`, `a-/b` and `a/-b` both `a---b`
+        ("a--b/c", PathError::Alias),
+        ("a-/b", PathError::Alias),
+        // not an org/name pair at all: a part starts alphanumeric
         ("org", PathError::Reserved),
         ("a/b/c", PathError::Reserved),
+        ("a/-b", PathError::Reserved),
     ];
     for (name, expected) in cases {
         assert_eq!(
@@ -134,6 +179,19 @@ fn repo_dir_rejects_hostile_names() {
     );
     assert!(paths.downloads_dir().is_dir());
     assert!(paths.tls_dir().is_dir());
+
+    // `a/b--c` splits back to itself, so it is accepted and owns `a--b--c`.
+    assert_eq!(
+        paths.repo_dir("a/b--c").unwrap(),
+        paths.downloads_dir().join("a--b--c")
+    );
+    assert_eq!(
+        paths.file_path("foo/bar--model", "model.gguf").unwrap(),
+        paths
+            .downloads_dir()
+            .join("foo--bar--model")
+            .join("model.gguf")
+    );
 
     // `file_path` applies the same rules one level below the repo folder.
     let hostile: &[(&str, PathError)] = &[
@@ -228,7 +286,7 @@ fn repo_dir_refuses_junction() {
         paths.file_path("org/junction", "model.gguf").unwrap_err(),
         PathError::Reparse
     );
-    fs::remove_dir(&linked_repo).unwrap();
+    assert!(remove_junction(&linked_repo), "rmdir failed");
 
     // A junction below an otherwise ordinary repo folder is refused too.
     let repo = paths.downloads_dir().join("org--name");
@@ -246,7 +304,7 @@ fn repo_dir_refuses_junction() {
         paths.file_path("org/name", "sub/model.gguf").unwrap_err(),
         PathError::Reparse
     );
-    fs::remove_dir(&nested).unwrap();
+    assert!(remove_junction(&nested), "rmdir failed");
 }
 
 #[cfg(windows)]
@@ -271,6 +329,165 @@ fn file_path_refuses_a_linked_file() {
         PathError::Reparse
     );
     fs::remove_file(&link).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn root_junction_is_refused_and_nothing_is_written_outside() {
+    let temp = TempDir::new("root-junction");
+    let (local, runtime) = runtime_folders(&temp);
+    let outside = temp.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let root = local
+        .join("Nexus AI")
+        .join("Cookbook")
+        .join(project_id(&runtime).unwrap());
+    fs::create_dir_all(root.parent().unwrap()).unwrap();
+    assert!(junction(&root, &outside), "mklink /J failed");
+
+    let error = CookbookPaths::for_project(&local, &runtime).expect_err("a linked root is refused");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(
+        fs::read_dir(&outside).unwrap().count(),
+        0,
+        "nothing is written through the junction"
+    );
+    assert!(remove_junction(&root), "rmdir failed");
+    assert!(outside.is_dir(), "the junction target is untouched");
+
+    // The same rule holds for `downloads` and `tls` when the layout is opened.
+    // The root exists with a junction where `downloads` belongs and nothing
+    // else; opening it must create nothing and write nothing through the link.
+    let root = temp.join("plain").join("state");
+    fs::create_dir_all(&root).unwrap();
+    let downloads_target = temp.join("downloads-target");
+    fs::create_dir_all(&downloads_target).unwrap();
+    assert!(
+        junction(&root.join("downloads"), &downloads_target),
+        "mklink /J failed"
+    );
+    let error = CookbookPaths::new(root.clone()).expect_err("a linked downloads folder is refused");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(!root.join("tls").exists(), "nothing is created");
+    assert_eq!(fs::read_dir(&downloads_target).unwrap().count(), 0);
+    assert!(remove_junction(&root.join("downloads")), "rmdir failed");
+}
+
+#[test]
+fn root_with_state_but_no_marker_is_refused_untouched() {
+    let temp = TempDir::new("orphan-state");
+    let (local, runtime) = runtime_folders(&temp);
+    let root = local
+        .join("Nexus AI")
+        .join("Cookbook")
+        .join(project_id(&runtime).unwrap());
+    fs::create_dir_all(&root).unwrap();
+    fs::write(
+        root.join("serve_registry.json"),
+        b"{\"cb-m\":{\"repo_id\":\"org/name\"}}",
+    )
+    .unwrap();
+    fs::write(root.join("download_jobs.json"), b"[]").unwrap();
+    let before = tree(&root);
+
+    let error = CookbookPaths::for_project(&local, &runtime)
+        .expect_err("state without a marker is refused");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(tree(&root), before, "the refusal changes nothing");
+    assert!(!root.join("runtime-folder.txt").exists());
+
+    // A downloads folder holding anything is state too, not a fresh layout.
+    let other = temp.join("other");
+    fs::create_dir_all(&other).unwrap();
+    let second_runtime = other.join("Runtime");
+    fs::create_dir_all(&second_runtime).unwrap();
+    let second_root = local
+        .join("Nexus AI")
+        .join("Cookbook")
+        .join(project_id(&second_runtime).unwrap());
+    fs::create_dir_all(second_root.join("downloads").join("org--name")).unwrap();
+    fs::write(
+        second_root
+            .join("downloads")
+            .join("org--name")
+            .join("x.gguf"),
+        b"bytes",
+    )
+    .unwrap();
+    let before = tree(&second_root);
+    let error = CookbookPaths::for_project(&local, &second_runtime)
+        .expect_err("a populated downloads folder without a marker is refused");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(tree(&second_root), before, "the refusal changes nothing");
+    assert!(!second_root.join("runtime-folder.txt").exists());
+}
+
+#[test]
+fn empty_root_without_marker_is_adopted() {
+    let temp = TempDir::new("empty-root");
+    let (local, runtime) = runtime_folders(&temp);
+    let root = local
+        .join("Nexus AI")
+        .join("Cookbook")
+        .join(project_id(&runtime).unwrap());
+    // A partial start left the empty folders behind: still a fresh root.
+    fs::create_dir_all(root.join("downloads")).unwrap();
+    fs::create_dir_all(root.join("tls")).unwrap();
+
+    let paths = CookbookPaths::for_project(&local, &runtime).expect("an empty root is adopted");
+    assert_eq!(paths.root(), root);
+    assert!(root.join("runtime-folder.txt").is_file());
+    assert_eq!(
+        fs::read_to_string(root.join("runtime-folder.txt")).unwrap(),
+        runtime.canonicalize().unwrap().to_string_lossy()
+    );
+    assert!(paths.downloads_dir().is_dir() && paths.tls_dir().is_dir());
+    assert_eq!(tree(&root.join("downloads")), Vec::new());
+}
+
+#[test]
+fn accepted_repo_ids_round_trip_through_the_folder_name() {
+    let temp = TempDir::new("round-trip");
+    let paths = fresh_paths(&temp);
+    let ids = [
+        "org/name",
+        "a/b",
+        "a/b-c",
+        "0rg/n_a.me-1",
+        "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+        "bartowski/arcee-ai_Trinity-Nano-Preview-GGUF",
+        "a/b--c",
+        "a/b--",
+        "Qwen/Qwen2.5-0.5B-Instruct-GGUF-q4_0",
+        "TheBloke/Mistral-7B-Instruct-v0.2-GGUF",
+        "microsoft/Phi-3-mini-4k-instruct-gguf",
+        "nomic-ai/nomic-embed-text-v1.5-GGUF",
+        "google/gemma-2-2b-it-GGUF",
+        "meta-llama/Llama-3.2-3B-Instruct",
+        "unsloth/Qwen2.5-Coder-7B-Instruct-bnb-4bit",
+        "lmstudio-community/Meta-Llama-3.1-8B-Instruct-GGUF",
+        "x/y-z",
+        "9/8",
+        "a.b/c.d",
+        "a_b/c_d",
+    ];
+    assert_eq!(ids.len(), 20, "the table is the contract");
+    for id in ids {
+        let dir = paths
+            .repo_dir(id)
+            .unwrap_or_else(|error| panic!("{id}: {error}"));
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let (org, rest) = name
+            .split_once("--")
+            .unwrap_or_else(|| panic!("{id}: the folder name has no `--`"));
+        // `/cached` reverses the mapping exactly this way.
+        assert_eq!(format!("{org}/{rest}"), id, "folder {name} under {id}");
+        assert_eq!(
+            paths.repo_dir(&format!("{org}/{rest}")).unwrap(),
+            dir,
+            "the reversed id owns the same folder"
+        );
+    }
 }
 
 #[test]
@@ -654,6 +871,23 @@ async fn nested_acquisition_panics_in_debug() {
     let locks = KeyedLocks::new();
     let _first = locks.lock("repo:org/name").await;
     let _second = locks.lock("model:m:7b").await;
+}
+
+// The same rule for a spawned task: there the holder is the task id, which has
+// to survive the worker threads the task may move between.
+#[cfg(debug_assertions)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nested_acquisition_in_a_spawned_task_panics_in_debug() {
+    let locks = Arc::new(KeyedLocks::new());
+    let task = tokio::spawn({
+        let locks = Arc::clone(&locks);
+        async move {
+            let _first = locks.lock("repo:org/name").await;
+            let _second = locks.lock("model:m:7b").await;
+        }
+    });
+    let error = task.await.expect_err("the nested acquisition must panic");
+    assert!(error.is_panic(), "a panic, not a cancellation: {error}");
 }
 
 #[test]

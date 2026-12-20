@@ -260,10 +260,18 @@ pub fn active_params_b(model: &Value) -> f64 {
 /// Estimated VRAM in GiB. All weights are loaded even for MoE; the KV cache
 /// scales with active parameters and context length.
 pub fn estimate_memory_gb(model: &Value, quant: &str, ctx: i64) -> f64 {
+    estimate_memory_gb_f64(model, quant, ctx as f64)
+}
+
+/// [`estimate_memory_gb`] with a context length Python may hold as a float
+/// (`model.get("context_length")` is whatever number the catalog carries).
+/// `models.py:184` multiplies that number in as-is, so an int and its exact
+/// float produce the same f64 here; the name keeps that reachability explicit.
+pub fn estimate_memory_gb_f64(model: &Value, quant: &str, ctx: f64) -> f64 {
     let pb = params_b(model);
     let bpp = quant_value(QUANT_BPP, quant).unwrap_or(0.58);
     let kv_params = active_params_b(model);
-    pb * bpp + 0.000008 * kv_params * ctx as f64 + 0.5
+    pb * bpp + 0.000008 * kv_params * ctx + 0.5
 }
 
 /// Best quant that fits `budget_gb`, halving the context down to 1024 when the

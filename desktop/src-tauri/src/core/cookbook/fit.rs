@@ -11,8 +11,8 @@ use serde_json::{Map, Value};
 
 use super::models::{
     Boundary, QUANT_BYTES_PER_PARAM, QUANT_QUALITY_PENALTY, QUANT_SPEED_MULT, active_params_b,
-    catalog, estimate_memory_gb, has_bounded, infer_use_case, is_prequantized, params_b, py_round,
-    quant_value, truthy,
+    catalog, estimate_memory_gb_f64, has_bounded, infer_use_case, is_prequantized, params_b,
+    py_round, quant_value, truthy,
 };
 
 /// The `system` dict `detect_system` returns, key order included.
@@ -228,6 +228,41 @@ impl Score {
         match self {
             Score::Int(value) => Value::from(value),
             Score::Float(value) => Value::from(value),
+        }
+    }
+}
+
+/// A context length that remembers whether Python kept it as an int or a float.
+/// `model.get("context_length", 4096)` passes catalog numbers through verbatim,
+/// so `8192.0` stays a float through `min(...)`, `// 2`, the memory estimate and
+/// the emitted row.
+#[derive(Clone, Copy, Debug)]
+enum Ctx {
+    Int(i64),
+    Float(f64),
+}
+
+impl Ctx {
+    fn as_f64(self) -> f64 {
+        match self {
+            Ctx::Int(value) => value as f64,
+            Ctx::Float(value) => value,
+        }
+    }
+
+    /// Python `ctx // 2`, which keeps the kind. Context lengths are positive, so
+    /// floor and truncation agree for the int arm.
+    fn half(self) -> Ctx {
+        match self {
+            Ctx::Int(value) => Ctx::Int(value / 2),
+            Ctx::Float(value) => Ctx::Float((value / 2.0).floor()),
+        }
+    }
+
+    fn to_value(self) -> Value {
+        match self {
+            Ctx::Int(value) => Value::from(value),
+            Ctx::Float(value) => Value::from(value),
         }
     }
 }
@@ -456,15 +491,15 @@ fn fit_score(required: f64, available: f64) -> Score {
 }
 
 /// `_context_score`: full credit at the use case's context target.
-fn context_score(ctx: i64, use_case: &str) -> Score {
+fn context_score(ctx: f64, use_case: &str) -> Score {
     let target = CONTEXT_TARGET
         .iter()
         .find(|(name, _)| *name == use_case)
         .map(|(_, target)| *target)
         .unwrap_or(4096) as f64;
-    if ctx as f64 >= target {
+    if ctx >= target {
         Score::Int(100)
-    } else if ctx as f64 >= target / 2.0 {
+    } else if ctx >= target / 2.0 {
         Score::Int(70)
     } else {
         Score::Int(30)
@@ -484,11 +519,11 @@ fn use_case_weights(use_case: &str) -> (f64, f64, f64, f64) {
 fn try_quant_at(
     model: &Value,
     quant: &str,
-    ctx: i64,
+    ctx: Ctx,
     gpu_vram: f64,
     available_ram: f64,
-) -> Option<(&'static str, String, i64, f64)> {
-    let mut memory = estimate_memory_gb(model, quant, ctx);
+) -> Option<(&'static str, String, Ctx, f64)> {
+    let mut memory = estimate_memory_gb_f64(model, quant, ctx.as_f64());
     if gpu_vram > 0.0 && memory <= gpu_vram {
         return Some(("gpu", quant.to_string(), ctx, memory));
     }
@@ -498,9 +533,9 @@ fn try_quant_at(
     if gpu_vram <= 0.0 && memory <= available_ram {
         return Some(("cpu_only", quant.to_string(), ctx, memory));
     }
-    let mut cur_ctx = ctx / 2;
-    while cur_ctx >= 1024 {
-        memory = estimate_memory_gb(model, quant, cur_ctx);
+    let mut cur_ctx = ctx.half();
+    while cur_ctx.as_f64() >= 1024.0 {
+        memory = estimate_memory_gb_f64(model, quant, cur_ctx.as_f64());
         if gpu_vram > 0.0 && memory <= gpu_vram {
             return Some(("gpu", quant.to_string(), cur_ctx, memory));
         }
@@ -512,13 +547,19 @@ fn try_quant_at(
             };
             return Some((run_mode, quant.to_string(), cur_ctx, memory));
         }
-        cur_ctx /= 2;
+        cur_ctx = cur_ctx.half();
     }
     None
 }
 
 /// Leftmost match of `(?:…)(\d{1,2})` over `alternatives`, in Python's
 /// alternation order, with the greedy two-digit preference.
+///
+/// Separator invariant: `_quant_bits` strips every `-`, `_` and space before it
+/// calls this (`fit.py:247`), so the optional separator branch is dead there and
+/// only `_native_quant`'s raw text relies on it ("gptq-4bit", "awq_8bit"). The
+/// two callers must keep that split; do not strip separators before the
+/// `_native_quant` calls, or "GPTQ-Int4" would stop being recognizable.
 fn search_bit_width(text: &str, alternatives: &[&str]) -> Option<String> {
     for (position, _) in text.char_indices() {
         for alternative in alternatives {
@@ -586,6 +627,10 @@ fn search_digits_before_bit(text: &str) -> Option<String> {
 }
 
 /// `_quant_bits`: approximate bit width of a quant label, 0 when unknown.
+///
+/// The label is stripped of `-`, `_` and spaces first, exactly like
+/// `fit.py:247`; that is what makes [`search_bit_width`]'s optional separator
+/// dead on this path.
 fn quant_bits(quant: &str) -> i64 {
     let upper = quant.to_uppercase().replace(['-', '_', ' '], "");
     if upper.starts_with("Q8")
@@ -868,15 +913,24 @@ pub fn analyze_model(
     // offload budget is zeroed (fit.py:311-317).
     let gpu_only = truthy(system.get("gpu_only")) && has_gpu && gpu_vram > 0.0;
     let effective_ram = if gpu_only { 0.0 } else { available_ram };
-    let is_moe = truthy(model.get("is_moe"));
-    let model_ctx = model
-        .get("context_length")
-        .and_then(Value::as_i64)
-        .filter(|ctx| *ctx != 0)
-        .unwrap_or(4096);
+    let is_moe = model.get("is_moe").cloned().unwrap_or(Value::Bool(false));
+    // `model.get("context_length", 4096) or 4096`: the catalog number keeps its
+    // JSON kind, so a float context stays a float into min(), the memory
+    // estimate and the emitted row.
+    let model_ctx = match model.get("context_length") {
+        Some(Value::Number(number)) if number.as_f64().is_some_and(|value| value != 0.0) => {
+            match number.as_i64() {
+                Some(value) => Ctx::Int(value),
+                None => Ctx::Float(number.as_f64().unwrap_or(4096.0)),
+            }
+        }
+        _ => Ctx::Int(4096),
+    };
     let target_context = target_context.unwrap_or(0);
-    let ctx = if target_context > 0 {
-        model_ctx.min(target_context)
+    // Python min(model_ctx, target_context) returns the target only when it is
+    // strictly smaller; a tie keeps the model's own kind.
+    let ctx = if target_context > 0 && (target_context as f64) < model_ctx.as_f64() {
+        Ctx::Int(target_context)
     } else {
         model_ctx
     };
@@ -941,7 +995,7 @@ pub fn analyze_model(
         try_quant_at(model, &quant_to_try, ctx, effective_vram, offload_budget)
     else {
         // Surface the model with a "too_tight" badge instead of dropping it.
-        let oversized_required = estimate_memory_gb(model, &quant_to_try, ctx);
+        let oversized_required = estimate_memory_gb_f64(model, &quant_to_try, ctx.as_f64());
         let mut row = Map::new();
         row.insert(
             "name".to_string(),
@@ -956,12 +1010,12 @@ pub fn analyze_model(
             model.get("parameter_count").cloned().unwrap_or(Value::Null),
         );
         row.insert("params_b".to_string(), Value::from(py_round(pb, 1)));
-        row.insert("is_moe".to_string(), Value::Bool(is_moe));
+        row.insert("is_moe".to_string(), is_moe);
         row.insert("use_case".to_string(), Value::from(model_use_case));
         row.insert("fit_level".to_string(), Value::from("too_tight"));
         row.insert("run_mode".to_string(), Value::from("no_fit"));
         row.insert("quant".to_string(), Value::from(quant_to_try));
-        row.insert("context".to_string(), Value::from(ctx));
+        row.insert("context".to_string(), ctx.to_value());
         row.insert(
             "required_gb".to_string(),
             Value::from(py_round(oversized_required, 1)),
@@ -981,7 +1035,7 @@ pub fn analyze_model(
                 .cloned()
                 .unwrap_or_else(empty_array),
         );
-        row.insert("context_length".to_string(), Value::from(model_ctx));
+        row.insert("context_length".to_string(), model_ctx.to_value());
         row.insert(
             "target_context".to_string(),
             target_context_value(target_context),
@@ -1033,7 +1087,7 @@ pub fn analyze_model(
     let quality = quality_score(model, &quant, score_use_case);
     let speed = speed_score(tps, score_use_case);
     let fit = fit_score(required_gb, budget);
-    let context = context_score(fit_ctx, score_use_case);
+    let context = context_score(fit_ctx.as_f64(), score_use_case);
 
     let (weight_quality, weight_speed, weight_fit, weight_context) =
         use_case_weights(score_use_case);
@@ -1062,12 +1116,12 @@ pub fn analyze_model(
         model.get("parameter_count").cloned().unwrap_or(Value::Null),
     );
     row.insert("params_b".to_string(), Value::from(py_round(pb, 1)));
-    row.insert("is_moe".to_string(), Value::Bool(is_moe));
+    row.insert("is_moe".to_string(), is_moe);
     row.insert("use_case".to_string(), Value::from(model_use_case));
     row.insert("fit_level".to_string(), Value::from(fit_level));
     row.insert("run_mode".to_string(), Value::from(run_mode));
     row.insert("quant".to_string(), Value::from(quant));
-    row.insert("context".to_string(), Value::from(fit_ctx));
+    row.insert("context".to_string(), fit_ctx.to_value());
     row.insert(
         "required_gb".to_string(),
         Value::from(py_round(required_gb, 1)),
@@ -1082,7 +1136,7 @@ pub fn analyze_model(
             .cloned()
             .unwrap_or_else(empty_array),
     );
-    row.insert("context_length".to_string(), Value::from(model_ctx));
+    row.insert("context_length".to_string(), model_ctx.to_value());
     row.insert(
         "release_date".to_string(),
         model

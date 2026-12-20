@@ -291,6 +291,96 @@ fn row_for(model: &Value, system: &System) -> Value {
         .unwrap_or_else(|| panic!("{} did not produce a row", model["name"]))
 }
 
+fn assert_same(got: &Value, want: &Value, label: &str) {
+    if let Some(found) = diff(got, want, label) {
+        panic!("{found}");
+    }
+}
+
+/// A synthetic 7B model whose only varying field is `context_length`, scored
+/// against the `cpu-64g` profile.
+fn synthetic_at_context(context_length: Value) -> Value {
+    let mut model = synthetic_model("vendor/synthetic-7b", "vendor");
+    model["context_length"] = context_length;
+    model
+}
+
+fn expected_row(json_text: &str) -> Value {
+    serde_json::from_str(json_text).expect("expected row json")
+}
+
+// Expected rows printed by the unchanged Python scorer:
+//   python -B -c "import sys; sys.path.insert(0,'backend/services/cookbook');
+//     from hwfit.fit import analyze_model; ..." with the cpu-64g profile and the
+//   synthetic model above (analyze_model(model, system)).
+const PY_INT_CONTEXT: &str = r#"{"name":"vendor/synthetic-7b","provider":"vendor","parameter_count":"7B","params_b":7.0,"is_moe":false,"use_case":"chat","fit_level":"marginal","run_mode":"cpu_only","quant":"Q4_K_M","context":8192,"required_gb":5.0,"speed_tps":11.5,"score":60.3,"scores":{"quality":70.0,"speed":28.7,"fit":67.8,"context":100},"gguf_sources":[],"context_length":8192,"release_date":"2026-01-02","target_context":null}"#;
+
+const PY_FLOAT_CONTEXT: &str = r#"{"name":"vendor/synthetic-7b","provider":"vendor","parameter_count":"7B","params_b":7.0,"is_moe":false,"use_case":"chat","fit_level":"marginal","run_mode":"cpu_only","quant":"Q4_K_M","context":8192.0,"required_gb":5.0,"speed_tps":11.5,"score":60.3,"scores":{"quality":70.0,"speed":28.7,"fit":67.8,"context":100},"gguf_sources":[],"context_length":8192.0,"release_date":"2026-01-02","target_context":null}"#;
+
+const PY_FLOAT_CONTEXT_TARGET_SMALLER: &str = r#"{"name":"vendor/synthetic-7b","provider":"vendor","parameter_count":"7B","params_b":7.0,"is_moe":false,"use_case":"chat","fit_level":"marginal","run_mode":"cpu_only","quant":"Q4_K_M","context":4096,"required_gb":4.8,"speed_tps":11.5,"score":60.2,"scores":{"quality":70.0,"speed":28.7,"fit":67.5,"context":100},"gguf_sources":[],"context_length":8192.0,"release_date":"2026-01-02","target_context":4096}"#;
+
+const PY_FLOAT_CONTEXT_TARGET_BIGGER: &str = r#"{"name":"vendor/synthetic-7b","provider":"vendor","parameter_count":"7B","params_b":7.0,"is_moe":false,"use_case":"chat","fit_level":"marginal","run_mode":"cpu_only","quant":"Q4_K_M","context":8192.0,"required_gb":5.0,"speed_tps":11.5,"score":60.3,"scores":{"quality":70.0,"speed":28.7,"fit":67.8,"context":100},"gguf_sources":[],"context_length":8192.0,"release_date":"2026-01-02","target_context":16384}"#;
+
+const PY_IS_MOE_ONE: &str = r#"{"name":"vendor/synthetic-7b","provider":"vendor","parameter_count":"7B","params_b":7.0,"is_moe":1,"use_case":"chat","fit_level":"marginal","run_mode":"cpu_only","quant":"Q4_K_M","context":8192,"required_gb":5.0,"speed_tps":11.5,"score":60.3,"scores":{"quality":70.0,"speed":28.7,"fit":67.8,"context":100},"gguf_sources":[],"context_length":8192,"release_date":"2026-01-02","target_context":null}"#;
+
+const PY_IS_MOE_STRING: &str = r#"{"name":"vendor/synthetic-7b","provider":"vendor","parameter_count":"7B","params_b":7.0,"is_moe":"false","use_case":"chat","fit_level":"marginal","run_mode":"cpu_only","quant":"Q4_K_M","context":8192,"required_gb":5.0,"speed_tps":11.5,"score":60.3,"scores":{"quality":70.0,"speed":28.7,"fit":67.8,"context":100},"gguf_sources":[],"context_length":8192,"release_date":"2026-01-02","target_context":null}"#;
+
+const PY_IS_MOE_ABSENT: &str = r#"{"name":"vendor/synthetic-7b","provider":"vendor","parameter_count":"7B","params_b":7.0,"is_moe":false,"use_case":"chat","fit_level":"marginal","run_mode":"cpu_only","quant":"Q4_K_M","context":8192,"required_gb":5.0,"speed_tps":11.5,"score":60.3,"scores":{"quality":70.0,"speed":28.7,"fit":67.8,"context":100},"gguf_sources":[],"context_length":8192,"release_date":"2026-01-02","target_context":null}"#;
+
+#[test]
+fn float_context_length_is_kept_as_float() {
+    // fit.py keeps model.get("context_length", 4096) as whatever number it is,
+    // so a JSON float survives min(), the memory estimate and the row.
+    let system = profile_system("cpu-64g");
+    let model = synthetic_at_context(Value::from(8192.0));
+    let row = row_for(&model, &system);
+    assert_same(&row, &expected_row(PY_FLOAT_CONTEXT), "float context");
+    // min(model_ctx, target_context) in Python returns target_context only when
+    // it is strictly smaller; a tie keeps the model's kind.
+    let smaller =
+        analyze_model(&model, &system, None, None, Some(4096)).expect("row at target 4096");
+    assert_same(
+        &smaller,
+        &expected_row(PY_FLOAT_CONTEXT_TARGET_SMALLER),
+        "float context, smaller target",
+    );
+    let bigger =
+        analyze_model(&model, &system, None, None, Some(16384)).expect("row at target 16384");
+    assert_same(
+        &bigger,
+        &expected_row(PY_FLOAT_CONTEXT_TARGET_BIGGER),
+        "float context, bigger target",
+    );
+}
+
+#[test]
+fn int_context_length_stays_int() {
+    let system = profile_system("cpu-64g");
+    let model = synthetic_at_context(Value::from(8192));
+    let row = row_for(&model, &system);
+    assert_same(&row, &expected_row(PY_INT_CONTEXT), "int context");
+}
+
+#[test]
+fn is_moe_is_emitted_verbatim() {
+    // fit.py emits model.get("is_moe", False) itself, not its truthiness, so a
+    // non-bool value such as 1 or "false" reaches the row unchanged even though
+    // scoring still treats it as truthy.
+    let system = profile_system("cpu-64g");
+    for (value, expected) in [
+        (Some(Value::from(1)), PY_IS_MOE_ONE),
+        (Some(Value::from("false")), PY_IS_MOE_STRING),
+        (None, PY_IS_MOE_ABSENT),
+    ] {
+        let mut model = synthetic_at_context(Value::from(8192));
+        if let Some(value) = value {
+            model["is_moe"] = value;
+        }
+        let row = row_for(&model, &system);
+        assert_same(&row, &expected_row(expected), "is_moe");
+    }
+}
+
 #[test]
 fn equal_score_and_equal_version_key_keep_catalog_order() {
     let system = profile_system("cpu-64g");

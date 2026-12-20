@@ -1,0 +1,23 @@
+# Stage 4 replay: the Docker agent talks to the Cookbook TLS listener that
+# runs inside the standalone Rust `nexus-core` binary on the host. Use as the
+# third file after docker-compose.record.yml:
+#
+#   docker compose -p nexus-record -f docker-compose.yml \
+#     -f docker-compose.record.yml -f docker-compose.record-cookbook-tls.yml ...
+#
+# rust/stage4/start-rust-core.mjs passes NEXUS_COOKBOOK_CA_FILE (the cert.pem
+# that `nexus-core --init-tls` just created in a fresh temp state root) in the
+# Compose child environment. The agent verifies the listener against exactly
+# that certificate before it sends the service key.
+#
+# No Compose `override` marker anywhere: Compose merges `environment` by
+# variable name and `volumes` by target, so the base file's
+# NEXUS_SERVICE_KEY, REDIS_URL and CHROMA_URL survive. The override marker
+# would replace the whole list and drop them.
+services:
+  agent:
+    environment:
+      - COOKBOOK_SERVICE_URL=https://host.docker.internal:18106
+      - NODE_EXTRA_CA_CERTS=/run/nexus/cookbook-ca.pem
+    volumes:
+      - ${NEXUS_COOKBOOK_CA_FILE:?Set NEXUS_COOKBOOK_CA_FILE to the cert.pem nexus-core --init-tls created}:/run/nexus/cookbook-ca.pem:ro

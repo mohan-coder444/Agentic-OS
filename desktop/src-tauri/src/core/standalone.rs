@@ -13,13 +13,29 @@
 // parsed, dropped, and never printed (Decision 6).
 
 use std::fmt;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use axum::Router;
 
+use super::cookbook::hardware::{HardwareProbe, WindowsProbe, fixed_probe_from_file};
+use super::cookbook::paths::CookbookPaths;
+use super::cookbook::tls::{TlsMaterial, ensure_material};
 use super::db::{REPLAY_DATABASE, database_name};
 use crate::gateway::config::{RedisTarget, Secret, read_env_file, required};
 use crate::server::Server;
+
+/// The Cookbook quartet: the two ports it listens on, the state root the
+/// routes keep their files in, and where the host's Ollama answers. All
+/// four flags travel together or not at all.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CookbookArgs {
+    pub port: u16,
+    pub port_tls: u16,
+    pub state_dir: PathBuf,
+    pub ollama_port: u16,
+}
 
 /// The `nexus-core` command line. Secrets are never flags: the JWT
 /// secret and service key come from the env files, the Redis password
@@ -34,16 +50,85 @@ pub struct CoreArgs {
     pub redis_port: u16,
     pub replay: bool,
     pub project_id: Option<String>,
+    /// The Cookbook quartet, or `None` when the binary serves only auth
+    /// and chat.
+    pub cookbook: Option<CookbookArgs>,
+    /// The recorded hardware profile `--replay` scores against. Refused
+    /// outside replay, because the real probe must read this machine.
+    pub hardware_profile: Option<PathBuf>,
+}
+
+/// What `nexus-core` was asked to do. `--init-tls` is an early mode: it
+/// creates the Cookbook's certificate material and exits without reading
+/// any env file, touching Mongo or binding a port, so the replay starter
+/// can run it before Compose mounts `cert.pem`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CoreCommand {
+    Serve(CoreArgs),
+    InitTls { state_dir: PathBuf },
 }
 
 fn flag_error(flag: &str) -> String {
     format!("missing or invalid value for {flag}")
 }
 
+/// Parses the whole `nexus-core` command line: `--init-tls` selects the
+/// early mode, anything else is the serving mode.
+pub fn parse_core_command(raw: &[String]) -> Result<CoreCommand, String> {
+    if raw.iter().any(|argument| argument == "--init-tls") {
+        return parse_init_tls_args(raw).map(|state_dir| CoreCommand::InitTls { state_dir });
+    }
+    parse_core_args(raw).map(CoreCommand::Serve)
+}
+
+/// Parses `--init-tls`: it accepts `--cookbook-state-dir` and nothing else,
+/// because the mode must not need ports, env files or a database. Errors
+/// name the flag and never the value.
+fn parse_init_tls_args(raw: &[String]) -> Result<PathBuf, String> {
+    let mut state_dir: Option<PathBuf> = None;
+    let mut init_tls = false;
+    let mut i = 0;
+    while i < raw.len() {
+        let flag = raw[i].as_str();
+        match flag {
+            "--init-tls" => {
+                if init_tls {
+                    return Err(format!("duplicate value for {flag}"));
+                }
+                init_tls = true;
+                i += 1;
+            }
+            "--cookbook-state-dir" => {
+                if state_dir.is_some() {
+                    return Err(format!("duplicate value for {flag}"));
+                }
+                let Some(value) = raw.get(i + 1) else {
+                    return Err(flag_error(flag));
+                };
+                if value.is_empty() {
+                    return Err(flag_error(flag));
+                }
+                state_dir = Some(PathBuf::from(value));
+                i += 2;
+            }
+            // The offending token itself is never echoed: it could be a
+            // secret passed by mistake.
+            _ if flag.starts_with("--") => {
+                return Err(format!(
+                    "--init-tls accepts only --cookbook-state-dir, not {flag}"
+                ));
+            }
+            _ => return Err("unknown argument".to_string()),
+        }
+    }
+    state_dir.ok_or_else(|| flag_error("--cookbook-state-dir"))
+}
+
 /// Parses `nexus-core` flags. Every error names the flag only: an
 /// unknown argument's value is never echoed, because it might be a
-/// secret passed by mistake. Both ports must be present and
-/// different; each flag may appear once.
+/// secret passed by mistake. Both base ports must be present and
+/// different; each flag may appear once. The Cookbook quartet is all or
+/// nothing, and all four ports must differ.
 pub fn parse_core_args(raw: &[String]) -> Result<CoreArgs, String> {
     let mut port_auth: Option<u16> = None;
     let mut port_chat: Option<u16> = None;
@@ -52,6 +137,11 @@ pub fn parse_core_args(raw: &[String]) -> Result<CoreArgs, String> {
     let mut redis: Option<(String, u16)> = None;
     let mut replay = false;
     let mut project_id: Option<String> = None;
+    let mut port_cookbook: Option<u16> = None;
+    let mut port_cookbook_tls: Option<u16> = None;
+    let mut cookbook_state_dir: Option<PathBuf> = None;
+    let mut ollama_port: Option<u16> = None;
+    let mut hardware_profile: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < raw.len() {
@@ -74,6 +164,11 @@ pub fn parse_core_args(raw: &[String]) -> Result<CoreArgs, String> {
                 | "--gateway-env"
                 | "--redis"
                 | "--project-id"
+                | "--port-cookbook"
+                | "--port-cookbook-tls"
+                | "--cookbook-state-dir"
+                | "--ollama-port"
+                | "--hardware-profile"
         );
         if !known {
             // Deliberately no echo of the offending token.
@@ -125,6 +220,36 @@ pub fn parse_core_args(raw: &[String]) -> Result<CoreArgs, String> {
                 }
                 project_id = Some(value.clone());
             }
+            "--port-cookbook" => {
+                if port_cookbook.is_some() {
+                    return Err(format!("duplicate value for {flag}"));
+                }
+                port_cookbook = Some(value.parse().map_err(|_| flag_error(flag))?);
+            }
+            "--port-cookbook-tls" => {
+                if port_cookbook_tls.is_some() {
+                    return Err(format!("duplicate value for {flag}"));
+                }
+                port_cookbook_tls = Some(value.parse().map_err(|_| flag_error(flag))?);
+            }
+            "--cookbook-state-dir" => {
+                if cookbook_state_dir.is_some() {
+                    return Err(format!("duplicate value for {flag}"));
+                }
+                cookbook_state_dir = Some(PathBuf::from(value));
+            }
+            "--ollama-port" => {
+                if ollama_port.is_some() {
+                    return Err(format!("duplicate value for {flag}"));
+                }
+                ollama_port = Some(value.parse().map_err(|_| flag_error(flag))?);
+            }
+            "--hardware-profile" => {
+                if hardware_profile.is_some() {
+                    return Err(format!("duplicate value for {flag}"));
+                }
+                hardware_profile = Some(PathBuf::from(value));
+            }
             _ => unreachable!("checked against the known list above"),
         }
         i += 2;
@@ -132,10 +257,58 @@ pub fn parse_core_args(raw: &[String]) -> Result<CoreArgs, String> {
 
     let port_auth = port_auth.ok_or_else(|| flag_error("--port-auth"))?;
     let port_chat = port_chat.ok_or_else(|| flag_error("--port-chat"))?;
-    if port_auth == port_chat {
-        return Err("--port-auth and --port-chat must be different ports".to_string());
-    }
     let (redis_host, redis_port) = redis.ok_or_else(|| flag_error("--redis"))?;
+
+    let cookbook = match (
+        port_cookbook,
+        port_cookbook_tls,
+        cookbook_state_dir,
+        ollama_port,
+    ) {
+        (None, None, None, None) => None,
+        (Some(port), Some(port_tls), Some(state_dir), Some(ollama_port)) => Some(CookbookArgs {
+            port,
+            port_tls,
+            state_dir,
+            ollama_port,
+        }),
+        (port, port_tls, state_dir, ollama_port) => {
+            // A partial set is refused: name the first flag that is missing
+            // in canonical order, never a value.
+            let missing = [
+                ("--port-cookbook", port.is_some()),
+                ("--port-cookbook-tls", port_tls.is_some()),
+                ("--cookbook-state-dir", state_dir.is_some()),
+                ("--ollama-port", ollama_port.is_some()),
+            ]
+            .into_iter()
+            .find(|(_, present)| !present)
+            .map(|(flag, _)| flag)
+            .expect("a partial quartet has a missing flag");
+            return Err(flag_error(missing));
+        }
+    };
+
+    // Replay scores against a recorded profile; the real probe reads this
+    // machine and has no business in a replay.
+    if hardware_profile.is_some() && !replay {
+        return Err("--hardware-profile needs --replay".to_string());
+    }
+
+    let mut ports = vec![("--port-auth", port_auth), ("--port-chat", port_chat)];
+    if let Some(cookbook) = &cookbook {
+        ports.push(("--port-cookbook", cookbook.port));
+        ports.push(("--port-cookbook-tls", cookbook.port_tls));
+    }
+    for (index, (flag, port)) in ports.iter().enumerate() {
+        if let Some((other_flag, _)) = ports[index + 1..]
+            .iter()
+            .find(|(_, other_port)| other_port == port)
+        {
+            return Err(format!("{flag} and {other_flag} must be different ports"));
+        }
+    }
+
     Ok(CoreArgs {
         port_auth,
         port_chat,
@@ -145,7 +318,39 @@ pub fn parse_core_args(raw: &[String]) -> Result<CoreArgs, String> {
         redis_port,
         replay,
         project_id,
+        cookbook,
+        hardware_profile,
     })
+}
+
+/// The state root's paths, with `CookbookPaths`' link and shape rules
+/// applied. Kept here so the binary and the tests share one definition.
+pub fn cookbook_paths(state_dir: &Path) -> io::Result<CookbookPaths> {
+    CookbookPaths::new(state_dir.to_path_buf())
+}
+
+/// `--init-tls`: ensures `<state-dir>\tls\{cert.pem,key.pem}` exist and
+/// returns them. `state_dir` is the Cookbook state root, exactly as the
+/// desktop passes it to `CookbookPaths::new`.
+pub fn init_tls_material(state_dir: &Path) -> io::Result<TlsMaterial> {
+    ensure_material(&cookbook_paths(state_dir)?.tls_dir())
+}
+
+/// Chooses the hardware probe: the pinned profile in replay (which must be
+/// given), the real Windows probe otherwise. Errors name the flag only.
+pub fn cookbook_probe(
+    replay: bool,
+    profile: Option<&Path>,
+) -> Result<Arc<dyn HardwareProbe>, String> {
+    if !replay {
+        return Ok(Arc::new(WindowsProbe::discover()));
+    }
+    match profile {
+        Some(path) => fixed_probe_from_file(path)
+            .map(|probe| Arc::new(probe) as Arc<dyn HardwareProbe>)
+            .map_err(|error| format!("--hardware-profile: {error}")),
+        None => Err("--replay needs --hardware-profile for the Cookbook".to_string()),
+    }
 }
 
 /// A configuration failure. The message names a file, a variable or a
@@ -331,6 +536,8 @@ pub fn check_replay_database(uri: &str, replay: bool) -> Result<(), CoreConfigEr
 pub struct CoreServers {
     auth: Server,
     chat: Server,
+    cookbook: Option<Server>,
+    cookbook_tls: Option<Server>,
 }
 
 impl fmt::Debug for CoreServers {
@@ -338,6 +545,8 @@ impl fmt::Debug for CoreServers {
         f.debug_struct("CoreServers")
             .field("auth_port", &self.auth.port())
             .field("chat_port", &self.chat.port())
+            .field("cookbook_port", &self.cookbook_port())
+            .field("cookbook_tls_port", &self.cookbook_tls_port())
             .finish_non_exhaustive()
     }
 }
@@ -351,29 +560,99 @@ impl CoreServers {
         self.chat.port()
     }
 
+    /// The Cookbook HTTP port, when the quartet was given.
+    pub fn cookbook_port(&self) -> Option<u16> {
+        self.cookbook.as_ref().map(Server::port)
+    }
+
+    /// The Cookbook read-only TLS port, when the quartet was given.
+    pub fn cookbook_tls_port(&self) -> Option<u16> {
+        self.cookbook_tls.as_ref().map(Server::port)
+    }
+
     pub async fn shutdown(self) {
         self.auth.shutdown().await;
         self.chat.shutdown().await;
+        if let Some(cookbook) = self.cookbook {
+            cookbook.shutdown().await;
+        }
+        if let Some(cookbook_tls) = self.cookbook_tls {
+            cookbook_tls.shutdown().await;
+        }
     }
 }
 
-/// Serves the auth and chat routers, each on both loopback addresses
-/// or neither (the Stage 1/2 bind). All or nothing across the pair:
-/// if the chat bind fails, the auth listeners are shut down before
-/// the error returns, so a failed start leaves no port held.
+/// The Cookbook pair: the full keyed router on HTTP for the gateway, the
+/// read-only gate around that same router on TLS for the Docker agent, and
+/// where each listens. The certificate `material` is the one `--init-tls`
+/// wrote, so both the listener and the agent's trust anchor agree.
+pub struct CookbookServe {
+    pub http: Router,
+    pub tls: Router,
+    pub port: u16,
+    pub tls_port: u16,
+    pub material: TlsMaterial,
+}
+
+/// Serves auth and chat, each on both loopback addresses or neither (the
+/// Stage 1/2 bind). All or nothing across the pair: if the chat bind fails,
+/// the auth listeners are shut down before the error returns, so a failed
+/// start leaves no port held.
 pub async fn serve_core(
     auth: Router,
     chat: Router,
     auth_port: u16,
     chat_port: u16,
 ) -> Result<CoreServers, crate::server::Error> {
+    serve_core_with_cookbook(auth, chat, auth_port, chat_port, None).await
+}
+
+/// [`serve_core`] plus the optional Cookbook pair. The Cookbook pair is all
+/// or nothing within itself — if either bind fails, the one that did bind is
+/// shut down — and the whole set is all or nothing: a failed Cookbook bind
+/// releases the HTTP port and the auth and chat servers too.
+pub async fn serve_core_with_cookbook(
+    auth: Router,
+    chat: Router,
+    auth_port: u16,
+    chat_port: u16,
+    cookbook: Option<CookbookServe>,
+) -> Result<CoreServers, crate::server::Error> {
     let auth_server = crate::server::serve_router(auth, auth_port).await?;
-    match crate::server::serve_router(chat, chat_port).await {
-        Ok(chat_server) => Ok(CoreServers {
+    let chat_server = match crate::server::serve_router(chat, chat_port).await {
+        Ok(chat_server) => chat_server,
+        Err(error) => {
+            auth_server.shutdown().await;
+            return Err(error);
+        }
+    };
+    let Some(cookbook) = cookbook else {
+        return Ok(CoreServers {
             auth: auth_server,
             chat: chat_server,
+            cookbook: None,
+            cookbook_tls: None,
+        });
+    };
+    let cookbook_server = match crate::server::serve_router(cookbook.http, cookbook.port).await {
+        Ok(server) => server,
+        Err(error) => {
+            chat_server.shutdown().await;
+            auth_server.shutdown().await;
+            return Err(error);
+        }
+    };
+    match crate::server::serve_tls_router(cookbook.tls, cookbook.tls_port, &cookbook.material).await
+    {
+        Ok(cookbook_tls) => Ok(CoreServers {
+            auth: auth_server,
+            chat: chat_server,
+            cookbook: Some(cookbook_server),
+            cookbook_tls: Some(cookbook_tls),
         }),
         Err(error) => {
+            cookbook_server.shutdown().await;
+            chat_server.shutdown().await;
             auth_server.shutdown().await;
             Err(error)
         }

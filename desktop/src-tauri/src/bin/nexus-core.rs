@@ -1,14 +1,23 @@
-// Standalone core: the auth and chat services served from the Rust
-// core in one process, without Tauri or a window. Prints exactly
-// `ready` on stdout once both listeners are up; nothing else ever
-// goes to stdout, and no secret is printed. Secrets come from the
-// env files named by flags and from the `MONGO_URI` environment
-// variable — never from the command line.
+// Standalone core: the auth, chat and Cookbook services served from the
+// Rust core in one process, without Tauri or a window. Prints exactly
+// `ready` on stdout once every requested listener is up; nothing else ever
+// goes to stdout, and no secret is printed. Secrets come from the env
+// files named by flags and from the `MONGO_URI` environment variable —
+// never from the command line.
 //
 // `--replay` refuses any database but `nexus_rust_record` (before any
 // network use) and verifies tokens against a certificate source that
 // always fails without contacting Google: real Google tokens cannot
 // be recorded, so the replay only exercises rejected tokens.
+//
+// Stage 4 adds the Cookbook quartet (`--port-cookbook`,
+// `--port-cookbook-tls`, `--cookbook-state-dir`, `--ollama-port`, all or
+// nothing): the keyed router on HTTP for the gateway and the read-only
+// gate around it on TLS (with the certificate `--init-tls` wrote) for the
+// Docker agent. `--hardware-profile` pins the scoring profile in replay.
+// `--init-tls` is an early mode that only writes `<state-dir>\tls` and
+// exits 0 printing nothing, so the replay starter can run it before
+// Compose mounts `cert.pem`.
 
 use std::io::{Read, Write};
 use std::process::ExitCode;
@@ -16,18 +25,68 @@ use std::sync::Arc;
 
 use nexus_desktop::core::auth::{AuthState, auth_router};
 use nexus_desktop::core::chat::{ChatState, MongoChatStore, chat_router};
+use nexus_desktop::core::cookbook::paths::CookbookPaths;
+use nexus_desktop::core::cookbook::tls::{ensure_material, read_only_router};
+use nexus_desktop::core::cookbook::{CookbookDeps, build_cookbook_context, cookbook_router};
 use nexus_desktop::core::db::Db;
 use nexus_desktop::core::firebase::{GoogleVerifier, IdTokenVerifier, UnavailableCertSource};
 use nexus_desktop::core::standalone::{
-    check_replay_database, load_core_config, mongo_uri_from_env, parse_core_args, serve_core,
+    CookbookServe, CoreArgs, CoreCommand, CoreConfig, check_replay_database, cookbook_probe,
+    init_tls_material, load_core_config, mongo_uri_from_env, parse_core_command,
+    serve_core_with_cookbook,
 };
 use nexus_desktop::gateway::session::RedisClient;
+
+/// Builds the Cookbook pair when the quartet was given. The hardware probe
+/// is chosen first, so a replay without its profile fails before anything
+/// is written. Errors name the flag or the mode, never a value.
+async fn cookbook_setup(
+    args: &CoreArgs,
+    config: &CoreConfig,
+) -> Result<Option<CookbookServe>, String> {
+    let Some(flags) = &args.cookbook else {
+        return Ok(None);
+    };
+    let probe = cookbook_probe(args.replay, args.hardware_profile.as_deref())?;
+    let paths = CookbookPaths::new(flags.state_dir.clone())
+        .map_err(|error| format!("--cookbook-state-dir: {error}"))?;
+    let material = ensure_material(&paths.tls_dir())
+        .map_err(|error| format!("--cookbook-state-dir: {error}"))?;
+    let context = build_cookbook_context(CookbookDeps {
+        paths,
+        probe,
+        ollama_port: flags.ollama_port,
+        hf_token: None,
+    })
+    .await
+    .map_err(|error| format!("--cookbook-state-dir: {error}"))?;
+    // The key layer stays inside both listeners: the TLS gate in front of it
+    // only narrows the routes to the three reads the agent needs.
+    let keyed = cookbook_router(context, &config.service_key);
+    Ok(Some(CookbookServe {
+        http: keyed.clone(),
+        tls: read_only_router(keyed),
+        port: flags.port,
+        tls_port: flags.port_tls,
+        material,
+    }))
+}
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
-    let args = match parse_core_args(&raw) {
-        Ok(args) => args,
+    let args = match parse_core_command(&raw) {
+        // Early mode: no env file, no Mongo, no port. Prints nothing.
+        Ok(CoreCommand::InitTls { state_dir }) => {
+            return match init_tls_material(&state_dir) {
+                Ok(_) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("nexus-core: --cookbook-state-dir: {error}");
+                    ExitCode::from(2)
+                }
+            };
+        }
+        Ok(CoreCommand::Serve(args)) => args,
         Err(error) => {
             eprintln!("nexus-core: {error}");
             return ExitCode::from(2);
@@ -65,6 +124,18 @@ async fn main() -> ExitCode {
         eprintln!("nexus-core: {error}");
         return ExitCode::from(2);
     }
+
+    // The Cookbook pair is built before the database is reached: its
+    // profile, state root and certificate are local files, so a bad one
+    // fails without any network use.
+    let cookbook = match cookbook_setup(&args, &config).await {
+        Ok(cookbook) => cookbook,
+        Err(error) => {
+            eprintln!("nexus-core: {error}");
+            return ExitCode::from(2);
+        }
+    };
+
     let db = match Db::connect(&mongo_uri, args.replay).await {
         Ok(db) => db,
         Err(error) => {
@@ -87,9 +158,9 @@ async fn main() -> ExitCode {
     } else {
         Arc::new(GoogleVerifier::with_google_certs(config.project_id.clone()))
     };
-    // One `Db` and one Redis client, shared across the two services:
-    // `Db` clones share its client and pool, and only auth talks to
-    // Redis (sessions), so the single client moves into its state.
+    // One `Db` and one Redis client, shared across the services: `Db`
+    // clones share its client and pool, and only auth talks to Redis
+    // (sessions), so the single client moves into its state.
     let redis = RedisClient::new(config.redis.clone());
     let auth_state = AuthState::with_db(
         db.clone(),
@@ -104,11 +175,12 @@ async fn main() -> ExitCode {
         service_key: config.service_key.clone(),
     };
 
-    let servers = match serve_core(
+    let servers = match serve_core_with_cookbook(
         auth_router(auth_state),
         chat_router(chat_state),
         args.port_auth,
         args.port_chat,
+        cookbook,
     )
     .await
     {

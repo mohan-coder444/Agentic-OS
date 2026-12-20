@@ -6,7 +6,7 @@
 // the stub Redis target, and every secret is synthetic.
 
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -17,10 +17,18 @@ use tokio::net::TcpStream;
 
 use nexus_desktop::core::auth::{AuthState, InMemoryUserStore, auth_router};
 use nexus_desktop::core::chat::{ChatState, FakeChatStore, chat_router};
+use nexus_desktop::core::cookbook::fit::System;
+use nexus_desktop::core::cookbook::hardware::{FixedProbe, HardwareProbe};
+use nexus_desktop::core::cookbook::paths::CookbookPaths;
+use nexus_desktop::core::cookbook::tls::{
+    TlsMaterial, certificate_der, ensure_material, read_only_router,
+};
+use nexus_desktop::core::cookbook::{CookbookDeps, build_cookbook_context, cookbook_router};
 use nexus_desktop::core::firebase::{GoogleVerifier, IdTokenVerifier, UnavailableCertSource};
 use nexus_desktop::core::standalone::{
-    check_replay_database, load_core_config, mongo_uri_from_env, parse_core_args,
-    resolve_project_id, serve_core,
+    CookbookServe, CoreCommand, check_replay_database, cookbook_probe, load_core_config,
+    mongo_uri_from_env, parse_core_args, parse_core_command, resolve_project_id, serve_core,
+    serve_core_with_cookbook,
 };
 use nexus_desktop::gateway::config::{RedisTarget, Secret};
 use nexus_desktop::gateway::session::RedisClient;
@@ -799,4 +807,511 @@ fn binary_replay_without_mongo_uri_exits_2_and_empty_stdout() {
     assert!(stderr.contains("MONGO_URI"), "{stderr}");
     assert!(!stderr.contains("mongodb"), "{stderr}");
     assert_eq!(stderr.lines().count(), 1, "one-line error: {stderr:?}");
+}
+
+// ---- the Cookbook quartet (Stage 4, Task 8) -----------------------------------------
+
+fn cookbook_flags() -> Vec<String> {
+    args_of(&[
+        "--port-cookbook",
+        "18104",
+        "--port-cookbook-tls",
+        "18106",
+        "--cookbook-state-dir",
+        "cookbook-state",
+        "--ollama-port",
+        "18434",
+    ])
+}
+
+#[test]
+fn parses_cookbook_flags() {
+    let mut args = valid_args();
+    args.extend(cookbook_flags());
+    args.extend(args_of(&["--replay", "--hardware-profile", "profile.json"]));
+    let parsed = parse_core_args(&args).expect("the Cookbook quartet parses");
+    let cookbook = parsed.cookbook.expect("the quartet is kept together");
+    assert_eq!(cookbook.port, 18104);
+    assert_eq!(cookbook.port_tls, 18106);
+    assert_eq!(cookbook.state_dir, PathBuf::from("cookbook-state"));
+    assert_eq!(cookbook.ollama_port, 18434);
+    assert!(parsed.replay);
+    assert_eq!(parsed.hardware_profile, Some(PathBuf::from("profile.json")));
+
+    // Absent quartet: no Cookbook and no replay-only profile.
+    let plain = parse_core_args(&valid_args()).expect("the base flags still parse");
+    assert_eq!(plain.cookbook, None);
+    assert_eq!(plain.hardware_profile, None);
+}
+
+#[test]
+fn cookbook_flags_are_all_or_nothing() {
+    for flag in [
+        "--port-cookbook",
+        "--port-cookbook-tls",
+        "--cookbook-state-dir",
+        "--ollama-port",
+    ] {
+        let mut args = valid_args();
+        let mut quartet = cookbook_flags();
+        let at = quartet.iter().position(|arg| arg == flag).unwrap();
+        quartet.drain(at..at + 2);
+        args.extend(quartet);
+        let error = parse_core_args(&args).expect_err("a partial quartet must fail");
+        assert!(error.contains(flag), "error {error:?} must name {flag}");
+    }
+
+    // A lone state dir whose value looks like a secret is refused without
+    // echoing the value.
+    let mut args = valid_args();
+    args.extend(args_of(&["--cookbook-state-dir", "TOPSECRET-STATE"]));
+    let error = parse_core_args(&args).expect_err("one of four must fail");
+    assert!(error.contains("--port-cookbook"), "{error}");
+    assert!(!error.contains("TOPSECRET"), "{error}");
+}
+
+#[test]
+fn cookbook_ports_must_be_distinct_from_auth_and_chat() {
+    for (flag, value, other) in [
+        ("--port-cookbook", "18101", "--port-auth"),
+        ("--port-cookbook", "18102", "--port-chat"),
+        ("--port-cookbook-tls", "18101", "--port-auth"),
+        ("--port-cookbook-tls", "18102", "--port-chat"),
+    ] {
+        let mut args = valid_args();
+        args.extend(cookbook_flags());
+        let at = args.iter().position(|arg| arg == flag).unwrap();
+        args[at + 1] = value.into();
+        let error = parse_core_args(&args).expect_err("a shared port must fail");
+        assert!(error.contains(flag), "error {error:?} must name {flag}");
+        assert!(error.contains(other), "error {error:?} must name {other}");
+        assert!(
+            !error.contains(value),
+            "error {error:?} must not echo {value}"
+        );
+    }
+
+    // The Cookbook's two ports must differ from each other too.
+    let mut args = valid_args();
+    args.extend(cookbook_flags());
+    let at = args
+        .iter()
+        .position(|arg| arg == "--port-cookbook-tls")
+        .unwrap();
+    args[at + 1] = "18104".into();
+    let error = parse_core_args(&args).expect_err("one Cookbook port twice must fail");
+    assert!(error.contains("--port-cookbook"), "{error}");
+    assert!(error.contains("--port-cookbook-tls"), "{error}");
+    assert!(!error.contains("18104"), "{error}");
+}
+
+#[test]
+fn hardware_profile_requires_replay() {
+    let mut args = valid_args();
+    args.extend(cookbook_flags());
+    args.extend(args_of(&["--hardware-profile", "TOPSECRET-PROFILE.json"]));
+    let error = parse_core_args(&args).expect_err("a profile without --replay must fail");
+    assert!(error.contains("--hardware-profile"), "{error}");
+    assert!(error.contains("--replay"), "{error}");
+    assert!(!error.contains("TOPSECRET"), "{error}");
+
+    args.push("--replay".into());
+    let parsed = parse_core_args(&args).expect("a profile with --replay parses");
+    assert_eq!(
+        parsed.hardware_profile,
+        Some(PathBuf::from("TOPSECRET-PROFILE.json"))
+    );
+}
+
+#[test]
+fn replay_needs_a_hardware_profile() {
+    // In replay the probe comes from the pinned profile, so a missing one
+    // fails before anything is built.
+    let error = match cookbook_probe(true, None) {
+        Ok(_) => panic!("replay without a profile must fail"),
+        Err(error) => error,
+    };
+    assert!(error.contains("--hardware-profile"), "{error}");
+
+    let probe = cookbook_probe(
+        true,
+        Some(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../rust/stage4/profiles/case-103.json"
+        ))),
+    )
+    .expect("the pinned case-103 profile loads");
+    let system = probe.probe().expect("the fixed probe always answers");
+    assert_eq!(
+        system
+            .get("available_ram_gb")
+            .and_then(|value| value.as_f64()),
+        Some(6.2)
+    );
+    // Outside replay the Windows probe is chosen; it is never called here.
+    assert!(cookbook_probe(false, None).is_ok());
+}
+
+#[test]
+fn init_tls_accepts_only_the_state_dir_flag() {
+    let command = parse_core_command(&args_of(&[
+        "--init-tls",
+        "--cookbook-state-dir",
+        "state dir",
+    ]))
+    .expect("init-tls with the state dir parses");
+    match command {
+        CoreCommand::InitTls { state_dir } => assert_eq!(state_dir, PathBuf::from("state dir")),
+        other => panic!("expected the init-tls mode, got {other:?}"),
+    }
+
+    // Every other flag is refused by name, and no value is echoed.
+    for extra in [
+        args_of(&["--port-auth", "18101"]),
+        args_of(&["--port-cookbook", "18104"]),
+        args_of(&["--ollama-port", "18434"]),
+        args_of(&["--replay"]),
+        args_of(&["--hardware-profile", "TOPSECRET-PROFILE"]),
+    ] {
+        let mut args = args_of(&["--init-tls", "--cookbook-state-dir", "state"]);
+        args.extend(extra.clone());
+        let error = parse_core_command(&args).expect_err("init-tls takes no other flag");
+        assert!(
+            error.contains(extra[0].as_str()),
+            "error {error:?} must name {}",
+            extra[0]
+        );
+        assert!(!error.contains("TOPSECRET"), "{error}");
+    }
+
+    // A secret-shaped positional is not echoed either.
+    let error = parse_core_command(&args_of(&[
+        "--init-tls",
+        "--cookbook-state-dir",
+        "state",
+        "TOPSECRET",
+    ]))
+    .expect_err("positionals are refused");
+    assert!(!error.contains("TOPSECRET"), "{error}");
+
+    // The state dir is still required, and the serving mode is the default.
+    let error =
+        parse_core_command(&args_of(&["--init-tls"])).expect_err("the state dir is required");
+    assert!(error.contains("--cookbook-state-dir"), "{error}");
+    assert!(matches!(
+        parse_core_command(&valid_args()).expect("the serving flags parse"),
+        CoreCommand::Serve(_)
+    ));
+}
+
+// ---- the built binary: --init-tls -----------------------------------------------------
+
+#[test]
+fn init_tls_creates_material_and_exits_without_binding_ports() {
+    let state = temp_root("init-tls");
+    // Hold the replay ports: init-tls neither needs nor binds them.
+    let mut held = Vec::new();
+    for port in [18101u16, 18102, 18104, 18106] {
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
+            held.push(listener);
+        }
+    }
+    let flags = args_of(&[
+        "--init-tls",
+        "--cookbook-state-dir",
+        state.to_str().unwrap(),
+    ]);
+    let (code, stdout, stderr) = run_binary(&flags, None);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.is_empty(), "init-tls must print nothing: {stdout:?}");
+    assert!(stderr.is_empty(), "init-tls must print nothing: {stderr:?}");
+
+    let cert_path = state.join("tls").join("cert.pem");
+    let key_path = state.join("tls").join("key.pem");
+    let cert = std::fs::read_to_string(&cert_path).expect("cert.pem is created");
+    let key = std::fs::read_to_string(&key_path).expect("key.pem is created");
+    assert!(cert.contains("BEGIN CERTIFICATE"), "{cert}");
+    assert!(key.contains("PRIVATE KEY"), "key.pem is not PEM");
+    certificate_der(&cert).expect("the certificate parses");
+    drop(held);
+
+    // A second run reuses the material instead of replacing it.
+    let (code, _stdout, stderr) = run_binary(&flags, None);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(std::fs::read_to_string(&cert_path).unwrap(), cert);
+}
+
+#[test]
+fn init_tls_refuses_any_other_flag() {
+    let state = temp_root("init-tls-refused");
+    let state_arg = state.to_str().unwrap();
+    let (code, stdout, stderr) = run_binary(
+        &args_of(&[
+            "--init-tls",
+            "--cookbook-state-dir",
+            state_arg,
+            "--port-auth",
+            "18101",
+        ]),
+        None,
+    );
+    assert_eq!(code, 2);
+    assert!(stdout.is_empty(), "{stdout:?}");
+    assert!(stderr.contains("--port-auth"), "{stderr}");
+    assert!(!stderr.contains("18101"), "{stderr}");
+    assert_eq!(stderr.lines().count(), 1, "one-line error: {stderr:?}");
+    assert!(
+        !state.join("tls").join("cert.pem").exists(),
+        "a refused mode creates nothing"
+    );
+
+    let (code, stdout, stderr) = run_binary(
+        &args_of(&["--init-tls", "--cookbook-state-dir", state_arg, "--replay"]),
+        None,
+    );
+    assert_eq!(code, 2);
+    assert!(stdout.is_empty(), "{stdout:?}");
+    assert!(stderr.contains("--replay"), "{stderr}");
+}
+
+// ---- the Cookbook pair served beside auth and chat ------------------------------------
+
+/// The real Cookbook routers over a temp state root with the pinned case-103
+/// profile and an Ollama client pointed at a closed port.
+async fn cookbook_serve(state: &Path, port: u16, tls_port: u16) -> CookbookServe {
+    let paths = CookbookPaths::new(state.join("state")).expect("state paths");
+    let material = ensure_material(&paths.tls_dir()).expect("TLS material");
+    let profile: System =
+        serde_json::from_str(include_str!("../../../rust/stage4/profiles/case-103.json"))
+            .expect("the case-103 profile parses");
+    let probe: Arc<dyn HardwareProbe> = Arc::new(FixedProbe(profile));
+    let context = build_cookbook_context(CookbookDeps {
+        paths,
+        probe,
+        ollama_port: 1,
+        hf_token: None,
+    })
+    .await
+    .expect("the context builds");
+    let keyed = cookbook_router(context, &Secret::new(SERVICE_KEY));
+    CookbookServe {
+        http: keyed.clone(),
+        tls: read_only_router(keyed),
+        port,
+        tls_port,
+        material,
+    }
+}
+
+fn tls_roots(material: &TlsMaterial) -> rustls::RootCertStore {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(
+            certificate_der(&material.cert_pem).expect("the generated certificate is PEM"),
+        ))
+        .expect("the generated certificate is a trust anchor");
+    roots
+}
+
+/// One GET over TLS, trusting only the generated leaf, as the agent's
+/// `NODE_EXTRA_CA_CERTS` does.
+async fn tls_get(
+    port: u16,
+    path: &str,
+    headers: &[(&str, &str)],
+    roots: &rustls::RootCertStore,
+) -> (u16, String) {
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("TLS 1.2 and 1.3 are available")
+        .with_root_certificates(roots.clone())
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let name = rustls::pki_types::ServerName::try_from("localhost")
+        .expect("localhost is a server name")
+        .to_owned();
+    let stream = tokio::time::timeout(
+        Duration::from_secs(5),
+        TcpStream::connect(("127.0.0.1", port)),
+    )
+    .await
+    .expect("connect within timeout")
+    .expect("connect");
+    let mut stream = connector
+        .connect(name, stream)
+        .await
+        .expect("the listener presents the trusted certificate");
+    let mut request =
+        format!("GET {path} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n");
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk)).await {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => raw.extend_from_slice(&chunk[..n]),
+            Ok(Err(_)) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let status: u16 = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    (status, text)
+}
+
+#[tokio::test]
+async fn cookbook_pair_answers_over_http_and_read_only_tls_with_the_key_inside() {
+    let state = temp_root("cookbook-serve");
+    let (auth, chat) = fake_routers();
+    let serve = cookbook_serve(&state, 0, 0).await;
+    let material = serve.material.clone();
+    let servers = serve_core_with_cookbook(auth, chat, 0, 0, Some(serve))
+        .await
+        .expect("all four listeners bind");
+    let http_port = servers.cookbook_port().expect("the Cookbook HTTP port");
+    let tls_port = servers.cookbook_tls_port().expect("the Cookbook TLS port");
+    assert_ne!(http_port, 0);
+    assert_ne!(tls_port, 0);
+    assert_ne!(http_port, tls_port);
+    assert_ne!(http_port, servers.auth_port());
+    assert_ne!(http_port, servers.chat_port());
+    assert_ne!(tls_port, servers.auth_port());
+    assert_ne!(tls_port, servers.chat_port());
+
+    // The HTTP listener keeps the key layer: only GET /api is open.
+    let (status, body) = get("127.0.0.1", http_port, "/api", &[]).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("cookbook"), "{body}");
+    let (status, _) = get("127.0.0.1", http_port, "/serve/models", &[]).await;
+    assert_eq!(status, 403);
+    let (status, _) = get(
+        "127.0.0.1",
+        http_port,
+        "/serve/models",
+        &[("x-nexus-service-key", SERVICE_KEY)],
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, _) = get("::1", http_port, "/api", &[]).await;
+    assert_eq!(status, 200);
+
+    // The TLS listener is the read-only gate around the same keyed router:
+    // only the three agent reads reach it, and those still need the key.
+    let roots = tls_roots(&material);
+    let (status, body) = tls_get(tls_port, "/api", &[], &roots).await;
+    assert_eq!(status, 404, "{body}");
+    let (status, _) = tls_get(tls_port, "/serve/models", &[], &roots).await;
+    assert_eq!(status, 403);
+    let (status, _) = tls_get(
+        tls_port,
+        "/serve/models",
+        &[("x-nexus-service-key", SERVICE_KEY)],
+        &roots,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, _) = tls_get(
+        tls_port,
+        "/system",
+        &[("x-nexus-service-key", SERVICE_KEY)],
+        &roots,
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    servers.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_failed_cookbook_tls_bind_releases_the_http_port() {
+    let state = temp_root("cookbook-bind");
+    // A held socket on the TLS port makes that bind fail; the HTTP port is
+    // free until the Cookbook pair binds it.
+    let occupied = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let tls_port = occupied.local_addr().unwrap().port();
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let (auth, chat) = fake_routers();
+    let serve = cookbook_serve(&state, http_port, tls_port).await;
+    let error = serve_core_with_cookbook(auth, chat, 0, 0, Some(serve))
+        .await
+        .expect_err("a taken Cookbook TLS port must fail the whole start");
+    assert!(
+        format!("{error}").contains(&tls_port.to_string()),
+        "{error}"
+    );
+
+    // The Cookbook HTTP port was released again, so nothing of the failed
+    // start is left holding a port.
+    TcpListener::bind(("127.0.0.1", http_port))
+        .expect("the Cookbook HTTP port must be free after the rolled-back bind");
+    drop(occupied);
+}
+
+// ---- the built binary's Cookbook wiring ------------------------------------------------
+
+fn cookbook_binary_flags(root: &Path, state: &Path) -> Vec<String> {
+    let mut flags = binary_flags(root);
+    flags.extend(args_of(&[
+        "--port-cookbook",
+        "18104",
+        "--port-cookbook-tls",
+        "18106",
+        "--cookbook-state-dir",
+        state.to_str().unwrap(),
+        "--ollama-port",
+        "18434",
+    ]));
+    flags
+}
+
+#[test]
+fn binary_replay_with_the_quartet_needs_a_hardware_profile() {
+    let (root, _key_file) = project_folder("binary-cookbook-profile");
+    let state = temp_root("binary-cookbook-state");
+    let (code, stdout, stderr) = run_binary(
+        &cookbook_binary_flags(&root, &state),
+        Some("mongodb://user:TOPSECRET@h.invalid/nexus_rust_record"),
+    );
+    assert_eq!(code, 2);
+    assert!(stdout.is_empty(), "stdout must stay empty: {stdout:?}");
+    assert!(stderr.contains("--hardware-profile"), "{stderr}");
+    assert!(!stderr.contains("TOPSECRET"), "{stderr}");
+    assert!(!stderr.contains("h.invalid"), "{stderr}");
+    assert_eq!(stderr.lines().count(), 1, "one-line error: {stderr:?}");
+    assert!(
+        !state.join("tls").join("cert.pem").exists(),
+        "the profile is checked before any material is written"
+    );
+}
+
+#[test]
+fn binary_replay_with_an_absent_profile_exits_before_connecting() {
+    let (root, _key_file) = project_folder("binary-cookbook-absent-profile");
+    let state = temp_root("binary-cookbook-absent-state");
+    let mut flags = cookbook_binary_flags(&root, &state);
+    flags.extend(args_of(&[
+        "--hardware-profile",
+        state.join("absent-profile.json").to_str().unwrap(),
+    ]));
+    let (code, stdout, stderr) = run_binary(
+        &flags,
+        Some("mongodb://user:TOPSECRET@h.invalid/nexus_rust_record"),
+    );
+    assert_eq!(code, 2);
+    assert!(stdout.is_empty(), "stdout must stay empty: {stdout:?}");
+    assert!(stderr.contains("--hardware-profile"), "{stderr}");
+    assert!(!stderr.contains("TOPSECRET"), "{stderr}");
+    assert!(!stderr.contains("h.invalid"), "{stderr}");
 }

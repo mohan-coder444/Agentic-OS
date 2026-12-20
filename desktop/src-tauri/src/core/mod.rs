@@ -26,6 +26,8 @@ pub use db::{
     database_name, decide_indexes, desired_indexes, ensure_indexes_with, mismatch_warning,
 };
 pub use standalone::{
-    CoreArgs, CoreConfig, CoreConfigError, CoreServers, check_replay_database, load_core_config,
-    mongo_uri_from_env, parse_core_args, resolve_project_id, serve_core,
+    CookbookArgs, CookbookServe, CoreArgs, CoreCommand, CoreConfig, CoreConfigError, CoreServers,
+    check_replay_database, cookbook_paths, cookbook_probe, init_tls_material, load_core_config,
+    mongo_uri_from_env, parse_core_args, parse_core_command, resolve_project_id, serve_core,
+    serve_core_with_cookbook,
 };

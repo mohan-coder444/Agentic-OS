@@ -9,9 +9,9 @@
 // with plain fetch — no extra deps.
 
 import { AgentError } from "../utils/agentError.js";
+import { cookbookFetch } from "../utils/cookbookClient.js";
 
 const OLLAMA_URL = (process.env.LOCAL_LLM_URL || "http://host.docker.internal:11434/v1").replace(/\/$/, "");
-const COOKBOOK_URL = (process.env.COOKBOOK_SERVICE_URL || "http://cookbook:8004").replace(/\/$/, "");
 
 // Per-model run-config options (the ticked flags in Cookbook → Configure).
 // Cached 60s so every chat message doesn't re-fetch.
@@ -21,7 +21,7 @@ async function modelOptions(name) {
   if (now - _optCache.at > 60000) _optCache = { at: now, byModel: {} };
   if (!name || _optCache.byModel[name]) return _optCache.byModel[name] || {};
   try {
-    const r = await fetch(`${COOKBOOK_URL}/serve/${encodeURIComponent(name)}/config`, { headers: { "x-nexus-service-key": process.env.NEXUS_SERVICE_KEY }, signal: AbortSignal.timeout(5000) });
+    const r = await cookbookFetch(`/serve/${encodeURIComponent(name)}/config`, { timeoutMs: 5000 });
     const cfg = await r.json();
     _optCache.byModel[name] = cfg.options || {};
   } catch {
@@ -35,7 +35,7 @@ async function resolveModel(explicit) {
     return explicit.slice(6);
   }
   try {
-    const r = await fetch(`${COOKBOOK_URL}/serve/active`, { headers: { "x-nexus-service-key": process.env.NEXUS_SERVICE_KEY }, signal: AbortSignal.timeout(5000) });
+    const r = await cookbookFetch("/serve/active", { timeoutMs: 5000 });
     const data = await r.json();
     if (data?.name) return data.name;
   } catch {}
@@ -51,7 +51,9 @@ async function resolveModel(explicit) {
 export async function localChat(messages, { temperature = 0.7, maxTokens = 2000, model: explicit, ledgerAgent = "local" } = {}) {
   const model = await resolveModel(explicit);
   if (!model) throw new Error("no local model available — Run one from the Cookbook tab first");
-  const options = await modelOptions(model.replace(/:latest$/, ""));
+  // The exact name reaches Ollama and the option lookup: a full tag (including
+  // `:latest`) is the identity the Cookbook now stores and resolves.
+  const options = await modelOptions(model);
   const { track } = await import("../config/ledger.js");
   const data = await track(ledgerAgent, "ollama-local", model, async () => {
     const res = await fetch(`${OLLAMA_URL}/chat/completions`, {

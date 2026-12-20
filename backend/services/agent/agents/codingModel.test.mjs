@@ -86,3 +86,31 @@ test("Build reports an unavailable explicit local model instead of falling back"
   assert.equal(requests.at(-1)?.body?.model, "attendance:Q4");
   assert.equal(requests.filter(({ body }) => body).length, 1);
 });
+
+// Stage 4: the Cookbook stores and resolves the exact model identity, including
+// a full `:latest` tag, so the agent must look up options and call Ollama with
+// the name it was given — never a stripped one.
+async function exactNameReachesOllamaAndOptions(t, model) {
+  const requests = stubLocalModel(t);
+  const selection = `local:${model}`;
+  const result = await codingAgent({ prompt: "Make an attendance page", model: selection });
+  assert.equal(requests.at(-1)?.body?.model, model, "Ollama receives the exact name");
+  assert.deepEqual(
+    requests.filter(({ url }) => url.endsWith("/config")).map(({ url }) => url),
+    [`http://cookbook.test/serve/${encodeURIComponent(model)}/config`],
+    "the option lookup uses the exact name"
+  );
+  assert.equal(result.artifacts[0].modelUsed, selection);
+}
+
+test("option_lookup_uses_the_exact_model_name", async (t) => {
+  await exactNameReachesOllamaAndOptions(t, "qwen2.5-coder:7b");
+});
+
+test("latest_tag_is_not_stripped", async (t) => {
+  await exactNameReachesOllamaAndOptions(t, "qwen2.5-coder:latest");
+});
+
+test("attendance_model_name_is_passed_unchanged", async (t) => {
+  await exactNameReachesOllamaAndOptions(t, "qwen2.5-coder:3b");
+});

@@ -10,6 +10,7 @@ import { uploadDir } from "../config/multer.js";
 import { validate } from "../../../shared/http/validate.mjs";
 import { fail } from "../../../shared/http/errors.mjs";
 import { runBodySchema, vectorIngestSchema, vectorSearchSchema } from "../schemas.js";
+import { cookbookFetch } from "../utils/cookbookClient.js";
 
 // Identity comes only from the gateway, which verifies the session and sets
 // x-user-id (spec §3). This service is reachable only on the Docker network.
@@ -28,9 +29,11 @@ router.get("/agents", listAgents);
 // always signed in when it fetches this, and caches the result on mount.
 router.get("/models", async (req, res) => {
   const models = [...CODING_MODELS];
-  const cookbook = (process.env.COOKBOOK_SERVICE_URL || "http://cookbook:8004").replace(/\/$/, "");
   try {
-    const r = await fetch(`${cookbook}/serve/models`, { headers: { "x-nexus-service-key": process.env.NEXUS_SERVICE_KEY }, signal: AbortSignal.timeout(8000) });
+    const r = await cookbookFetch("/serve/models", { timeoutMs: 8000 });
+    // A refused or failed Cookbook answer is no reason to fail the model
+    // picker: it falls back to the curated list, exactly like a network error.
+    if (!r.ok) throw new Error(`cookbook serve list HTTP ${r.status}`);
     const data = await r.json();
     for (const m of data.models || []) {
       if (!m.name) continue;

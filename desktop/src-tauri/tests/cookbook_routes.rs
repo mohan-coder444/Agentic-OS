@@ -16,19 +16,23 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpListener;
 use tower::ServiceExt;
 
 use nexus_desktop::core::cookbook::fit::System;
 use nexus_desktop::core::cookbook::hardware::{
     CACHE_TTL, FixedProbe, HardwareCache, HardwareProbe, PROBE_TIMEOUT,
 };
-use nexus_desktop::core::cookbook::ollama::{Loaded, OllamaApi, OllamaError, OllamaModel};
+use nexus_desktop::core::cookbook::ollama::{
+    HttpOllama, Loaded, OllamaApi, OllamaError, OllamaModel,
+};
 use nexus_desktop::core::cookbook::paths::CookbookPaths;
 use nexus_desktop::core::cookbook::routes::{CookbookContext, cookbook_router};
 use nexus_desktop::core::cookbook::state::Store;
@@ -133,6 +137,11 @@ impl StubOllama {
             })
             .collect();
         Self::build(Ok(models), Ok(loaded))
+    }
+
+    /// Loaded models with a failing `/api/tags`, for the name fallback.
+    fn with_ps_only(loaded: Vec<Loaded>) -> Self {
+        Self::build(Err(OllamaError::Unreachable), Ok(loaded))
     }
 
     fn offline() -> Self {
@@ -1023,6 +1032,47 @@ async fn running_answers_empty_models_when_ps_fails() {
 }
 
 #[tokio::test]
+async fn running_falls_back_to_base_names_when_tags_fail() {
+    let app = App::with_stub(StubOllama::with_ps_only(vec![Loaded {
+        name: "m:7b".to_string(),
+        size_vram: 3,
+        size: 4,
+        context_length: 2048,
+        expires_at: "2026-12-20T12:00:00Z".to_string(),
+    }]));
+    let (status, body) = app.get("/serve/running").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({
+            "models": [{
+                "name": "m",
+                "size_vram": 3,
+                "size": 4,
+                "context_length": 2048,
+                "expires_at": "2026-12-20T12:00:00Z",
+            }],
+        })
+        .to_string()
+    );
+    assert_eq!(app.ollama.tags_calls(), 1);
+}
+
+#[tokio::test]
+async fn running_skips_tags_when_nothing_is_loaded() {
+    let app = App::new();
+    let (status, body) = app.get("/serve/running").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, CASE_121);
+    assert_eq!(app.ollama.ps_calls(), 1);
+    assert_eq!(
+        app.ollama.tags_calls(),
+        0,
+        "an empty ps answer needs no name mapping"
+    );
+}
+
+#[tokio::test]
 async fn downloads_marks_orphans_interrupted() {
     let app = App::new();
     app.store
@@ -1075,6 +1125,44 @@ async fn downloads_backfills_done_rows_and_marks_local_files() {
     assert_eq!(row["bytes_done"], 7);
     assert_eq!(row["bytes_total"], 7);
     assert_eq!(row["local_files"], true);
+}
+
+#[tokio::test]
+async fn downloads_local_files_distinguishes_partial_folders() {
+    let app = App::new();
+    app.write_file("org/complete", "model.gguf", &[0u8; 7]);
+    app.write_file("org/partialonly", "model.gguf", &[0u8; 9]);
+    app.write_file("org/partialonly", "model.gguf.parts.json", b"{}");
+    for (job_id, repo_id) in [
+        ("cookbook-dl-complete1", "org/complete"),
+        ("cookbook-dl-partial01", "org/partialonly"),
+    ] {
+        app.store
+            .record_job(json!({
+                "job_id": job_id,
+                "repo_id": repo_id,
+                "status": "done",
+                "kind": "download",
+            }))
+            .await
+            .expect("history row");
+    }
+
+    let (status, body) = app.get("/downloads").await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_str(&body).expect("downloads body");
+    let rows = parsed["jobs"].as_array().expect("jobs");
+    let row = |job_id: &str| {
+        rows.iter()
+            .find(|row| row["job_id"] == job_id)
+            .unwrap_or_else(|| panic!("row {job_id}"))
+    };
+    assert_eq!(row("cookbook-dl-complete1")["local_files"], true);
+    assert_eq!(
+        row("cookbook-dl-partial01")["local_files"],
+        false,
+        "a file with a parts sidecar is not a local file"
+    );
 }
 
 #[tokio::test]
@@ -1189,6 +1277,88 @@ async fn models_reads_bool_query_values_as_fastapi_does() {
     assert_eq!(status, StatusCode::OK);
     let parsed: Value = serde_json::from_str(&body).expect("models body");
     assert_eq!(parsed["models"].as_array().expect("models").len(), 1);
+}
+
+#[tokio::test]
+async fn models_lax_int_parsing_matches_pydantic() {
+    let app = App::new();
+
+    // A single underscore between digits is accepted: `1_0` is ten.
+    let (status, body) = app
+        .get("/models?gpu_count=1_0&limit=1_0&search=zzz-no-such-model")
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_str(&body).expect("models body");
+    assert_eq!(parsed["models"], json!([]));
+    // `gpu_count` parsed as 10, not 0: the zeroing block never ran.
+    assert!(
+        parsed["system"].get("gpu_only").is_none(),
+        "gpu_count=1_0 is not the zeroing case"
+    );
+
+    // Beyond i64 the value saturates; the ranking outcome is unchanged.
+    for limit in ["9223372036854775808", "-9223372036854775809"] {
+        let (status, body) = app
+            .get(&format!("/models?limit={limit}&search=zzz-no-such-model"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "limit={limit}: {body}");
+        assert!(
+            body.contains(r#""models":[]"#),
+            "limit={limit} must still rank: {body}"
+        );
+    }
+
+    // The shapes pydantic refuses keep their exact 422 detail.
+    for value in ["_1", "1_", "1__0"] {
+        let (status, body) = app.get(&format!("/models?limit={value}")).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "limit={value}");
+        assert_eq!(
+            body,
+            format!(
+                r#"{{"detail":[{{"type":"int_parsing","loc":["query","limit"],"msg":"Input should be a valid integer, unable to parse string as an integer","input":"{value}"}}]}}"#
+            ),
+            "limit={value}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn models_ctx_underscore_clamps_like_python() {
+    let app = App::new();
+    let (status, body) = app
+        .get("/models?ctx=1_000&limit=1&search=LFM2-8B-A1B")
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_str(&body).expect("models body");
+    assert_eq!(parsed["models"].as_array().expect("models").len(), 1);
+    assert_eq!(
+        parsed["models"][0]["target_context"], 1024,
+        "int('1_000') = 1000 clamps up to 1024"
+    );
+}
+
+#[tokio::test]
+async fn models_bool_aliases_match_pydantic() {
+    let app = App::new();
+    for query in [
+        "fresh=t",
+        "fresh=F",
+        "fit_only=Y",
+        "fit_only=n",
+        "fit_only=off",
+        "fresh=yes",
+    ] {
+        let (status, body) = app
+            .get(&format!("/models?limit=1&search=zzz-no-such-model&{query}"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{query}: {body}");
+    }
+    let (status, body) = app.get("/models?fresh=maybe").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        body,
+        r#"{"detail":[{"type":"bool_parsing","loc":["query","fresh"],"msg":"Input should be a valid boolean, unable to interpret input","input":"maybe"}]}"#
+    );
 }
 
 #[tokio::test]
@@ -1364,6 +1534,112 @@ async fn config_body_constraints_match_fastapi() {
 }
 
 #[tokio::test]
+async fn config_body_ints_match_pydantic() {
+    let app = App::new();
+
+    // Lax mode: a bool is an int, a numeric string may use single underscores,
+    // and an integral float is accepted.
+    for payload in [
+        r#"{"port":true}"#,
+        r#"{"port":"8_000"}"#,
+        r#"{"port":8000.0}"#,
+    ] {
+        let (status, body) = app.post("/serve/m/config", payload).await;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{payload}: {body}");
+        assert_eq!(body, NOT_IMPLEMENTED, "{payload}");
+    }
+
+    // `false` is 0, which fails the lower bound with the original value shown.
+    let (status, body) = app.post("/serve/m/config", r#"{"port":false}"#).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        body,
+        r#"{"detail":[{"type":"greater_than_equal","loc":["body","port"],"msg":"Input should be greater than or equal to 1","input":false,"ctx":{"ge":1}}]}"#
+    );
+
+    // A numeric string beyond i64 still bound-checks against 65535.
+    let (status, body) = app
+        .post("/serve/m/config", r#"{"port":"9223372036854775808"}"#)
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        body,
+        r#"{"detail":[{"type":"less_than_equal","loc":["body","port"],"msg":"Input should be less than or equal to 65535","input":"9223372036854775808","ctx":{"le":65535}}]}"#
+    );
+
+    for (payload, input) in [
+        (r#"{"port":"_8000"}"#, "_8000"),
+        (r#"{"port":"8000_"}"#, "8000_"),
+        (r#"{"port":"8__000"}"#, "8__000"),
+    ] {
+        let (status, body) = app.post("/serve/m/config", payload).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{payload}");
+        assert_eq!(
+            body,
+            format!(
+                r#"{{"detail":[{{"type":"int_parsing","loc":["body","port"],"msg":"Input should be a valid integer, unable to parse string as an integer","input":"{input}"}}]}}"#
+            ),
+            "{payload}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn text_plus_json_is_not_a_json_body() {
+    let app = App::new();
+    let (status, _, body) = app
+        .send_raw(
+            Method::POST,
+            "/download",
+            br#"{"repo_id":"org/name"}"#,
+            Some("text/x+json"),
+            Some(SERVICE_KEY),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        body,
+        r#"{"detail":[{"type":"model_attributes_type","loc":["body"],"msg":"Input should be a valid dictionary or object to extract fields from","input":"{\"repo_id\":\"org/name\"}"}]}"#
+    );
+
+    // `application/*+json` stays JSON.
+    let (status, _, body) = app
+        .send_raw(
+            Method::POST,
+            "/download",
+            br#"{"repo_id":"org/name"}"#,
+            Some("application/vnd.nexus+json"),
+            Some(SERVICE_KEY),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(body, NOT_IMPLEMENTED);
+}
+
+#[tokio::test]
+async fn a_body_over_one_mebibyte_answers_json_invalid() {
+    let app = App::new();
+    let padding = "a".repeat(1024 * 1024);
+    let body = format!(r#"{{"repo_id":"org/name","include":"{padding}"}}"#);
+    let (status, _, text) = app
+        .send(Method::POST, "/download", Some(&body), Some(SERVICE_KEY))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        text,
+        r#"{"detail":[{"type":"json_invalid","loc":["body",0],"msg":"JSON decode error","input":{},"ctx":{"error":"the request body could not be read"}}]}"#
+    );
+}
+
+#[tokio::test]
+async fn an_unkeyed_unknown_path_is_403() {
+    let app = App::new();
+    let (status, _, body) = app.send(Method::GET, "/nope", None, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body, FORBIDDEN);
+}
+
+#[tokio::test]
 async fn command_port_must_be_an_integer() {
     let app = App::new();
     let (status, body) = app.get("/serve/m/command?port=abc").await;
@@ -1469,4 +1745,199 @@ async fn builder_wires_a_context_that_replays_the_pinned_profile() {
     );
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+// ── The Ollama client on the wire ──────────────────────────────────────────
+//
+// A tiny loopback listener serves hand-written HTTP/1.1 replies, so the real
+// client (hyper's legacy client, the request target, the body collection and
+// its cap) is exercised without an Ollama install.
+
+/// Answers one connection with `reply` and closes it.
+async fn serve_once(reply: Vec<u8>) -> (u16, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let port = listener.local_addr().expect("local addr").port();
+    let task = tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        // Read the request head so the client is not writing into a closed
+        // socket, then answer.
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match socket.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(read) => {
+                    request.extend_from_slice(&chunk[..read]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+        let _ = socket.write_all(&reply).await;
+        let _ = socket.shutdown().await;
+    });
+    (port, task)
+}
+
+/// Accepts one connection and never answers, so the client's timeout is what
+/// ends the call.
+async fn serve_silently() -> (u16, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let port = listener.local_addr().expect("local addr").port();
+    let task = tokio::spawn(async move {
+        if let Ok((socket, _)) = listener.accept().await {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(socket);
+        }
+    });
+    (port, task)
+}
+
+fn ok_reply(body: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// A loopback port with nothing listening on it.
+async fn closed_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let port = listener.local_addr().expect("local addr").port();
+    drop(listener);
+    port
+}
+
+#[tokio::test]
+async fn ollama_wire_tags_parses_models() {
+    let (port, task) = serve_once(ok_reply(
+        r#"{"models":[{"model":"qwen2.5-coder:3b","name":"ignored","size":123},{"model":"m:14b"}]}"#,
+    ))
+    .await;
+    let models = HttpOllama::loopback(port).tags().await.expect("tags");
+    assert_eq!(
+        models,
+        vec![
+            OllamaModel {
+                name: "qwen2.5-coder:3b".to_string(),
+                size: 123,
+            },
+            OllamaModel {
+                name: "m:14b".to_string(),
+                size: 0,
+            },
+        ]
+    );
+    task.await.expect("server task");
+}
+
+#[tokio::test]
+async fn ollama_wire_ps_parses_loaded_models() {
+    let (port, task) = serve_once(ok_reply(
+        r#"{"models":[{"name":"m:7b","size_vram":100,"size":200,"context_length":4096,"expires_at":"2026-12-20T10:00:00Z"}]}"#,
+    ))
+    .await;
+    let loaded = HttpOllama::loopback(port).ps().await.expect("ps");
+    assert_eq!(
+        loaded,
+        vec![Loaded {
+            name: "m:7b".to_string(),
+            size_vram: 100,
+            size: 200,
+            context_length: 4096,
+            expires_at: "2026-12-20T10:00:00Z".to_string(),
+        }]
+    );
+    task.await.expect("server task");
+}
+
+#[tokio::test]
+async fn ollama_wire_error_status_is_status() {
+    let (port, task) = serve_once(
+        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .to_vec(),
+    )
+    .await;
+    let error = HttpOllama::loopback(port)
+        .tags()
+        .await
+        .expect_err("a 500 is not a model list");
+    assert_eq!(error, OllamaError::Status(500));
+    task.await.expect("server task");
+}
+
+#[tokio::test]
+async fn ollama_wire_non_json_is_invalid() {
+    let (port, task) = serve_once(ok_reply("not json")).await;
+    let error = HttpOllama::loopback(port)
+        .tags()
+        .await
+        .expect_err("a non-JSON body is not a model list");
+    assert_eq!(error, OllamaError::Invalid);
+    task.await.expect("server task");
+}
+
+#[tokio::test]
+async fn ollama_wire_closed_port_is_unreachable() {
+    let port = closed_port().await;
+    let error = HttpOllama::loopback(port)
+        .tags()
+        .await
+        .expect_err("nothing listens there");
+    assert_eq!(error, OllamaError::Unreachable);
+}
+
+#[tokio::test]
+async fn ollama_wire_silent_socket_times_out() {
+    let (port, task) = serve_silently().await;
+    let client = HttpOllama::with_timeout(port, Duration::from_millis(200));
+    let error = client.tags().await.expect_err("no answer arrives");
+    assert_eq!(error, OllamaError::Unreachable);
+    task.abort();
+}
+
+#[tokio::test]
+async fn ollama_wire_oversize_body_is_invalid() {
+    // Valid JSON, over the 4 MiB cap: without the cap this would parse.
+    let mut body = String::from(r#"{"models":[],"pad":""#);
+    body.push_str(&"a".repeat(4 * 1024 * 1024));
+    body.push_str(r#""}"#);
+    let payload = body.len();
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {payload}\r\nConnection: close\r\n\r\n{body}"
+    )
+    .into_bytes();
+    let (port, task) = serve_once(reply).await;
+    let error = HttpOllama::loopback(port)
+        .tags()
+        .await
+        .expect_err("a body over the cap is refused");
+    assert_eq!(error, OllamaError::Invalid);
+    task.abort();
+}
+
+#[tokio::test]
+async fn ollama_wire_redirect_is_not_followed() {
+    let (port, task) = serve_once(
+        b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/api/tags\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .to_vec(),
+    )
+    .await;
+    let error = HttpOllama::loopback(port)
+        .tags()
+        .await
+        .expect_err("redirects are not followed");
+    assert_eq!(error, OllamaError::Status(302));
+    task.await.expect("server task");
 }

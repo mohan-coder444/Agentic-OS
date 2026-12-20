@@ -221,18 +221,65 @@ impl Query {
     }
 }
 
-/// Python's `int(text)` for the shapes a query string can carry: surrounding
-/// whitespace and an optional sign are accepted, anything else is not.
+/// Python's `int(text)` for the shapes FastAPI's lax int parser accepts:
+/// surrounding whitespace, one optional sign, ASCII digits, and single
+/// underscores only between digits (`1_0` is ten; `_1`, `1_` and `1__0` are
+/// not). A magnitude beyond `i64` saturates to `i64::MIN`/`i64::MAX` instead of
+/// failing: every caller only slices or clamps with the value, so the ranking
+/// outcome is the same as Python's arbitrary-precision int.
+///
+/// Non-ASCII digits are refused. The FastAPI/pydantic 2.14 oracle rejects
+/// them for query ints too (verified with `?limit=١٠` -> 422), so this is not
+/// a divergence in practice; Python's own `int()` would accept them.
 fn py_int(text: &str) -> Option<i64> {
-    text.trim().parse::<i64>().ok()
+    let text = text.trim();
+    let (negative, digits) = match text.as_bytes().first() {
+        Some(b'-') => (true, &text[1..]),
+        Some(b'+') => (false, &text[1..]),
+        _ => (false, text),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let bytes = digits.as_bytes();
+    let mut clean = String::with_capacity(bytes.len());
+    for (index, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'0'..=b'9' => clean.push(char::from(*byte)),
+            b'_' => {
+                let before = index > 0 && bytes[index - 1].is_ascii_digit();
+                let after = bytes
+                    .get(index + 1)
+                    .is_some_and(|next| next.is_ascii_digit());
+                if !(before && after) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    // `clean` is ASCII digits only; a parse failure means the magnitude is
+    // beyond u128 as well, which saturates the same way.
+    let magnitude = clean.parse::<u128>().unwrap_or(u128::MAX);
+    if negative {
+        if magnitude >= 1u128 << 63 {
+            Some(i64::MIN)
+        } else {
+            Some(-(magnitude as i64))
+        }
+    } else if magnitude > i64::MAX as u128 {
+        Some(i64::MAX)
+    } else {
+        Some(magnitude as i64)
+    }
 }
 
-/// Pydantic's bool from a string: `true/false/1/0/yes/no/on/off`,
-/// case-insensitive.
+/// Pydantic's bool from a string: `1/true/t/yes/y/on` and
+/// `0/false/f/no/n/off`, case-insensitive.
 fn py_bool(text: &str) -> Option<bool> {
     match text.to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "on" => Some(true),
-        "false" | "0" | "no" | "off" => Some(false),
+        "1" | "true" | "t" | "yes" | "y" | "on" => Some(true),
+        "0" | "false" | "f" | "no" | "n" | "off" => Some(false),
         _ => None,
     }
 }
@@ -302,7 +349,12 @@ async fn read_request_body(headers: &HeaderMap, body: Body) -> Result<Option<Val
     if bytes.is_empty() {
         return Ok(None);
     }
-    if media == "application/json" || media.ends_with("+json") {
+    // FastAPI hands a non-JSON body to pydantic as text, which then fails the
+    // object check. `+json` is JSON only under an `application` main type, as
+    // Starlette decides it.
+    let is_json = media == "application/json"
+        || (media.starts_with("application/") && media.ends_with("+json"));
+    if is_json {
         return serde_json::from_slice(&bytes)
             .map(Some)
             .map_err(|error| json_invalid(&error.to_string()));
@@ -383,11 +435,13 @@ fn take_optional_string(
     }
 }
 
-/// `port: int` from a JSON value, with pydantic's answers for the shapes it
-/// refuses: a null or non-numeric type, a string that is not an integer, and a
-/// number with a fractional part.
+/// `port: int` from a JSON value, with pydantic's lax-mode answers: a bool is
+/// 0/1, a numeric string follows [`py_int`]'s rules, an integral float is
+/// accepted, and the shapes it refuses are `int_type`, `int_parsing` and
+/// `int_from_float`.
 fn json_int(field: &str, value: &Value) -> Result<i64, Value> {
     match value {
+        Value::Bool(flag) => Ok(i64::from(*flag)),
         Value::Number(number) => number.as_i64().map_or_else(
             || {
                 number
@@ -405,17 +459,14 @@ fn json_int(field: &str, value: &Value) -> Result<i64, Value> {
             },
             Ok,
         ),
-        Value::String(text) => py_int(text).map_or_else(
-            || {
-                Err(json!({
-                    "type": "int_parsing",
-                    "loc": ["body", field],
-                    "msg": "Input should be a valid integer, unable to parse string as an integer",
-                    "input": text,
-                }))
-            },
-            Ok,
-        ),
+        Value::String(text) => py_int(text).ok_or_else(|| {
+            json!({
+                "type": "int_parsing",
+                "loc": ["body", field],
+                "msg": "Input should be a valid integer, unable to parse string as an integer",
+                "input": text,
+            })
+        }),
         other => Err(json!({
             "type": "int_type",
             "loc": ["body", field],
@@ -602,6 +653,12 @@ fn scan_into(dir: &FsPath, scan: &mut FolderScan) {
             scan_into(&entry.path(), scan);
         } else if file_type.is_file() {
             if name.to_ascii_lowercase().ends_with(".parts.json") {
+                scan.sidecar = true;
+                continue;
+            }
+            // The data file itself is incomplete while its sidecar exists.
+            let sidecar = entry.path().with_file_name(format!("{name}.parts.json"));
+            if std::fs::symlink_metadata(&sidecar).is_ok() {
                 scan.sidecar = true;
                 continue;
             }
@@ -839,13 +896,17 @@ async fn serve_running(State(context): State<CookbookContext>) -> Response {
     };
     // The same mapping as `/serve/models`: a loaded full tag is shown as the
     // name the list offered. When the tags call fails, RC3's plain split is
-    // the fallback.
-    let mapping = match context.ollama.tags().await {
-        Ok(tags) => {
-            let names: Vec<String> = tags.iter().map(|model| model.name.clone()).collect();
-            Some(identity::display_names(&names))
+    // the fallback. Nothing loaded needs no mapping, so no tags call is made.
+    let mapping = if loaded.is_empty() {
+        None
+    } else {
+        match context.ollama.tags().await {
+            Ok(tags) => {
+                let names: Vec<String> = tags.iter().map(|model| model.name.clone()).collect();
+                Some(identity::display_names(&names))
+            }
+            Err(_) => None,
         }
-        Err(_) => None,
     };
     let models: Vec<Value> = loaded
         .iter()
@@ -1353,5 +1414,60 @@ mod tests {
         assert_eq!(base_name("m:7b"), "m");
         assert_eq!(base_name("m"), "m");
         assert_eq!(base_name("a:b:c"), "a");
+    }
+
+    #[test]
+    fn py_int_matches_pydantic_lax_strings() {
+        assert_eq!(py_int("1_0"), Some(10));
+        assert_eq!(py_int("1_000"), Some(1000));
+        assert_eq!(py_int("  +7 "), Some(7));
+        assert_eq!(py_int("-0"), Some(0));
+        assert_eq!(py_int("0002"), Some(2));
+        for rejected in ["_1", "1_", "1__0", "", " ", "+", "-", "1.5", "abc", "١٠"] {
+            assert_eq!(py_int(rejected), None, "{rejected:?}");
+        }
+        // Out-of-range values saturate; the ranking outcome is unchanged.
+        assert_eq!(py_int("9223372036854775808"), Some(i64::MAX));
+        assert_eq!(py_int("-9223372036854775809"), Some(i64::MIN));
+        assert_eq!(
+            py_int("99999999999999999999999999999999999999999999999999"),
+            Some(i64::MAX)
+        );
+        assert_eq!(
+            py_int("-99999999999999999999999999999999999999999999999999"),
+            Some(i64::MIN)
+        );
+    }
+
+    #[test]
+    fn py_bool_accepts_every_pydantic_alias() {
+        for accepted in ["1", "true", "t", "yes", "y", "on", "TRUE", "Yes", "oN"] {
+            assert_eq!(py_bool(accepted), Some(true), "{accepted}");
+        }
+        for accepted in ["0", "false", "f", "no", "n", "off", "FALSE", "No", "Off"] {
+            assert_eq!(py_bool(accepted), Some(false), "{accepted}");
+        }
+        for rejected in ["maybe", "", "2", "trueish", "۰"] {
+            assert_eq!(py_bool(rejected), None, "{rejected}");
+        }
+    }
+
+    #[test]
+    fn json_int_matches_pydantic_lax_numbers() {
+        let kind = |value: Value| {
+            json_int("port", &value)
+                .map_err(|error| error["type"].as_str().expect("an error type").to_string())
+        };
+        assert_eq!(kind(json!(true)), Ok(1));
+        assert_eq!(kind(json!(false)), Ok(0));
+        assert_eq!(kind(json!(8000.0)), Ok(8000));
+        assert_eq!(kind(json!("8_000")), Ok(8000));
+        assert_eq!(kind(json!(" 8080 ")), Ok(8080));
+        assert_eq!(kind(json!("9223372036854775808")), Ok(i64::MAX));
+        assert_eq!(kind(json!("-9223372036854775809")), Ok(i64::MIN));
+        assert_eq!(kind(json!(8000.5)), Err("int_from_float".to_string()));
+        assert_eq!(kind(json!("_8000")), Err("int_parsing".to_string()));
+        assert_eq!(kind(Value::Null), Err("int_type".to_string()));
+        assert_eq!(kind(json!([])), Err("int_type".to_string()));
     }
 }

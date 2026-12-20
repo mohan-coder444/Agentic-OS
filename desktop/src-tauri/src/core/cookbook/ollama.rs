@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::http::Uri;
+use futures_util::StreamExt as _;
 use http_body_util::{BodyExt as _, Empty};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -27,6 +28,9 @@ use super::BoxFut;
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// `_ollama_ok`'s shorter probe (`app.py:708`).
 const REACHABLE_TIMEOUT: Duration = Duration::from_secs(8);
+/// The largest body we will read. Ollama's answers are a few KiB; a runaway or
+/// hostile one is refused at 4 MiB instead of growing without bound.
+pub const MAX_BODY: usize = 4 * 1024 * 1024;
 
 /// One model as `/api/tags` reports it: the tag (`model`, else `name`) and the
 /// size Ollama reports for the tag.
@@ -81,21 +85,29 @@ pub trait OllamaApi: Send + Sync {
 
 /// The real client: plain HTTP/1.1 to `127.0.0.1:<port>` through
 /// hyper-util's legacy client (the same client the gateway proxy builds).
-/// Responses are bounded by a timeout on connect, headers and body together.
+/// Responses are bounded by a timeout on connect, headers and body together,
+/// and by [`MAX_BODY`] on the body.
 pub struct HttpOllama {
     base: Uri,
+    timeout: Duration,
 }
 
 type GetClient = Client<HttpConnector, Empty<Bytes>>;
 
 impl HttpOllama {
-    /// The only constructor: loopback, the port the configured Ollama listens
-    /// on, no host parameter.
+    /// The default loopback client: the port the configured Ollama listens
+    /// on, a 15 s bound on each read, no host parameter.
     pub fn loopback(port: u16) -> Self {
+        Self::with_timeout(port, READ_TIMEOUT)
+    }
+
+    /// Loopback with an explicit bound, for tests and for a caller that wants
+    /// a shorter wait. The host stays `127.0.0.1`.
+    pub fn with_timeout(port: u16, timeout: Duration) -> Self {
         let base = format!("http://127.0.0.1:{port}")
             .parse()
             .expect("a loopback base URI is always valid");
-        Self { base }
+        Self { base, timeout }
     }
 
     fn uri(&self, path: &str) -> Uri {
@@ -129,13 +141,17 @@ impl HttpOllama {
                 .await
                 .map_err(|_| OllamaError::Unreachable)?;
             let status = response.status().as_u16();
-            let bytes = response
-                .into_body()
-                .collect()
-                .await
-                .map_err(|_| OllamaError::Invalid)?
-                .to_bytes()
-                .to_vec();
+            // Collected by hand so an oversized body is refused while it is
+            // read, not after it already sits in memory.
+            let mut stream = response.into_body().into_data_stream();
+            let mut bytes = Vec::new();
+            while let Some(frame) = stream.next().await {
+                let frame = frame.map_err(|_| OllamaError::Invalid)?;
+                if bytes.len() + frame.len() > MAX_BODY {
+                    return Err(OllamaError::Invalid);
+                }
+                bytes.extend_from_slice(&frame);
+            }
             Ok::<_, OllamaError>((status, bytes))
         };
         tokio::time::timeout(timeout, exchange)
@@ -144,7 +160,7 @@ impl HttpOllama {
     }
 
     async fn read_json(&self, path: &str) -> Result<Value, OllamaError> {
-        let (status, bytes) = self.get(path, READ_TIMEOUT).await?;
+        let (status, bytes) = self.get(path, self.timeout).await?;
         if status != 200 {
             return Err(OllamaError::Status(status));
         }
@@ -185,7 +201,8 @@ impl HttpOllama {
     }
 
     async fn is_reachable(&self) -> bool {
-        matches!(self.get("/api/tags", REACHABLE_TIMEOUT).await, Ok((200, _)))
+        let timeout = REACHABLE_TIMEOUT.min(self.timeout);
+        matches!(self.get("/api/tags", timeout).await, Ok((200, _)))
     }
 }
 

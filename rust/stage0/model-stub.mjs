@@ -2,6 +2,9 @@ import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 import { isMainScript } from "../stage3/is-main.mjs";
 
+// The models a fresh stub reports, in the order Ollama listed them during the
+// recordings. Each stub instance owns its list: `/api/delete` removes from it,
+// and a run that deletes a model never leaks that deletion into the next run.
 const MODELS = ["qwen2.5-coder:3b", "nomic-embed-text:latest"];
 const EMBEDDING_SIZE = 768;
 
@@ -18,6 +21,27 @@ function embeddingFor(input) {
   return Array.from({ length: EMBEDDING_SIZE }, (_, i) => (bytes[i % bytes.length] / 255) * 2 - 1);
 }
 
+function baseName(name) {
+  return name.split(":")[0];
+}
+
+// Ollama's `DELETE /api/delete` accepts a tag; a short base name is accepted
+// only when it names exactly one tag, the same rule Cookbook resolves with.
+function deleteTarget(models, requested) {
+  if (models.includes(requested)) return requested;
+  const matches = models.filter((name) => baseName(name) === requested);
+  return matches.length === 1 ? matches[0] : null;
+}
+
+// `keep_alive: 0` unloads; any other explicit keep_alive loads. A generate
+// without keep_alive leaves the loaded set alone, so a plain prompt never
+// changes `/api/ps` (no recorded case does).
+function loadedAfter(loaded, model, keepAlive) {
+  if (keepAlive === 0 || keepAlive === "0") return loaded.filter((name) => name !== model);
+  if (keepAlive === undefined || keepAlive === null || keepAlive === "") return loaded;
+  return loaded.includes(model) ? loaded : [...loaded, model];
+}
+
 async function readJson(req) {
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
@@ -31,11 +55,11 @@ function send(res, status, body) {
   res.end(payload);
 }
 
-async function handle(req, res) {
+async function handle(req, res, state) {
   const path = new URL(req.url, "http://stub").pathname;
 
   if (req.method === "GET" && path === "/api/tags") {
-    return send(res, 200, { models: MODELS.map((name) => ({ name })) });
+    return send(res, 200, { models: state.models.map((name) => ({ name })) });
   }
   if (req.method === "POST" && path === "/v1/chat/completions") {
     const body = await readJson(req);
@@ -43,7 +67,7 @@ async function handle(req, res) {
       id: "chatcmpl-stub",
       object: "chat.completion",
       created: 0,
-      model: body.model ?? MODELS[0],
+      model: body.model ?? state.models[0],
       choices: [
         { index: 0, message: { role: "assistant", content: answerFor(body.messages) }, finish_reason: "stop" },
       ],
@@ -52,7 +76,28 @@ async function handle(req, res) {
   }
   if (req.method === "POST" && path === "/api/generate") {
     const body = await readJson(req);
-    return send(res, 200, { model: body.model ?? MODELS[0], response: answerFor(body.prompt), done: true });
+    const model = body.model ?? state.models[0];
+    state.loaded = loadedAfter(state.loaded, model, body.keep_alive);
+    return send(res, 200, { model, response: answerFor(body.prompt), done: true });
+  }
+  if (req.method === "GET" && path === "/api/ps") {
+    return send(res, 200, {
+      models: state.loaded.map((name) => ({
+        model: name,
+        size_vram: 0,
+        size: 0,
+        context_length: 0,
+        expires_at: "",
+      })),
+    });
+  }
+  if (req.method === "DELETE" && path === "/api/delete") {
+    const body = await readJson(req);
+    const target = deleteTarget(state.models, String(body.model ?? ""));
+    if (!target) return send(res, 404, { error: "model not found" });
+    state.models = state.models.filter((name) => name !== target);
+    state.loaded = state.loaded.filter((name) => name !== target);
+    return send(res, 200, {});
   }
   if (req.method === "POST" && path === "/api/embed") {
     const body = await readJson(req);
@@ -64,9 +109,12 @@ async function handle(req, res) {
 
 export async function createModelStub({ port }) {
   const log = [];
+  // Per-instance mutable state: a delete or load in one run never changes the
+  // next run's starting point.
+  const state = { models: [...MODELS], loaded: [] };
   const server = createServer((req, res) => {
     log.push({ method: req.method, path: new URL(req.url, "http://stub").pathname });
-    handle(req, res).catch((err) => {
+    handle(req, res, state).catch((err) => {
       if (!res.headersSent) send(res, 500, { error: String(err.message ?? err) });
       else res.end();
     });

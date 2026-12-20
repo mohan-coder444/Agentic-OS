@@ -133,3 +133,82 @@ test("unknown paths are 404 and every request is logged", async () => {
   assert.ok(log.some((r) => r.method === "GET" && r.path === "/nope"));
   assert.ok(log.some((r) => r.method === "GET" && r.path === "/api/tags"));
 });
+
+// ── Stateful /api/ps and /api/delete (Task 9) ──────────────────────────────
+//
+// These tests own their stub instances: a delete or a load mutates that
+// instance only, so the shared stub above keeps the starting tags every other
+// test expects.
+
+async function startStub(t) {
+  const own = await createModelStub({ port: 0 });
+  t.after(() => own.close());
+  return own;
+}
+
+async function send(own, method, path, body) {
+  const res = await fetch(own.url + path, {
+    method,
+    headers: body === undefined ? undefined : { "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await res.text();
+  return { status: res.status, body: text ? JSON.parse(text) : null };
+}
+
+async function tags(own) {
+  return (await send(own, "GET", "/api/tags")).body.models.map((m) => m.name);
+}
+
+async function ps(own) {
+  return (await send(own, "GET", "/api/ps")).body.models;
+}
+
+test("a fresh stub has an empty loaded list; keep_alive loads and zero unloads", async (t) => {
+  const own = await startStub(t);
+  assert.deepEqual(await ps(own), []);
+
+  // The load Ollama performs for `POST /serve/{name}/start`.
+  await send(own, "POST", "/api/generate", { model: "qwen2.5-coder:3b", keep_alive: "30m" });
+  assert.deepEqual(await ps(own), [
+    { model: "qwen2.5-coder:3b", size_vram: 0, size: 0, context_length: 0, expires_at: "" },
+  ]);
+
+  // A plain prompt without keep_alive does not change what is loaded.
+  await send(own, "POST", "/api/generate", { model: "qwen2.5-coder:3b", prompt: "hi" });
+  assert.equal((await ps(own)).length, 1);
+
+  // The unload Ollama performs for `POST /serve/{name}/stop`.
+  await send(own, "POST", "/api/generate", { model: "qwen2.5-coder:3b", keep_alive: 0 });
+  assert.deepEqual(await ps(own), []);
+});
+
+test("delete removes a model from the tag list and the loaded list", async (t) => {
+  const own = await startStub(t);
+  assert.deepEqual(await tags(own), ["qwen2.5-coder:3b", "nomic-embed-text:latest"]);
+  await send(own, "POST", "/api/generate", { model: "nomic-embed-text:latest", keep_alive: "30m" });
+  assert.equal((await ps(own)).length, 1);
+
+  const deleted = await send(own, "DELETE", "/api/delete", { model: "nomic-embed-text:latest" });
+  assert.equal(deleted.status, 200);
+  assert.deepEqual(await tags(own), ["qwen2.5-coder:3b"]);
+  assert.deepEqual(await ps(own), []);
+
+  // A short name deletes only when it names exactly one tag; an unknown one
+  // changes nothing.
+  await send(own, "POST", "/api/generate", { model: "qwen2.5-coder:3b", keep_alive: "30m" });
+  assert.equal((await send(own, "DELETE", "/api/delete", { model: "qwen2.5-coder" })).status, 200);
+  assert.deepEqual(await tags(own), []);
+
+  const missing = await send(own, "DELETE", "/api/delete", { model: "absent" });
+  assert.equal(missing.status, 404);
+  assert.deepEqual(await tags(own), []);
+});
+
+test("each stub instance starts from the pinned tags", async (t) => {
+  const first = await startStub(t);
+  const second = await startStub(t);
+  await send(first, "DELETE", "/api/delete", { model: "nomic-embed-text:latest" });
+  assert.deepEqual(await tags(first), ["qwen2.5-coder:3b"]);
+  assert.deepEqual(await tags(second), ["qwen2.5-coder:3b", "nomic-embed-text:latest"]);
+});

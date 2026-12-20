@@ -1,0 +1,10 @@
+{"name":"125-cookbook-serve-active-set-full-tag","method":"POST","path":"/cookbook/serve/active","headers":{"Cookie":"sessionId=__TOKEN_A__","Content-Type":"application/json"},"body":"{\"name\":\"qwen2.5-coder:3b\"}","flow":{"expect_status":200}}
+{"name":"126-cookbook-serve-active-get","method":"GET","path":"/cookbook/serve/active","headers":{"Cookie":"sessionId=__TOKEN_A__"},"flow":{"expect_status":200}}
+{"name":"127-cookbook-serve-config-set-filtered","method":"POST","path":"/cookbook/serve/qwen2.5-coder/config","headers":{"Cookie":"sessionId=__TOKEN_A__","Content-Type":"application/json"},"body":"{\"backend\":\"ollama\",\"port\":8000,\"options\":{\"temperature\":0.3,\"not_a_flag\":true}}","flow":{"expect_status":200}}
+{"name":"128-cookbook-serve-config-get","method":"GET","path":"/cookbook/serve/qwen2.5-coder/config","headers":{"Cookie":"sessionId=__TOKEN_A__"},"flow":{"expect_status":200}}
+{"name":"129-cookbook-serve-stop","method":"POST","path":"/cookbook/serve/qwen2.5-coder/stop","headers":{"Cookie":"sessionId=__TOKEN_A__"},"flow":{"expect_status":200}}
+{"name":"130-cookbook-serve-start","method":"POST","path":"/cookbook/serve/qwen2.5-coder/start","headers":{"Cookie":"sessionId=__TOKEN_A__"},"flow":{"expect_status":200}}
+{"name":"131-cookbook-serve-running-loaded","method":"GET","path":"/cookbook/serve/running","headers":{"Cookie":"sessionId=__TOKEN_A__"},"flow":{"expect_status":200}}
+{"name":"132-cookbook-serve-delete-removes-api","method":"DELETE","path":"/cookbook/serve/nomic-embed-text","headers":{"Cookie":"sessionId=__TOKEN_A__"},"flow":{"expect_status":200}}
+{"name":"133-cookbook-serve-command-sglang","method":"GET","path":"/cookbook/serve/qwen2.5-coder/command?backend=sglang&port=8080","headers":{"Cookie":"sessionId=__TOKEN_A__"},"flow":{"expect_status":200}}
+{"name":"134-cookbook-download-invalid-include","method":"POST","path":"/cookbook/download","headers":{"Cookie":"sessionId=__TOKEN_A__","Content-Type":"application/json"},"body":"{\"repo_id\":\"a/b\",\"include\":\"bad include\"}","flow":{"expect_status":400}}

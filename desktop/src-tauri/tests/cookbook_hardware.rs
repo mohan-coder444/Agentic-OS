@@ -57,6 +57,22 @@ const CIM_NVIDIA_PLUS_INTEGRATED: &str = concat!(
 
 const NVIDIA_8188: &str = "8188, NVIDIA GeForce RTX 4060 Laptop GPU\n";
 const NVIDIA_2X24564: &str = "24564, NVIDIA GeForce RTX 4090\n24564, NVIDIA GeForce RTX 4090\n";
+const NVIDIA_6141: &str = "6141, NVIDIA GeForce RTX 4050 Laptop GPU\n";
+
+// Windows PowerShell 5.1 prints a whole-number Round as `64`, where pwsh prints
+// `64.0`. The dict must still serialize as Python's oracle does.
+const CIM_WHOLE_NUMBER_RAM: &str = concat!(
+    r#"{"ram_gb":64,"avail_gb":8,"#,
+    r#""cpu_name":"AMD Ryzen 9 7950X 16-Core Processor","cpu_cores":32.0,"arch":64,"adapters":[]}"#
+);
+
+// WMI sometimes reports AdapterRAM as 0/null for integrated adapters, so the
+// adapter is named by its row alone.
+const CIM_ADAPTER_WITHOUT_RAM: &str = concat!(
+    r#"{"ram_gb":15.6,"avail_gb":9.4,"#,
+    r#""cpu_name":"AMD Ryzen 7 8845HS w/ Radeon 780M Graphics","cpu_cores":16.0,"arch":64,"#,
+    r#""adapters":["|AMD Radeon(TM) Graphics"]}"#
+);
 
 /// `_detect_windows` inserts these keys, in this order, for every Windows
 /// result. `gpus` (NVIDIA only) and `gpu_only` are appended after them.
@@ -115,6 +131,21 @@ struct FailingProbe {
 impl HardwareProbe for FailingProbe {
     fn probe(&self) -> Result<System, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        Err("powershell exited with status 1".to_string())
+    }
+}
+
+/// A probe that fails after a delay, so a second caller is certain to be
+/// waiting when the failure lands.
+struct DelayedFailingProbe {
+    calls: Arc<AtomicUsize>,
+    delay: Duration,
+}
+
+impl HardwareProbe for DelayedFailingProbe {
+    fn probe(&self) -> Result<System, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(self.delay);
         Err("powershell exited with status 1".to_string())
     }
 }
@@ -257,6 +288,64 @@ async fn failed_probe_is_retried_next_call() {
     assert_eq!(calls.load(Ordering::SeqCst), 2, "the failure was retried");
 }
 
+/// A caller that was waiting on someone else's probe must get that probe's
+/// failure (not a new one and not a hang), and the failure still must not be
+/// cached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_caller_shares_a_failed_probe_and_the_failure_is_not_cached() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let probe = DelayedFailingProbe {
+        calls: Arc::clone(&calls),
+        delay: Duration::from_millis(200),
+    };
+    let cache = Arc::new(HardwareCache::new(
+        Arc::new(probe),
+        CACHE_TTL,
+        PROBE_TIMEOUT,
+        manual_clock().0,
+    ));
+
+    let leader = tokio::spawn({
+        let cache = Arc::clone(&cache);
+        async move { cache.system(true).await }
+    });
+    // Wait until the leader is inside the probe, so the next caller registers
+    // as a waiter instead of starting a probe of its own.
+    while calls.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let waiter = tokio::spawn({
+        let cache = Arc::clone(&cache);
+        async move { cache.system(true).await }
+    });
+
+    let leader_result = leader.await.expect("leader task");
+    let waiter_result = waiter.await.expect("waiter task");
+    assert_eq!(
+        leader_result.get("error").and_then(Value::as_str),
+        Some("powershell exited with status 1"),
+        "the leader reports the failure"
+    );
+    assert_eq!(
+        waiter_result.get("error").and_then(Value::as_str),
+        Some("powershell exited with status 1"),
+        "the waiting caller shares the same failure"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the waiter did not start a second probe"
+    );
+
+    let third = cache.system(true).await;
+    assert!(third.get("error").and_then(Value::as_str).is_some());
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the failure is not cached, so the next call probes again"
+    );
+}
+
 #[test]
 fn cim_json_parses_to_python_key_order() {
     let integrated = detect(CIM_INTEGRATED_AMD, None);
@@ -279,6 +368,43 @@ fn cim_json_parses_to_python_key_order() {
     assert_eq!(
         integrated.get("cpu_name"),
         Some(&json!("AMD Ryzen 7 8845HS w/ Radeon 780M Graphics"))
+    );
+}
+
+#[test]
+fn ram_values_are_always_floats() {
+    // Windows PowerShell 5.1 prints a whole-number Round without a decimal
+    // point. Python's detect_system hands out floats (the oracle serializes
+    // 64.0), so the dict must not switch to an int on those machines.
+    let system = detect(CIM_WHOLE_NUMBER_RAM, None);
+    let text = serde_json::to_string(&Value::Object(system)).expect("serialize");
+    assert!(
+        text.contains(r#""total_ram_gb":64.0"#),
+        "total_ram_gb must serialize as a float: {text}"
+    );
+    assert!(
+        text.contains(r#""available_ram_gb":8.0"#),
+        "available_ram_gb must serialize as a float: {text}"
+    );
+}
+
+#[test]
+fn adapter_without_adapter_ram_still_names_the_gpu() {
+    let system = detect(CIM_ADAPTER_WITHOUT_RAM, None);
+    assert_eq!(system.get("has_gpu"), Some(&json!(false)));
+    assert_eq!(
+        system.get("gpu_name"),
+        Some(&json!("AMD Radeon(TM) Graphics")),
+        "an adapter with no AdapterRAM is still named"
+    );
+    assert_eq!(system.get("gpu_vram_gb"), Some(&Value::Null));
+    assert_eq!(system.get("gpu_count"), Some(&json!(0)));
+    assert_eq!(system.get("backend"), Some(&json!("cpu_x86")));
+    assert_eq!(
+        system.get("gpu_error"),
+        Some(&json!(
+            "AMD Radeon(TM) Graphics shares system memory; scored as CPU"
+        ))
     );
 }
 
@@ -327,10 +453,19 @@ fn nvidia_smi_vram_wins_over_cim_adapter_ram() {
     assert_eq!(gpus[0]["index"], json!(0));
     assert_eq!(gpus[0]["name"], json!("NVIDIA GeForce RTX 4060 Laptop GPU"));
     assert_eq!(
-        gpus[0]["vram_gb"].as_f64().expect("vram"),
-        8188.0 / 1024.0,
-        "per-card VRAM is MiB / 1024, unrounded"
+        gpus[0]["vram_gb"],
+        json!(8.0),
+        "per-card VRAM is MiB / 1024 rounded to one decimal, like hardware.py:548-551"
     );
+}
+
+#[test]
+fn per_card_vram_is_rounded_to_one_decimal() {
+    // 6141 MiB is the RTX 4050 Laptop GPU on the Stage 3 host.
+    let system = detect(CIM_NVIDIA_CAPPED, Some(NVIDIA_6141));
+    assert_eq!(system.get("gpu_vram_gb"), Some(&json!(6.0)));
+    let gpus = system["gpus"].as_array().expect("gpus list");
+    assert_eq!(gpus[0]["vram_gb"], json!(6.0), "6141 MiB -> 6.0");
 }
 
 #[test]
@@ -349,6 +484,7 @@ fn nvidia_smi_sums_cards_and_ignores_the_integrated_adapter() {
     assert_eq!(gpus.len(), 2);
     assert_eq!(gpus[1]["index"], json!(1));
     assert_eq!(gpus[1]["name"], json!("NVIDIA GeForce RTX 4090"));
+    assert_eq!(gpus[1]["vram_gb"], json!(24.0), "24564 MiB -> 24.0 each");
 }
 
 #[test]

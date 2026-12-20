@@ -28,8 +28,10 @@ async fn main() {
     );
     let system = cache.system(true).await;
 
-    if let Some(error) = system.get("error").and_then(Value::as_str) {
-        println!("error: {error}");
+    if system.get("error").is_some() {
+        // Fixed text only: the underlying error can name the PowerShell
+        // executable and its full path, which must not be printed.
+        println!("error: hardware scan failed");
         return;
     }
 

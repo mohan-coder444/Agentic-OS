@@ -172,11 +172,15 @@ pub fn system_from_probe_output(
         .as_object()
         .ok_or_else(|| "Windows probe output is not a JSON object".to_string())?;
 
-    let total_ram = cim.get("ram_gb").cloned().unwrap_or(Value::from(0));
-    if total_ram.as_f64().unwrap_or(0.0) <= 0.0 {
+    let total_ram = cim.get("ram_gb").and_then(Value::as_f64).unwrap_or(0.0);
+    if total_ram <= 0.0 {
         return Err("basic memory detection failed: no RAM reading".to_string());
     }
-    let available_ram = cim.get("avail_gb").cloned().unwrap_or(Value::from(0));
+    // Windows PowerShell 5.1 prints a whole-number Round as `64` where pwsh
+    // prints `64.0`. Python's detect_system always hands out floats and the
+    // oracle compares int versus float, so both RAM readings are normalized.
+    let total_ram = Value::from(total_ram);
+    let available_ram = Value::from(cim.get("avail_gb").and_then(Value::as_f64).unwrap_or(0.0));
     let cpu_cores = as_int(cim.get("cpu_cores"), 1);
     let cpu_name = cim
         .get("cpu_name")
@@ -232,7 +236,14 @@ pub fn system_from_probe_output(
                     .iter()
                     .enumerate()
                     .map(|(index, card)| {
-                        json!({"index": index, "name": card.name, "vram_gb": card.vram_gb})
+                        // Per-card VRAM is rounded to one decimal like
+                        // hardware.py:548-551; the summed `gpu_vram_gb` above
+                        // keeps the full precision of the MiB readings.
+                        json!({
+                            "index": index,
+                            "name": card.name,
+                            "vram_gb": py_round(card.vram_gb, 1),
+                        })
                     })
                     .collect(),
             ),
@@ -483,6 +494,25 @@ impl Inner {
     }
 }
 
+/// A child command with no console window. The desktop app is a GUI-subsystem
+/// binary, so a plain spawn of powershell.exe or nvidia-smi would flash a
+/// console window on every probe. Same pattern as `attendance/verify.rs`.
+///
+/// There is no test for the flag itself: `std::os::windows::process::CommandExt`
+/// is a setter with no getter, and `Command` exposes only `get_program`/`get_args`,
+/// so creation flags cannot be read back and asserted. The spawn site is kept in
+/// this one function so the flag cannot be missed at a second call site.
+fn command(program: &Path) -> Command {
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// Runs one child process with a hard timeout, a capped stdout read and no
 /// inherited stdin/stderr, and returns its stdout as text.
 fn run_bounded(
@@ -491,7 +521,7 @@ fn run_bounded(
     timeout: Duration,
     max_bytes: usize,
 ) -> Result<String, String> {
-    let mut child = Command::new(program)
+    let mut child = command(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

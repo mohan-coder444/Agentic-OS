@@ -1004,6 +1004,90 @@ fn init_tls_accepts_only_the_state_dir_flag() {
     ));
 }
 
+#[test]
+fn init_tls_as_a_flag_value_is_refused() {
+    // A token in a value position is a value, not a mode switch: this must
+    // not enter the early mode and must not create `./--init-tls/tls`.
+    let error = parse_core_command(&args_of(&["--cookbook-state-dir", "--init-tls"]))
+        .expect_err("a value is not a mode switch");
+    assert!(
+        !error.contains("--init-tls"),
+        "the value must not be echoed: {error}"
+    );
+    assert!(
+        !Path::new("--init-tls").exists(),
+        "no init-tls directory may be created"
+    );
+
+    // Full serving flags with `--init-tls` as the state dir value stay in
+    // the serving mode: the quartet is complete, so it parses as Serve with
+    // that literal path, never as an init run.
+    let mut args = valid_args();
+    args.extend(cookbook_flags());
+    let at = args
+        .iter()
+        .position(|arg| arg == "--cookbook-state-dir")
+        .unwrap();
+    args[at + 1] = "--init-tls".into();
+    let parsed = parse_core_args(&args).expect("a literal value still parses");
+    assert_eq!(
+        parsed.cookbook.expect("the quartet").state_dir,
+        PathBuf::from("--init-tls")
+    );
+    assert!(matches!(
+        parse_core_command(&args).expect("the serving command parses"),
+        CoreCommand::Serve(_)
+    ));
+
+    // In the early mode itself, the flag cannot stand in for the state dir.
+    let error = parse_core_command(&args_of(&[
+        "--init-tls",
+        "--cookbook-state-dir",
+        "--init-tls",
+    ]))
+    .expect_err("the flag is not a path");
+    assert!(
+        error.contains("--cookbook-state-dir"),
+        "the error must name the state dir flag: {error}"
+    );
+    assert!(!error.contains("--init-tls"), "{error}");
+}
+
+#[test]
+fn unknown_tokens_are_not_echoed() {
+    // Early mode: a bare positional is refused without echoing it.
+    let error = parse_core_command(&args_of(&[
+        "--init-tls",
+        "--cookbook-state-dir",
+        "state",
+        "TOPSECRET",
+    ]))
+    .expect_err("a positional is refused");
+    assert!(error.contains("unknown argument"), "{error}");
+    assert!(!error.contains("TOPSECRET"), "{error}");
+
+    // Early mode: an unknown flag is named, its value never is.
+    let error = parse_core_command(&args_of(&[
+        "--init-tls",
+        "--cookbook-state-dir",
+        "state",
+        "--token",
+        "TOPSECRET-VALUE",
+    ]))
+    .expect_err("an unknown flag is refused");
+    assert!(error.contains("--token"), "{error}");
+    assert!(!error.contains("TOPSECRET-VALUE"), "{error}");
+
+    // Serving mode: an unknown flag and its secret-shaped value are not
+    // echoed either.
+    let mut args = valid_args();
+    args.extend(args_of(&["--token", "TOPSECRET-VALUE"]));
+    let error = parse_core_args(&args).expect_err("an unknown flag is refused");
+    assert!(error.contains("unknown argument"), "{error}");
+    assert!(!error.contains("TOPSECRET-VALUE"), "{error}");
+    assert!(!error.contains("--token"), "{error}");
+}
+
 // ---- the built binary: --init-tls -----------------------------------------------------
 
 #[test]

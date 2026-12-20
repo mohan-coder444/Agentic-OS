@@ -35,11 +35,12 @@
 // only when the file is executed directly (the isMain guard at the bottom),
 // so start-rust-core.test.mjs can import the pure helpers.
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { request as httpsRequest } from "node:https";
 import { request } from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
-import { resolve, dirname, join } from "node:path";
+import { resolve, dirname, join, basename, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createModelStub } from "../stage0/model-stub.mjs";
 import { assertTestDb, composeEnv as recordComposeEnv } from "../stage0/record-env.mjs";
@@ -102,6 +103,29 @@ export const GATEWAY_CHECKS = [
   { port: GATEWAY_PORT, path: "/cookbook/api", ok: (r) => r.status === 200 },
 ];
 
+// The Cookbook TLS listener, checked as the agent checks it: HTTPS to the
+// loopback, trusting only the certificate this starter created, and with no
+// service key. A 403 proves the listener, the certificate and the key layer
+// are all live; 200 would mean the key layer fell out of the TLS gate.
+export const COOKBOOK_TLS_CHECK = {
+  port: COOKBOOK_TLS_PORT,
+  path: "/serve/models",
+  expect: 403,
+  ok: (status) => status === 403,
+};
+
+export function cookbookTlsRequestOptions(caFile) {
+  return {
+    host: "127.0.0.1",
+    port: COOKBOOK_TLS_PORT,
+    path: COOKBOOK_TLS_CHECK.path,
+    method: "GET",
+    ca: readFileSync(caFile),
+    rejectUnauthorized: true,
+    timeout: 5000,
+  };
+}
+
 export function composeArgs(args) {
   // No legacy-gateway profile: the Node gateway/auth/chat containers stay off.
   return [
@@ -136,9 +160,36 @@ export function initTlsArgs(stateDir) {
 }
 
 // A fresh state root for this run, so no earlier certificate or registry can
-// leak into a replay.
+// leak into a replay. The prefix is also what `removeStateDir` requires, so
+// cleanup can never touch a directory this starter did not make.
+export const STATE_DIR_PREFIX = "nexus-cookbook-state-";
+
 export function freshStateDir(base = tmpdir()) {
-  return mkdtempSync(join(base, "nexus-cookbook-state-"));
+  return mkdtempSync(join(base, STATE_DIR_PREFIX));
+}
+
+// Best-effort removal of a run's state root (it holds tls/key.pem): accepted
+// only when the name carries STATE_DIR_PREFIX and the path lies strictly
+// inside `tmp`. A symlink is refused rather than followed. Returns whether a
+// directory was removed; anything else is left alone.
+export function removeStateDir(path, tmp = tmpdir()) {
+  if (typeof path !== "string" || path.length === 0) return false;
+  const base = resolve(tmp);
+  const target = resolve(path);
+  const inside = target.toLowerCase().startsWith((base + sep).toLowerCase());
+  if (!inside) return false;
+  if (!basename(target).startsWith(STATE_DIR_PREFIX)) return false;
+  try {
+    if (lstatSync(target).isSymbolicLink()) return false;
+  } catch {
+    return false;
+  }
+  try {
+    rmSync(target, { recursive: true, force: true, maxRetries: 3 });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function coreArgs(root, stateDir, options = {}) {
@@ -464,6 +515,42 @@ async function waitForChecks(checks, label) {
   );
 }
 
+// One HTTPS GET to the Cookbook TLS listener, as the agent makes it: the
+// certificate from `--init-tls` is the only trust anchor, and no service key
+// is sent. Returns 0 when the connection, handshake or request fails.
+function tlsStatus(caFile) {
+  return new Promise((resolvePromise) => {
+    const probe = httpsRequest(cookbookTlsRequestOptions(caFile), (response) => {
+      response.resume();
+      response.on("end", () => resolvePromise(response.statusCode ?? 0));
+    });
+    probe.on("timeout", () => probe.destroy());
+    probe.on("error", () => resolvePromise(0));
+    probe.end();
+  });
+}
+
+async function waitForCookbookTls(caFile) {
+  const started = Date.now();
+  let nextProgress = started + PROGRESS_EVERY_MS;
+  while (Date.now() - started < READY_BUDGET_MS) {
+    await assertNoExitedServices();
+    if (COOKBOOK_TLS_CHECK.ok(await tlsStatus(caFile))) return;
+    if (Date.now() >= nextProgress) {
+      log(
+        `waiting ${Math.round((Date.now() - started) / 1000)} s for the Cookbook TLS listener: ` +
+          `${COOKBOOK_TLS_CHECK.port}${COOKBOOK_TLS_CHECK.path} without the key`,
+      );
+      nextProgress += PROGRESS_EVERY_MS;
+    }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  throw new Error(
+    `not ready within ${READY_BUDGET_MS / 1000} s: ${COOKBOOK_TLS_CHECK.port}${COOKBOOK_TLS_CHECK.path} over TLS ` +
+      `(expected ${COOKBOOK_TLS_CHECK.expect} without the service key)`,
+  );
+}
+
 async function waitForRedis() {
   const started = Date.now();
   let nextProgress = started + PROGRESS_EVERY_MS;
@@ -686,10 +773,11 @@ export function startBinary(label, exePath, args, options = {}) {
 }
 
 // `nexus-core --init-tls`: it prints nothing and exits 0, so this is not
-// startBinary (which waits for `ready`). A non-zero exit or any stdout
-// fails the start before Compose runs; errors carry the redacted tail only.
+// startBinary (which waits for `ready`). A non-zero exit or any stdout fails
+// the start before Compose runs; the error carries the redacted tail only,
+// using the same starter-secret set every other child output is checked with.
 export function runInitTls(exePath, stateDir, options = {}) {
-  const { env = minimalChildEnv(), spawnImpl = spawn } = options;
+  const { env = minimalChildEnv(), secrets = [], spawnImpl = spawn } = options;
   return new Promise((resolvePromise, rejectPromise) => {
     const child = spawnImpl(exePath, initTlsArgs(stateDir), {
       stdio: ["ignore", "pipe", "pipe"],
@@ -701,7 +789,7 @@ export function runInitTls(exePath, stateDir, options = {}) {
     const fail = (message) => {
       if (settled) return;
       settled = true;
-      rejectPromise(new Error(message));
+      rejectPromise(new Error(redactSecrets(message, secrets)));
     };
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk) => (stdout += chunk));
@@ -748,11 +836,16 @@ function startProxy() {
 
 let stub;
 let stopping = false;
-// Manual runs only: Rust Anything's taskkill /F never reaches this handler.
-process.on("SIGINT", async () => {
-  if (stopping) return;
-  stopping = true;
-  log("SIGINT: removing the nexus-record stack");
+// This run's temp state root (the certificate lives in it) and the secret
+// values every child output is redacted with. Both are hoisted so the signal
+// handlers and the failure path can reach them. The directory is removed on a
+// clean signal once the children and Compose are down, and on a failed start;
+// the replay harness stops this process with `taskkill /T /F`, which runs no
+// handler, so that path leaves the directory to the OS temp sweep.
+let stateDir;
+let secrets = [];
+
+async function stopEverything() {
   coreChild?.kill();
   gatewayChild?.kill();
   try {
@@ -761,8 +854,20 @@ process.on("SIGINT", async () => {
     log(error.message);
   }
   await stub?.close().catch(() => {});
-  process.exit(130);
-});
+}
+
+async function onSignal(signal, code) {
+  if (stopping) return;
+  stopping = true;
+  log(`${signal}: removing the nexus-record stack`);
+  await stopEverything();
+  removeStateDir(stateDir);
+  process.exit(code);
+}
+
+// Manual runs only: Rust Anything's taskkill /F never reaches these handlers.
+process.on("SIGINT", () => void onSignal("SIGINT", 130));
+process.on("SIGTERM", () => void onSignal("SIGTERM", 143));
 
 export async function main() {
   try {
@@ -770,6 +875,10 @@ export async function main() {
     const root = testRoot();
     const baseEnv = recordComposeEnv(root);
     assertReplayDb(baseEnv.MONGO_URI_RECORD);
+    // The redaction list for everything every child writes, and the only
+    // secrets the children are invoked with; computed before --init-tls so
+    // its error tail is redacted too.
+    secrets = childSecrets(baseEnv);
 
     const coreExe = binaryPath("nexus-core");
     const gatewayExe = binaryPath("nexus-gateway");
@@ -778,8 +887,8 @@ export async function main() {
 
     // The certificate must exist before Compose mounts it: a fresh state
     // root, then nexus-core's early mode, then the CA path for the mount.
-    const stateDir = freshStateDir();
-    await runInitTls(coreExe, stateDir);
+    stateDir = freshStateDir();
+    await runInitTls(coreExe, stateDir, { secrets });
     const caFile = cookbookCaFile(stateDir);
     if (!existsSync(caFile)) throw new Error(`nexus-core --init-tls did not create ${caFile}`);
     log(`Cookbook certificate ready in ${stateDir}`);
@@ -798,8 +907,6 @@ export async function main() {
     // Secret values known to the starter, for redacting everything
     // the children write. Only MONGO_URI is passed on (to nexus-core);
     // the rest stay in the compose child's environment.
-    const secrets = childSecrets(composeEnv);
-
     const core = startBinary("nexus-core", coreExe, coreArgs(root, stateDir), {
       env: coreChildEnv(composeEnv),
       secrets,
@@ -811,6 +918,12 @@ export async function main() {
         ` (read-only TLS ${COOKBOOK_TLS_PORT})`,
     );
     await waitForChecks(CORE_CHECKS, "nexus-core on its record ports");
+    // The agent reaches the Cookbook over TLS only; a keyless 403 there
+    // proves the listener, the certificate and the key layer are live.
+    await waitForCookbookTls(caFile);
+    log(
+      `Cookbook TLS listener on ${COOKBOOK_TLS_PORT}: keyless ${COOKBOOK_TLS_CHECK.path} -> ${COOKBOOK_TLS_CHECK.expect}`,
+    );
 
     const gateway = startBinary("nexus-gateway", gatewayExe, gatewayArgs(root), {
       env: gatewayChildEnv(),
@@ -827,6 +940,7 @@ export async function main() {
     coreChild?.kill();
     gatewayChild?.kill();
     log(`failed: ${error.message}`);
+    removeStateDir(stateDir);
     process.exit(1);
   }
 }

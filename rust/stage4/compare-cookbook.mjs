@@ -64,7 +64,13 @@ function describeFailure(failure) {
 
 function exceptionKeysOwnedBy(value) {
   if (!value || typeof value !== "object") return [];
-  return EXCEPTION_KEYS.filter((key) => key in value);
+  return EXCEPTION_KEYS.filter((key) => {
+    if (!(key in value)) return false;
+    // An empty list authorises nothing; only a non-empty one is an
+    // exception. A scalar marker fails on presence.
+    if (Array.isArray(value[key])) return value[key].length > 0;
+    return true;
+  });
 }
 
 // The replay JSON is written by the harness, which may emit UTF-16 with a
@@ -111,8 +117,12 @@ export function checkCookbookReport(report) {
       `not the full originals replay: total=${total}, expected ${ORIGINALS_TOTAL}`,
     );
   }
-  if (typeof report.skipped === "number" && report.skipped !== 0) {
-    problems.push(`the run skipped ${report.skipped} case(s); a skip is not a pass`);
+  if ("skipped" in report) {
+    if (typeof report.skipped !== "number") {
+      problems.push("the report's skipped is not a number; a count is the only evidence");
+    } else if (report.skipped !== 0) {
+      problems.push(`the run skipped ${report.skipped} case(s); a skip is not a pass`);
+    }
   }
 
   // No shape-only exception, at the top level or on any failure.
@@ -143,12 +153,17 @@ export function checkCookbookReport(report) {
 
   // When the report lists the cases it ran, every one of the 25 must be in
   // it: a missing case is not a pass. A report without such a list is fine —
-  // the 98-case total and the failure list are then the evidence.
+  // the 98-case total and the failure list are then the evidence. An empty
+  // list, however, lists no case that ran and proves nothing.
   if (Array.isArray(report.cases)) {
-    const listed = new Set(report.cases.map(caseId).filter((id) => id !== null));
-    if (listed.size) {
-      for (let id = FIRST_CASE; id <= LAST_CASE; id++) {
-        if (!listed.has(id)) problems.push(`cookbook case ${id}-* is missing from the report`);
+    if (report.cases.length === 0) {
+      problems.push("the report's cases list is empty; it lists no case that ran");
+    } else {
+      const listed = new Set(report.cases.map(caseId).filter((id) => id !== null));
+      if (listed.size) {
+        for (let id = FIRST_CASE; id <= LAST_CASE; id++) {
+          if (!listed.has(id)) problems.push(`cookbook case ${id}-* is missing from the report`);
+        }
       }
     }
   }

@@ -7,7 +7,15 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, readFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { PassThrough } from "node:stream";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,6 +25,7 @@ import {
   BINARY_PROFILE,
   CHAT_PORT,
   COOKBOOK_PORT,
+  COOKBOOK_TLS_CHECK,
   COOKBOOK_TLS_COMPOSE,
   COOKBOOK_TLS_PORT,
   CORE_CHECKS,
@@ -26,6 +35,7 @@ import {
   PROXY_PORT,
   RECORD_SERVICES,
   SERVICE_CHECKS,
+  STATE_DIR_PREFIX,
   assertReplayDb,
   binaryPath,
   childSecrets,
@@ -33,6 +43,7 @@ import {
   composeCommand,
   composeUpArgs,
   cookbookCaFile,
+  cookbookTlsRequestOptions,
   coreArgs,
   coreChildEnv,
   gatewayArgs,
@@ -44,6 +55,8 @@ import {
   missingBinaries,
   missingBinaryMessage,
   redactSecrets,
+  removeStateDir,
+  runInitTls,
   startBinary,
 } from "./start-rust-core.mjs";
 import {
@@ -104,6 +117,31 @@ test("readiness: agent, then nexus-core with the Cookbook, then through the gate
   const paths = GATEWAY_CHECKS.map((c) => c.path);
   for (const path of ["/api", "/auth/api", "/chat/api", "/agent/api", "/cookbook/api"]) {
     assert.ok(paths.includes(path), `gateway check for ${path}`);
+  }
+});
+
+test("the TLS listener check trusts the generated CA and expects the key layer's 403", () => {
+  const dir = mkdtempSync(join(tmpdir(), "nexus-tls-check-"));
+  try {
+    const ca = join(dir, "cert.pem");
+    writeFileSync(ca, "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n");
+    const options = cookbookTlsRequestOptions(ca);
+    assert.equal(options.host, "127.0.0.1");
+    assert.equal(options.port, COOKBOOK_TLS_PORT);
+    assert.equal(options.port, 18106);
+    assert.equal(options.path, "/serve/models");
+    assert.equal(options.rejectUnauthorized, true);
+    assert.equal(options.ca.toString(), readFileSync(ca).toString());
+
+    // No service key is sent, so only the key layer's 403 proves the
+    // listener, the certificate and the gate are all live.
+    assert.equal(COOKBOOK_TLS_CHECK.expect, 403);
+    assert.equal(COOKBOOK_TLS_CHECK.ok(403), true);
+    for (const wrong of [0, 200, 401, 404, 500]) {
+      assert.equal(COOKBOOK_TLS_CHECK.ok(wrong), false, `status ${wrong} must not pass`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -470,6 +508,71 @@ test("startBinary settles on close: a secret split across exit and the final dat
   assert.ok(captured.text().includes("[redacted]"), "expected the completed line forwarded redacted");
 });
 
+test("init_tls_failure_error_is_redacted", async () => {
+  const serviceKey = "SERVICE-KEY-SYNTHETIC-0123456789";
+  const uri = "mongodb+srv://user:TOPSECRET@h.invalid/nexus_rust_record";
+  const child = new EventEmitter();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.kill = () => true;
+  const promise = runInitTls("fake-nexus-core", join("C:", "state"), {
+    secrets: [serviceKey, uri],
+    spawnImpl: () => child,
+  });
+  child.stderr.write(`cannot write: key=${serviceKey} uri=${uri}\n`);
+  await new Promise((r) => setImmediate(r));
+  child.emit("exit", 2);
+  child.stderr.end();
+  child.stdout.end();
+  child.emit("close", 2);
+  const error = await promise.then(
+    () => {
+      throw new Error("a failing --init-tls must reject");
+    },
+    (rejection) => rejection,
+  );
+  assert.match(error.message, /exited with 2/);
+  for (const secret of ["TOPSECRET", serviceKey, "h.invalid"]) {
+    assert.ok(!error.message.includes(secret), `${secret} leaked: ${error.message}`);
+  }
+  assert.ok(error.message.includes("[redacted]"), error.message);
+});
+
+test("state_dir_is_removed_on_exit_and_failure", () => {
+  const base = mkdtempSync(join(tmpdir(), "nexus-state-test-"));
+  try {
+    // The root this run made, with the key inside, is removed on a clean
+    // stop or a failed start.
+    const runRoot = join(base, `${STATE_DIR_PREFIX}run1`);
+    mkdirSync(join(runRoot, "tls"), { recursive: true });
+    writeFileSync(join(runRoot, "tls", "cert.pem"), "cert");
+    writeFileSync(join(runRoot, "tls", "key.pem"), "key");
+    assert.equal(removeStateDir(runRoot, base), true);
+    assert.equal(existsSync(runRoot), false);
+
+    // Anything that is not ours survives: a non-prefixed name, a path
+    // outside the temp base, and the base itself.
+    const keep = join(base, "keep-me");
+    mkdirSync(keep);
+    writeFileSync(join(keep, "cert.pem"), "cert");
+    assert.equal(removeStateDir(keep, base), false);
+    assert.ok(existsSync(keep), "a non-prefixed directory must survive");
+
+    const outside = mkdtempSync(join(tmpdir(), `${STATE_DIR_PREFIX}outside-`));
+    try {
+      assert.equal(removeStateDir(outside, base), false);
+      assert.ok(existsSync(outside), "a directory outside the temp base must survive");
+    } finally {
+      removeStateDir(outside);
+    }
+
+    assert.equal(removeStateDir(base, base), false);
+    assert.ok(existsSync(base), "the temp base itself must survive");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
 // ---- compare-cookbook.mjs ------------------------------------------------------------
 
 function cleanReport(overrides = {}) {
@@ -530,6 +633,28 @@ test("compare-cookbook refuses every shape-only exception flag", () => {
 
   const topLevelFlag = cleanReport({ shape_only: ["103-cookbook-models"] });
   assert.ok(checkCookbookReport(topLevelFlag).some((p) => p.includes("shape_only")));
+});
+
+test("compare-cookbook rejects a non-numeric skip, an empty case list, and tolerates an empty exception list", () => {
+  const stringSkipped = cleanReport({ skipped: "1" });
+  assert.ok(
+    checkCookbookReport(stringSkipped).some((p) => p.includes("skipped is not a number")),
+    "a string skip count is not a count",
+  );
+
+  const emptyCases = cleanReport({ cases: [] });
+  assert.ok(
+    checkCookbookReport(emptyCases).some((p) => p.includes("cases list is empty")),
+    "an empty case list proves nothing ran",
+  );
+
+  // An empty exception list authorises nothing, so it must not fail the
+  // gate; a non-empty one must.
+  assert.deepEqual(checkCookbookReport(cleanReport({ exceptions: [] })), []);
+  const nonEmpty = cleanReport({
+    exceptions: [{ case: "103-cookbook-models", kind: "shape-only" }],
+  });
+  assert.ok(checkCookbookReport(nonEmpty).some((p) => p.includes("exceptions")));
 });
 
 test("compare-cookbook refuses an inconsistent or incomplete report", () => {

@@ -72,11 +72,29 @@ fn flag_error(flag: &str) -> String {
     format!("missing or invalid value for {flag}")
 }
 
-/// Parses the whole `nexus-core` command line: `--init-tls` selects the
-/// early mode, anything else is the serving mode.
+/// Whether `--init-tls` sits where a flag belongs. A token in a value
+/// position (`--cookbook-state-dir --init-tls`) is a value, never a mode
+/// switch, so it must not start the early mode. `--replay` is the only
+/// value-less serving flag; every other token consumes the one after it, and
+/// an unknown token is left for the serving parser to refuse without echo.
+fn init_tls_in_flag_position(raw: &[String]) -> bool {
+    let mut i = 0;
+    while i < raw.len() {
+        let flag = raw[i].as_str();
+        if flag == "--init-tls" {
+            return true;
+        }
+        i += if flag == "--replay" { 1 } else { 2 };
+    }
+    false
+}
+
+/// Parses the whole `nexus-core` command line: `--init-tls` in flag position
+/// selects the early mode, anything else is the serving mode.
 pub fn parse_core_command(raw: &[String]) -> Result<CoreCommand, String> {
-    if raw.iter().any(|argument| argument == "--init-tls") {
-        return parse_init_tls_args(raw).map(|state_dir| CoreCommand::InitTls { state_dir });
+    if init_tls_in_flag_position(raw) {
+        let state_dir = parse_init_tls_args(raw)?;
+        return Ok(CoreCommand::InitTls { state_dir });
     }
     parse_core_args(raw).map(CoreCommand::Serve)
 }
@@ -105,7 +123,9 @@ fn parse_init_tls_args(raw: &[String]) -> Result<PathBuf, String> {
                 let Some(value) = raw.get(i + 1) else {
                     return Err(flag_error(flag));
                 };
-                if value.is_empty() {
+                // A value that looks like a flag is refused: it must never
+                // become a directory named after one.
+                if value.is_empty() || value.starts_with("--") {
                     return Err(flag_error(flag));
                 }
                 state_dir = Some(PathBuf::from(value));
@@ -121,6 +141,7 @@ fn parse_init_tls_args(raw: &[String]) -> Result<PathBuf, String> {
             _ => return Err("unknown argument".to_string()),
         }
     }
+    debug_assert!(init_tls, "the early mode was entered without --init-tls");
     state_dir.ok_or_else(|| flag_error("--cookbook-state-dir"))
 }
 

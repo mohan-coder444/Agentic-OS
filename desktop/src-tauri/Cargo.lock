@@ -2502,6 +2502,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
+ "tower",
  "tower-layer",
  "tower-service",
  "url",

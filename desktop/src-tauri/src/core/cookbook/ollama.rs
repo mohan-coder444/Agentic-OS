@@ -39,12 +39,15 @@ const LOAD_TIMEOUT: Duration = Duration::from_secs(600);
 /// hostile one is refused at 4 MiB instead of growing without bound.
 pub const MAX_BODY: usize = 4 * 1024 * 1024;
 
-/// One model as `/api/tags` reports it: the tag (`model`, else `name`) and the
-/// size Ollama reports for the tag.
+/// One model as `/api/tags` reports it: the tag (`model`, else `name`), the
+/// size Ollama reports for the tag, and the digest when Ollama includes one.
+/// The digest is internal evidence for "same tag, same model"; the public list
+/// shapes (`/serve/models`) do not expose it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OllamaModel {
     pub name: String,
     pub size: u64,
+    pub digest: Option<String>,
 }
 
 /// One loaded model as `/api/ps` reports it.
@@ -273,6 +276,11 @@ impl HttpOllama {
                 Some(OllamaModel {
                     name: model_name(entry)?,
                     size: unsigned(entry.get("size")),
+                    digest: entry
+                        .get("digest")
+                        .and_then(Value::as_str)
+                        .filter(|digest| !digest.is_empty())
+                        .map(str::to_string),
                 })
             })
             .collect())

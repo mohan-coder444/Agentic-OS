@@ -54,6 +54,15 @@ fn model(name: &str) -> OllamaModel {
     OllamaModel {
         name: name.to_string(),
         size: 0,
+        digest: None,
+    }
+}
+
+fn model_with_digest(name: &str, digest: &str) -> OllamaModel {
+    OllamaModel {
+        name: name.to_string(),
+        size: 0,
+        digest: Some(digest.to_string()),
     }
 }
 
@@ -1045,4 +1054,159 @@ async fn intervening_ambiguity_before_delete_is_409() {
             .all(|request| request.method != "DELETE")
     );
     assert!(app.store.registry().await.0.contains_key("m:7b"));
+}
+
+// ── Fix round 1: backend case, digests, legacy association ─────────────────
+
+#[tokio::test]
+async fn backend_is_stored_and_reported_lowercase() {
+    let app = App::with_stub(StubOllama::with_tags(&[("qwen2.5-coder:3b", 0)]));
+    for (requested, expected) in [("OLLAMA", "ollama"), ("SgLang", "sglang"), ("vLLM", "vllm")] {
+        let payload = json!({"backend": requested, "port": 8080, "options": {}}).to_string();
+        let (status, body) = app.post("/serve/qwen2.5-coder/config", &payload).await;
+        assert_eq!(status, StatusCode::OK, "{requested}");
+        assert_eq!(
+            json_body(&body)["config"]["backend"],
+            expected,
+            "POST {requested}"
+        );
+
+        let (status, body) = app.get("/serve/qwen2.5-coder/config").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            json_body(&body)["backend"],
+            expected,
+            "GET after {requested}"
+        );
+
+        let registry = app.store.registry().await;
+        let entry = registry
+            .0
+            .get("qwen2.5-coder:3b")
+            .expect("the resolved tag is the stored key");
+        assert_eq!(
+            entry["config"]["backend"], expected,
+            "stored backend after {requested}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn same_tag_with_a_different_digest_is_409_before_any_mutation() {
+    let app = App::with_stub(StubOllama::scripted_tags(vec![
+        Ok(vec![model_with_digest("m:7b", "sha256:aaaa")]),
+        Ok(vec![model_with_digest("m:7b", "sha256:bbbb")]),
+    ]));
+    app.seed_registry("m:7b", json!({"repo_id": "x/y"})).await;
+
+    let (status, body) = app.delete("/serve/m:7b").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(
+        json_body(&body)["detail"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("changed")
+    );
+    assert!(
+        app.ollama
+            .requests()
+            .iter()
+            .all(|request| request.method != "DELETE"),
+        "nothing is removed after the digest changed"
+    );
+    assert_eq!(app.store.registry().await.0.len(), 1);
+
+    // A digest that was known and is now missing is also a replacement.
+    let app = App::with_stub(StubOllama::scripted_tags(vec![
+        Ok(vec![model_with_digest("m:7b", "sha256:aaaa")]),
+        Ok(vec![model("m:7b")]),
+    ]));
+    app.seed_registry("m:7b", json!({})).await;
+
+    let (status, _) = app.post("/serve/m:7b/stop", "").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(
+        app.ollama
+            .requests()
+            .iter()
+            .all(|request| request.path != "/api/generate"),
+        "no load or unload is attempted"
+    );
+    assert_eq!(app.store.registry().await.0.len(), 1);
+}
+
+#[tokio::test]
+async fn exact_tag_reads_the_only_legacy_config_for_its_base() {
+    let app = App::with_stub(StubOllama::with_tags(&[("m:7b", 0)]));
+    app.seed_registry("m", config_with(json!(0.2))).await;
+
+    for path in ["/serve/m:7b/config", "/serve/m/config"] {
+        let (status, body) = app.get(path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert_eq!(
+            json_body(&body)["options"]["temperature"],
+            json!(0.2),
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_sibling_does_not_inherit_the_legacy_config() {
+    let app = App::with_stub(StubOllama::with_tags(&[("m:7b", 0), ("m:14b", 0)]));
+    app.seed_registry("m", config_with(json!(0.2))).await;
+    app.seed_registry("m:14b", config_with(json!(0.4))).await;
+
+    // The full-tag entry of the other sibling is read only by its own tag.
+    let (status, body) = app.get("/serve/m:14b/config").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_body(&body)["options"]["temperature"], json!(0.4));
+
+    // The sibling without an entry reads the defaults, not the legacy key.
+    let (status, body) = app.get("/serve/m:7b/config").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        json_body(&body)["options"]["temperature"],
+        json!(0.6),
+        "defaults, never the ambiguous legacy options"
+    );
+}
+
+#[tokio::test]
+async fn removing_one_of_two_tags_keeps_the_legacy_metadata_and_selection() {
+    let app = App::with_stub(StubOllama::with_tags(&[("m:7b", 0), ("m:14b", 0)]));
+    app.seed_registry("m:7b", json!({})).await;
+    app.seed_registry("m", config_with(json!(0.2))).await;
+    app.store.set_active(Some("m")).await.expect("seed active");
+
+    let (status, _) = app.delete("/serve/m:7b").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        app.store.active().await.as_deref(),
+        Some("m"),
+        "the legacy label can still mean the surviving sibling"
+    );
+    let registry = app.store.registry().await;
+    assert!(!registry.0.contains_key("m:7b"));
+    assert!(
+        registry.0.contains_key("m"),
+        "the legacy key is kept while a sibling exists"
+    );
+}
+
+#[tokio::test]
+async fn removing_the_only_tag_clears_its_legacy_metadata_and_selection() {
+    let app = App::with_stub(StubOllama::with_tags(&[("m:7b", 0)]));
+    app.seed_registry("m:7b", json!({})).await;
+    app.seed_registry("m", config_with(json!(0.2))).await;
+    app.store.set_active(Some("m")).await.expect("seed active");
+
+    let (status, _) = app.delete("/serve/m:7b").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(app.store.active().await, None);
+    assert_eq!(
+        app.store.registry().await.0.len(),
+        0,
+        "no stale legacy metadata is left behind"
+    );
 }

@@ -123,6 +123,7 @@ impl StubOllama {
             .map(|(name, size)| OllamaModel {
                 name: (*name).to_string(),
                 size: *size,
+                digest: None,
             })
             .collect();
         Self::build(Ok(models), Ok(Vec::new()))
@@ -134,6 +135,7 @@ impl StubOllama {
             .map(|(name, size)| OllamaModel {
                 name: (*name).to_string(),
                 size: *size,
+                digest: None,
             })
             .collect();
         Self::build(Ok(models), Ok(loaded))
@@ -1811,7 +1813,7 @@ async fn closed_port() -> u16 {
 #[tokio::test]
 async fn ollama_wire_tags_parses_models() {
     let (port, task) = serve_once(ok_reply(
-        r#"{"models":[{"model":"qwen2.5-coder:3b","name":"ignored","size":123},{"model":"m:14b"}]}"#,
+        r#"{"models":[{"model":"qwen2.5-coder:3b","name":"ignored","size":123,"digest":"sha256:1111"},{"model":"m:14b"}]}"#,
     ))
     .await;
     let models = HttpOllama::loopback(port).tags().await.expect("tags");
@@ -1821,10 +1823,12 @@ async fn ollama_wire_tags_parses_models() {
             OllamaModel {
                 name: "qwen2.5-coder:3b".to_string(),
                 size: 123,
+                digest: Some("sha256:1111".to_string()),
             },
             OllamaModel {
                 name: "m:14b".to_string(),
                 size: 0,
+                digest: None,
             },
         ]
     );
@@ -2099,5 +2103,38 @@ async fn ollama_wire_write_status_and_closed_port_are_errors() {
         .await
         .expect("bounded call");
         assert_eq!(result, Err(OllamaError::Unreachable), "{call}");
+    }
+}
+
+#[tokio::test]
+async fn serve_models_use_a_legacy_short_entry_only_for_a_unique_live_tag() {
+    let app = App::with_stub(StubOllama::with_tags(&[("m:7b", 0)]));
+    app.seed_registry("m", json!({"repo_id": "x/y", "gguf": "m.gguf"}))
+        .await;
+
+    let (status, body) = app.get("/serve/models").await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_str(&body).expect("models body");
+    let models = parsed["models"].as_array().expect("models list");
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["name"], "m", "the one tag keeps its short label");
+    assert_eq!(models[0]["repo_id"], "x/y");
+    assert_eq!(models[0]["gguf"], "m.gguf");
+    assert_eq!(models[0]["managed"], true);
+}
+
+#[tokio::test]
+async fn serve_models_do_not_copy_a_legacy_short_entry_onto_siblings() {
+    let app = App::with_stub(StubOllama::with_tags(&[("m:7b", 0), ("m:14b", 0)]));
+    app.seed_registry("m", json!({"repo_id": "x/y", "gguf": "m.gguf"}))
+        .await;
+
+    let (status, body) = app.get("/serve/models").await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_str(&body).expect("models body");
+    for model in parsed["models"].as_array().expect("models list") {
+        assert_eq!(model["repo_id"], "", "{model}");
+        assert_eq!(model["gguf"], "", "{model}");
+        assert_eq!(model["managed"], false, "{model}");
     }
 }

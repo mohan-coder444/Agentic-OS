@@ -890,13 +890,21 @@ async fn serve_models(State(context): State<CookbookContext>) -> Response {
             let mut list = Vec::with_capacity(models.len());
             for (model, (_, shown)) in models.iter().zip(identity::display_names(&names)) {
                 let base = base_name(&model.name);
-                let entry = registry.0.get(&model.name).or_else(|| registry.0.get(base));
+                // A legacy short registry key is attributed only while exactly
+                // one live tag has that base: with siblings it must not be
+                // copied onto each of them.
+                let unique = shown == base;
+                let entry = registry
+                    .0
+                    .get(&model.name)
+                    .or_else(|| if unique { registry.0.get(base) } else { None });
                 list.push(json!({
                     "name": shown,
                     "size_bytes": model.size,
                     "repo_id": entry_text(entry, "repo_id"),
                     "gguf": entry_text(entry, "gguf"),
-                    "managed": registry.0.contains_key(&model.name) || registry.0.contains_key(base),
+                    "managed": registry.0.contains_key(&model.name)
+                        || (unique && registry.0.contains_key(base)),
                 }));
             }
             let reachable = context.ollama.reachable().await;
@@ -1153,7 +1161,8 @@ fn run_config_request(parsed: Option<Value>) -> Result<RunConfigRequest, Respons
                     "ctx": {"error": {}},
                 }));
             } else {
-                backend = text.clone();
+                // RC3 lowercased the backend before storing it (`app.py:1006`).
+                backend = text.to_ascii_lowercase();
             }
         }
         Some(other) => errors.push(string_type("backend", other)),

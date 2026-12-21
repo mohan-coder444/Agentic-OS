@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
-use tokio::time::timeout;
+use tokio::time::{Instant as TokioInstant, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 use super::BoxFut;
@@ -497,46 +497,61 @@ impl DownloadManager {
     pub async fn shutdown(&self) -> bool {
         self.stop();
         let budget = self.engine.cfg.shutdown_timeout;
-        let Ok(_admission) = timeout(budget, self.admission.lock()).await else {
-            return false;
-        };
-        if timeout(budget, self.drained()).await.is_ok() {
-            return true;
-        }
-        let mut aborted = Vec::new();
-        for w in self
-            .registry()
-            .workers
-            .iter()
-            .filter(|w| !w.task.is_finished())
-        {
-            w.task.abort();
-            let terminal = fields(&[
-                ("status", json!("cancelled")),
-                ("error", Value::Null),
-                ("speed_bps", json!(0)),
-                ("eta_s", Value::Null),
-            ]);
-            let mut row = w.job.snapshot();
-            row.as_object_mut().unwrap().extend(terminal.clone());
-            aborted.push((w.job.clone(), terminal, row));
-        }
-        let confirmed = timeout(budget, self.drained()).await.is_ok();
-        let mut all_saved = confirmed;
-        for (job, mut terminal, row) in aborted {
-            let saved = confirmed
-                && matches!(
-                    timeout(budget, self.engine.store.record_job(row)).await,
-                    Ok(Ok(()))
-                );
-            if !saved {
-                terminal.insert("status".into(), json!("error"));
-                terminal.insert("error".into(), json!("Could not save download history"));
+        let deadline = TokioInstant::now() + budget;
+        // Preserve the final third of the single budget for joining aborted
+        // workers and persisting every cancellation row.
+        let grace_deadline = deadline - budget / 3;
+        timeout_at(deadline, async {
+            let _admission = self.admission.lock().await;
+            if timeout_at(grace_deadline, self.drained()).await.is_ok() {
+                return true;
             }
-            job.update(terminal);
-            all_saved &= saved;
-        }
-        all_saved
+
+            let (handles, aborted) = {
+                let mut registry = self.registry();
+                let mut handles = Vec::with_capacity(registry.workers.len());
+                let mut aborted = Vec::new();
+                for worker in registry.workers.drain(..) {
+                    let was_running = !worker.task.is_finished();
+                    if was_running {
+                        worker.task.abort();
+                        let terminal = fields(&[
+                            ("status", json!("cancelled")),
+                            ("error", Value::Null),
+                            ("speed_bps", json!(0)),
+                            ("eta_s", Value::Null),
+                        ]);
+                        let mut row = worker.job.snapshot();
+                        row.as_object_mut().unwrap().extend(terminal.clone());
+                        aborted.push((worker.job, terminal, row));
+                    }
+                    handles.push((worker.task, was_running));
+                }
+                (handles, aborted)
+            };
+
+            let mut confirmed = true;
+            for (handle, aborted) in handles {
+                match handle.await {
+                    Ok(()) => {}
+                    Err(error) if aborted && error.is_cancelled() => {}
+                    Err(_) => confirmed = false,
+                }
+            }
+            let mut all_saved = confirmed;
+            for (job, mut terminal, row) in aborted {
+                let saved = confirmed && self.engine.store.record_job(row).await.is_ok();
+                if !saved {
+                    terminal.insert("status".into(), json!("error"));
+                    terminal.insert("error".into(), json!("Could not save download history"));
+                }
+                job.update(terminal);
+                all_saved &= saved;
+            }
+            all_saved
+        })
+        .await
+        .unwrap_or(false)
     }
 
     async fn drained(&self) {
@@ -554,6 +569,117 @@ impl DownloadManager {
 impl Drop for DownloadManager {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    use std::future::pending;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::oneshot;
+
+    fn manager(timeout: Duration) -> (DownloadManager, Arc<Store>) {
+        let root = std::env::temp_dir().join(format!(
+            "nexus-download-shutdown-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let paths = super::super::paths::CookbookPaths::new(root).expect("paths");
+        let store = Arc::new(Store::open(paths).expect("store"));
+        let mut manager = DownloadManager::offline(
+            store.clone(),
+            Arc::new(super::super::ollama::HttpOllama::loopback(1)),
+        );
+        Arc::get_mut(&mut manager.engine)
+            .expect("unique engine")
+            .cfg
+            .shutdown_timeout = timeout;
+        (manager, store)
+    }
+
+    #[tokio::test]
+    async fn forced_shutdown_joins_releases_and_persists_cancellation() {
+        let (manager, store) = manager(Duration::from_millis(300));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_by_task = dropped.clone();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            struct DropMark(Arc<AtomicBool>);
+            impl Drop for DropMark {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            let _mark = DropMark(dropped_by_task);
+            let _ = ready_tx.send(());
+            pending::<()>().await;
+        });
+        ready_rx.await.expect("worker started");
+        let job = JobHandle::new(
+            "shutdown-job".into(),
+            "org/model".into(),
+            fields(&[("status", json!("downloading"))]),
+        );
+        manager.registry().workers.push(Worker {
+            job: job.clone(),
+            task,
+            repo_gate: Arc::new(Mutex::new(())),
+        });
+
+        assert!(manager.shutdown().await);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "aborted task was not dropped"
+        );
+        assert_eq!(job.snapshot()["status"], "cancelled");
+        assert_eq!(store.jobs_history().await[0]["status"], "cancelled");
+        assert!(matches!(
+            manager.start("org/another", None, None).await,
+            Err(StartError::Invalid(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn blocked_admission_makes_shutdown_fail_and_stays_closed() {
+        let (manager, _) = manager(Duration::from_millis(20));
+        let admission = manager.admission.lock().await;
+        assert!(!manager.shutdown().await);
+        drop(admission);
+        assert!(matches!(
+            manager.start("org/model", None, None).await,
+            Err(StartError::Invalid(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn forced_shutdown_reserves_time_for_all_cancellation_rows() {
+        let (manager, store) = manager(Duration::from_secs(2));
+        for index in 0..4 {
+            let (started_tx, started_rx) = oneshot::channel();
+            let task = tokio::spawn(async move {
+                let _ = started_tx.send(());
+                pending::<()>().await;
+            });
+            started_rx.await.expect("worker started");
+            let job = JobHandle::new(
+                format!("deadline-job-{index}"),
+                format!("org/model-{index}"),
+                fields(&[("status", json!("downloading"))]),
+            );
+            manager.registry().workers.push(Worker {
+                job,
+                task,
+                repo_gate: Arc::new(Mutex::new(())),
+            });
+        }
+        assert!(manager.shutdown().await);
+        let history = store.jobs_history().await;
+        assert_eq!(history.len(), 4);
+        assert!(history.iter().all(|row| row["status"] == "cancelled"));
     }
 }
 

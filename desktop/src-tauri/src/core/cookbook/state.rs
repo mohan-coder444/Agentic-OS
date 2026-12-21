@@ -255,6 +255,29 @@ impl Store {
         let bytes = serde_json::to_vec_pretty(&history).map_err(io::Error::other)?;
         write_atomic(&path, &bytes)
     }
+
+    /// Drops every history row for `repo_id` (`_purge_history_for_repo`,
+    /// `app.py:521`): the download delete answers with the number purged so
+    /// the UI row can clear even when the repo folder is already gone. A
+    /// repo with no rows leaves the file untouched.
+    pub async fn purge_jobs_for_repo(&self, repo_id: &str) -> io::Result<usize> {
+        let _guard = self.state.lock().await;
+        let path = self.paths.jobs_file();
+        let history = read_jobs(&path);
+        let kept: Vec<Value> = history
+            .iter()
+            .filter(|row| row.get("repo_id").and_then(Value::as_str) != Some(repo_id))
+            .cloned()
+            .collect();
+        let purged = history.len() - kept.len();
+        if purged == 0 {
+            return Ok(0);
+        }
+        let mut kept = kept;
+        kept.truncate(HISTORY_CAP);
+        write_atomic(&path, &serde_json::to_vec_pretty(&kept)?)?;
+        Ok(purged)
+    }
 }
 
 /// `_record_job`'s row: the eleven known fields in Python's order, `null` when

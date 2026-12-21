@@ -237,6 +237,12 @@ impl App {
         ));
         let ollama = Arc::new(stub);
         let context = CookbookContext {
+            downloads: Arc::new(
+                nexus_desktop::core::cookbook::downloads::DownloadManager::offline(
+                    store.clone(),
+                    ollama.clone(),
+                ),
+            ),
             store: Arc::clone(&store),
             hardware,
             ollama: ollama.clone(),
@@ -963,12 +969,18 @@ async fn delete_downloaded_route_accepts_org_slash_name_and_percent_encoded_slas
     assert_eq!(body, r#"{"detail":"Invalid repo_id"}"#);
 
     let (status, body) = app.delete("/downloaded/org/name").await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(body, NOT_IMPLEMENTED);
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["removed"],
+        json!([])
+    );
 
     let (status, body) = app.delete("/downloaded/org%2Fname").await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(body, NOT_IMPLEMENTED);
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["removed"],
+        json!([])
+    );
 
     // A single segment is still the handler's 400, never a 404.
     let (status, body) = app.delete("/downloaded/nope").await;
@@ -1464,12 +1476,11 @@ async fn download_body_shapes_match_fastapi() {
         r#"{"detail":[{"type":"string_type","loc":["body","repo_id"],"msg":"Input should be a valid string","input":123}]}"#
     );
 
-    // A valid body with a valid include gets the stub.
+    // A valid body with a valid include starts an offline job.
     let (status, body) = app
         .post("/download", r#"{"repo_id":"org/name","include":"*.gguf"}"#)
         .await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(body, NOT_IMPLEMENTED);
+    assert_started(status, &body);
 
     let (status, body) = app
         .post("/download", r#"{"repo_id":"org/name","include":"a b"}"#)
@@ -1629,8 +1640,7 @@ async fn text_plus_json_is_not_a_json_body() {
             Some(SERVICE_KEY),
         )
         .await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(body, NOT_IMPLEMENTED);
+    assert_started(status, &body);
 }
 
 #[tokio::test]
@@ -1667,19 +1677,25 @@ async fn command_port_must_be_an_integer() {
     );
 }
 
+fn assert_started(status: StatusCode, body: &str) {
+    assert_eq!(status, StatusCode::OK);
+    let value: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(value["ok"], true);
+    let suffix = value["job_id"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("cookbook-dl-")
+        .unwrap();
+    assert_eq!(suffix.len(), 8);
+    assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+}
+
 #[tokio::test]
-async fn mutations_answer_the_501_stub_after_validation() {
-    // Downloads and `POST /serve` (registration from a local file) still await
-    // their own build steps; the serve writes are covered in cookbook_serve.rs.
+async fn validated_download_starts_and_serve_still_awaits_registration() {
     let app = App::new();
+    let (status, body) = app.post("/download", r#"{"repo_id":"org/name"}"#).await;
+    assert_started(status, &body);
     for (method, path, body, status, expected) in [
-        (
-            Method::POST,
-            "/download",
-            Some(r#"{"repo_id":"org/name"}"#),
-            StatusCode::NOT_IMPLEMENTED,
-            NOT_IMPLEMENTED,
-        ),
         (
             Method::POST,
             "/serve",
@@ -1691,7 +1707,6 @@ async fn mutations_answer_the_501_stub_after_validation() {
             Method::POST,
             "/download/cookbook-dl-00000000/cancel",
             None,
-            // No live jobs exist in this build step, so the recorded 404 wins.
             StatusCode::NOT_FOUND,
             CASE_109,
         ),
@@ -1710,6 +1725,7 @@ async fn builder_wires_a_context_that_replays_the_pinned_profile() {
     let paths = CookbookPaths::new(root.clone()).expect("paths");
     let profile: System = serde_json::from_str(PROFILE).expect("case-103 profile");
     let context = build_cookbook_context(CookbookDeps {
+        hub: Arc::new(nexus_desktop::core::cookbook::hub::HttpHub::offline()),
         paths,
         probe: Arc::new(FixedProbe(profile)),
         ollama_port: 1,

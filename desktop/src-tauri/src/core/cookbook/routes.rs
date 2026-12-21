@@ -10,12 +10,13 @@
 // non-FastAPI answer is the 403, which is `core::key::protect`'s and happens
 // before the route (or the body) is reached.
 //
-// The read paths, the validation of the write paths and the serve writes
-// (`serve.rs`: selection, configuration, load/unload, removal). `POST /serve`
-// (registering a local GGUF) and the download manager arrive with later tasks;
-// until then a download or registration request that passes its validation
-// answers 501 with the same detail shape so the UI can show "not in this
-// build" instead of failing.
+// The read paths, the validation of the write paths, the serve writes
+// (`serve.rs`: selection, configuration, load/unload, removal) and the
+// download manager (`downloads.rs`: start/cancel/status live in-process,
+// `/downloads` merges live jobs ahead of the persisted history). `POST
+// /serve` (registering a local GGUF) still answers 501 with the same detail
+// shape so the UI can show "not in this build" instead of failing; it
+// arrives with task 11.
 //
 // `/cached` lists only complete managed files: a repo folder holding a
 // `.partial` directory or a `*.parts.json` sidecar is still downloading and is
@@ -36,6 +37,7 @@ use axum::response::Response;
 use axum::routing::{delete, get, post};
 use serde_json::{Map, Value, json};
 
+use super::downloads::{CancelError, DeleteError, DownloadManager, SAFETENSORS_NOTE, StartError};
 use super::fit::{RankOptions, rank_models};
 use super::hardware::HardwareCache;
 use super::identity;
@@ -74,9 +76,6 @@ pub const ROUTES: [(&str, &str); 21] = [
 
 /// `app.py:1130`: the status and text an orphaned history row is repaired to.
 const ORPHAN_ERROR: &str = "interrupted (service restarted?) — safe to retry, partial files resume";
-/// `app.py:1141`: what a finished download without a GGUF is told.
-const SAFETENSORS_NOTE: &str =
-    "safetensors weights — Running needs a GGUF build (Ollama can't serve safetensors)";
 /// The one backend that runs without a generated command.
 const BACKENDS: [&str; 3] = ["ollama", "vllm", "sglang"];
 /// The most a body may be before it is refused; FastAPI has no limit of its
@@ -92,6 +91,16 @@ pub struct CookbookContext {
     pub ollama: Arc<dyn OllamaApi>,
     pub catalog_loaded: bool,
     pub hf_token: Option<Secret>,
+    pub downloads: Arc<DownloadManager>,
+}
+
+impl CookbookContext {
+    /// Stops admission and cancels every live download worker (bounded
+    /// wait), for the stop/folder-switch paths that own this context:
+    /// workers must not outlive the state root they write into.
+    pub async fn shutdown(&self) {
+        self.downloads.shutdown().await;
+    }
 }
 
 /// The router, wrapped in the service-key check. `GET /api` is the only open
@@ -689,7 +698,8 @@ fn scan_into(dir: &FsPath, scan: &mut FolderScan) {
         };
         let name = entry.file_name().to_string_lossy().into_owned();
         if file_type.is_dir() {
-            if name == ".partial" {
+            if name.eq_ignore_ascii_case(".partial") {
+                scan.sidecar = true;
                 continue;
             }
             scan_into(&entry.path(), scan);
@@ -807,11 +817,12 @@ fn is_gguf(path: &FsPath) -> bool {
 }
 
 async fn get_downloads(State(context): State<CookbookContext>) -> Response {
-    // No live jobs exist in this build step (the download manager arrives with
-    // task 10), so every row is a persisted one.
     let history = context.store.jobs_history().await;
-    let mut jobs = Vec::with_capacity(history.len());
+    let mut jobs = context.downloads.snapshots();
     for row in history {
+        if row["job_id"].is_string() && jobs.iter().any(|j| j["job_id"] == row["job_id"]) {
+            continue;
+        }
         let Value::Object(mut job) = row else {
             continue;
         };
@@ -1329,34 +1340,63 @@ async fn start_served(
     }
 }
 
-// ── Downloads and serve requests: validation, then the stub ────────────────
+// ── Downloads and serve requests ──────────────────────────────────────────
 
 /// `DownloadRequest` (`app.py:76-79`).
 struct DownloadRequest {
     repo_id: String,
     include: Option<String>,
+    token: Option<String>,
 }
 
-fn download_request(parsed: Option<Value>) -> Result<DownloadRequest, Response> {
+// Validation includes the offending object, including for a missing sibling.
+// Preserve harmless RC3 inputs while withholding credentials even in nested
+// objects and JSON sent as plain text.
+fn safe_input(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map
+            .iter()
+            .all(|(k, v)| matches!(k.as_str(), "repo_id" | "include") && safe_input(v)),
+        Value::Array(items) => items.iter().all(safe_input),
+        Value::String(text) => valid_repo_id(text) || valid_include(text),
+        _ => true,
+    }
+}
+
+fn download_request(mut parsed: Option<Value>) -> Result<DownloadRequest, Response> {
+    if let Some(value) = &mut parsed
+        && !value.is_object()
+        && !safe_input(value)
+        && !value
+            .as_str()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .is_some_and(|v| v.is_object() && safe_input(&v))
+    {
+        *value = Value::Null;
+    }
     let map = body_object(parsed)?;
     let input = Value::Object(map.clone());
     let mut errors = Vec::new();
     let repo_id = take_string(&map, "repo_id", &input, &mut errors);
     let include = take_optional_string(&map, "include", &mut errors);
-    // `hf_token` is accepted and validated, then ignored: this build step has
-    // no download manager, and a request token must never be stored or logged.
-    let _ = take_optional_string(&map, "hf_token", &mut errors);
+    let token = take_optional_string(&map, "hf_token", &mut errors);
     if !errors.is_empty() {
+        if !safe_input(&input) {
+            for error in &mut errors {
+                error["input"] = Value::Null;
+            }
+        }
         return Err(validation_response(errors));
     }
     Ok(DownloadRequest {
         repo_id: repo_id.unwrap_or_default(),
         include,
+        token,
     })
 }
 
 async fn start_download(
-    State(_context): State<CookbookContext>,
+    State(context): State<CookbookContext>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
@@ -1380,32 +1420,69 @@ async fn start_download(
     {
         return detail_response(StatusCode::BAD_REQUEST, "Invalid include pattern");
     }
-    not_implemented()
+    let configured = context.hf_token.as_ref().map(Secret::as_str);
+    let token = request
+        .token
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(configured);
+    match context
+        .downloads
+        .start(&request.repo_id, request.include.as_deref(), token)
+        .await
+    {
+        Ok(id) => json_response(StatusCode::OK, &json!({"ok":true,"job_id":id})),
+        Err(StartError::Invalid(_)) => {
+            detail_response(StatusCode::BAD_REQUEST, "Invalid download request")
+        }
+        Err(StartError::TooMany) => detail_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            super::downloads::TOO_MANY_DETAIL,
+        ),
+    }
 }
 
 async fn download_status(
-    State(_context): State<CookbookContext>,
-    Path(_job_id): Path<String>,
+    State(context): State<CookbookContext>,
+    Path(job_id): Path<String>,
 ) -> Response {
-    // No live job exists in this build step, so every id is unknown.
-    detail_response(StatusCode::NOT_FOUND, "unknown job id")
+    match context.downloads.status(&job_id) {
+        Some(job) => json_response(StatusCode::OK, &job),
+        None => detail_response(StatusCode::NOT_FOUND, "unknown job id"),
+    }
 }
 
 async fn cancel_download(
-    State(_context): State<CookbookContext>,
-    Path(_job_id): Path<String>,
+    State(context): State<CookbookContext>,
+    Path(job_id): Path<String>,
 ) -> Response {
-    detail_response(StatusCode::NOT_FOUND, "unknown job id")
+    match context.downloads.cancel(&job_id).await {
+        Ok(value) => json_response(StatusCode::OK, &value),
+        Err(CancelError::Unknown) => detail_response(StatusCode::NOT_FOUND, "unknown job id"),
+    }
 }
 
 async fn delete_downloaded(
-    State(_context): State<CookbookContext>,
+    State(context): State<CookbookContext>,
     Path(repo_id): Path<String>,
 ) -> Response {
     if repo_id.is_empty() || !valid_repo_id(&repo_id) {
         return detail_response(StatusCode::BAD_REQUEST, "Invalid repo_id");
     }
-    not_implemented()
+    match context.downloads.delete_repo(&repo_id).await {
+        Ok(value) => json_response(StatusCode::OK, &value),
+        Err(DeleteError::Running) => detail_response(
+            StatusCode::CONFLICT,
+            &format!(
+                "A download for {repo_id} is still running. Cancel it, wait for it to stop, then delete this repo again."
+            ),
+        ),
+        Err(DeleteError::Invalid) => detail_response(StatusCode::BAD_REQUEST, "Invalid repo_id"),
+        Err(DeleteError::Io(_)) => detail_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not remove download",
+        ),
+    }
 }
 
 /// `ServeRequest` (`app.py:721-723`).

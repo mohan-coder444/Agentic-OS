@@ -96,6 +96,12 @@ async fn read_only_cookbook(dir: &Path) -> (Router, Arc<Store>) {
     ));
     let ollama: Arc<dyn OllamaApi> = Arc::new(HttpOllama::loopback(closed_port()));
     let context = CookbookContext {
+        downloads: Arc::new(
+            nexus_desktop::core::cookbook::downloads::DownloadManager::offline(
+                store.clone(),
+                ollama.clone(),
+            ),
+        ),
         store: Arc::clone(&store),
         hardware,
         ollama,

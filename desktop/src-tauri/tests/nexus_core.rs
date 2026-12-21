@@ -1170,6 +1170,7 @@ async fn cookbook_serve(state: &Path, port: u16, tls_port: u16) -> CookbookServe
             .expect("the case-103 profile parses");
     let probe: Arc<dyn HardwareProbe> = Arc::new(FixedProbe(profile));
     let context = build_cookbook_context(CookbookDeps {
+        hub: Arc::new(nexus_desktop::core::cookbook::hub::HttpHub::offline()),
         paths,
         probe,
         ollama_port: 1,

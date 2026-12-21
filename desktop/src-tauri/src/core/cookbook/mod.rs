@@ -10,8 +10,10 @@ use std::time::Instant;
 
 use crate::gateway::config::Secret;
 
+pub mod downloads;
 pub mod fit;
 pub mod hardware;
+pub mod hub;
 pub mod identity;
 pub mod models;
 pub mod ollama;
@@ -35,6 +37,9 @@ pub struct CookbookDeps {
     pub probe: Arc<dyn hardware::HardwareProbe>,
     pub ollama_port: u16,
     pub hf_token: Option<Secret>,
+    /// The hub the download manager lists and fetches through; production
+    /// passes `HttpHub`, tests pass a fake.
+    pub hub: Arc<dyn hub::HubApi>,
 }
 
 /// Builds the one context the routes share: the state store at `deps.paths`,
@@ -54,11 +59,23 @@ pub async fn build_cookbook_context(deps: CookbookDeps) -> io::Result<CookbookCo
     );
     let ollama: Arc<dyn ollama::OllamaApi> =
         Arc::new(ollama::HttpOllama::loopback(deps.ollama_port));
+    let store = Arc::new(store);
+    // The download manager gets this build step's no-op registrar: a
+    // finished GGUF reports "Ollama offline — press Run to register" until
+    // the serve registrar (task 11) replaces it.
+    let downloads = Arc::new(downloads::DownloadManager::new(
+        Arc::clone(&store),
+        deps.hub,
+        Arc::clone(&ollama),
+        Arc::new(downloads::NoAutoRegister),
+        downloads::DownloadConfig::default(),
+    ));
     Ok(CookbookContext {
-        store: Arc::new(store),
+        store,
         hardware: Arc::new(hardware),
         ollama,
         catalog_loaded: !models::catalog().is_empty(),
         hf_token: deps.hf_token,
+        downloads,
     })
 }

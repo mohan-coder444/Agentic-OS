@@ -290,6 +290,12 @@ impl App {
         ));
         let ollama = Arc::new(stub);
         let context = CookbookContext {
+            downloads: Arc::new(
+                nexus_desktop::core::cookbook::downloads::DownloadManager::offline(
+                    store.clone(),
+                    ollama.clone(),
+                ),
+            ),
             store: Arc::clone(&store),
             hardware,
             ollama: ollama.clone(),

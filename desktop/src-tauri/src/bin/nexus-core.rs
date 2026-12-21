@@ -27,7 +27,9 @@ use nexus_desktop::core::auth::{AuthState, auth_router};
 use nexus_desktop::core::chat::{ChatState, MongoChatStore, chat_router};
 use nexus_desktop::core::cookbook::paths::CookbookPaths;
 use nexus_desktop::core::cookbook::tls::{ensure_material, read_only_router};
-use nexus_desktop::core::cookbook::{CookbookDeps, build_cookbook_context, cookbook_router};
+use nexus_desktop::core::cookbook::{
+    CookbookContext, CookbookDeps, build_cookbook_context, cookbook_router, hub::HttpHub,
+};
 use nexus_desktop::core::db::Db;
 use nexus_desktop::core::firebase::{GoogleVerifier, IdTokenVerifier, UnavailableCertSource};
 use nexus_desktop::core::standalone::{
@@ -43,7 +45,7 @@ use nexus_desktop::gateway::session::RedisClient;
 async fn cookbook_setup(
     args: &CoreArgs,
     config: &CoreConfig,
-) -> Result<Option<CookbookServe>, String> {
+) -> Result<Option<(CookbookServe, CookbookContext)>, String> {
     let Some(flags) = &args.cookbook else {
         return Ok(None);
     };
@@ -57,19 +59,27 @@ async fn cookbook_setup(
         probe,
         ollama_port: flags.ollama_port,
         hf_token: None,
+        hub: Arc::new(if args.replay {
+            HttpHub::offline()
+        } else {
+            HttpHub::production()
+        }),
     })
     .await
     .map_err(|error| format!("--cookbook-state-dir: {error}"))?;
     // The key layer stays inside both listeners: the TLS gate in front of it
     // only narrows the routes to the three reads the agent needs.
-    let keyed = cookbook_router(context, &config.service_key);
-    Ok(Some(CookbookServe {
-        http: keyed.clone(),
-        tls: read_only_router(keyed),
-        port: flags.port,
-        tls_port: flags.port_tls,
-        material,
-    }))
+    let keyed = cookbook_router(context.clone(), &config.service_key);
+    Ok(Some((
+        CookbookServe {
+            http: keyed.clone(),
+            tls: read_only_router(keyed),
+            port: flags.port,
+            tls_port: flags.port_tls,
+            material,
+        },
+        context,
+    )))
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -175,6 +185,7 @@ async fn main() -> ExitCode {
         service_key: config.service_key.clone(),
     };
 
+    let (cookbook, cookbook_context) = cookbook.unzip();
     let servers = match serve_core_with_cookbook(
         auth_router(auth_state),
         chat_router(chat_state),
@@ -210,6 +221,9 @@ async fn main() -> ExitCode {
     });
     let _ = shutdown_rx.wait_for(|closed| *closed).await;
 
+    if let Some(context) = cookbook_context {
+        context.shutdown().await;
+    }
     servers.shutdown().await;
     ExitCode::SUCCESS
 }

@@ -98,8 +98,8 @@ impl CookbookContext {
     /// Stops admission and cancels every live download worker (bounded
     /// wait), for the stop/folder-switch paths that own this context:
     /// workers must not outlive the state root they write into.
-    pub async fn shutdown(&self) {
-        self.downloads.shutdown().await;
+    pub async fn shutdown(&self) -> bool {
+        self.downloads.shutdown().await
     }
 }
 

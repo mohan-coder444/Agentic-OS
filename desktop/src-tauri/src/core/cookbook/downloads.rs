@@ -444,7 +444,10 @@ impl DownloadManager {
         if self.busy(repo_id) {
             return Err(DeleteError::Running);
         }
-        let _key = store.locks().lock(&format!("repo:{repo_id}")).await;
+        let _key = store
+            .locks()
+            .lock(&super::state::repo_lock_key(repo_id))
+            .await;
         let _admission = self.admission.lock().await;
         if self.busy(repo_id) {
             return Err(DeleteError::Running);
@@ -678,7 +681,11 @@ impl Engine {
         t0: Instant,
     ) -> Outcome<()> {
         let repo = job.repo_id();
-        let _key = self.store.locks().lock(&format!("repo:{repo}")).await;
+        let _key = self
+            .store
+            .locks()
+            .lock(&super::state::repo_lock_key(repo))
+            .await;
         let paths = self.store.paths();
         let dir = paths.repo_dir(repo).map_err(|_| Failure::Invalid)?;
         self.transition(job, "listing").await?;

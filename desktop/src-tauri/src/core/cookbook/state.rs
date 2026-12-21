@@ -346,6 +346,20 @@ pub struct KeyedLocks {
     guards: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
+pub(super) fn repo_lock_key(repo_id: &str) -> String {
+    format!("repo:{}", repo_id.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod repo_lock_key_tests {
+    use super::repo_lock_key;
+
+    #[test]
+    fn repo_lock_key_is_case_insensitive() {
+        assert_eq!(repo_lock_key("Org/Model"), repo_lock_key("org/model"));
+    }
+}
+
 impl KeyedLocks {
     pub fn new() -> Self {
         Self::default()

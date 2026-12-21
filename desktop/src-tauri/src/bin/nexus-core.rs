@@ -221,9 +221,16 @@ async fn main() -> ExitCode {
     });
     let _ = shutdown_rx.wait_for(|closed| *closed).await;
 
-    if let Some(context) = cookbook_context {
-        context.shutdown().await;
-    }
+    let downloads_stopped = if let Some(context) = cookbook_context {
+        context.shutdown().await
+    } else {
+        true
+    };
     servers.shutdown().await;
-    ExitCode::SUCCESS
+    if downloads_stopped {
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("Cookbook downloads did not shut down cleanly");
+        ExitCode::FAILURE
+    }
 }

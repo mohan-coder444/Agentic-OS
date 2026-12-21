@@ -196,6 +196,9 @@ pub struct DownloadConfig {
     pub idle_timeout: Duration,
     pub reserve_bytes: u64,
     pub free_space: Arc<dyn Fn(&Path) -> u64 + Send + Sync>,
+    /// Budget for waiting on admission, running workers, and the history
+    /// writes that record cancelled jobs during `shutdown`.
+    pub shutdown_timeout: Duration,
 }
 
 impl Default for DownloadConfig {
@@ -209,6 +212,7 @@ impl Default for DownloadConfig {
             idle_timeout: Duration::from_secs(60),
             reserve_bytes: 8 * 1024 * 1024 * 1024,
             free_space: Arc::new(disk_free),
+            shutdown_timeout: Duration::from_secs(3),
         }
     }
 }
@@ -467,7 +471,7 @@ impl DownloadManager {
         let purged = store.purge_jobs_for_repo(repo_id).await.map_err(io_error)?;
         self.registry()
             .workers
-            .retain(|w| w.job.repo_id() != repo_id);
+            .retain(|w| !w.job.repo_id().eq_ignore_ascii_case(repo_id));
         Ok(
             json!({"ok":true,"removed":removed,"history_purged":purged,"ollama_purged":[],"bytes_freed":0}),
         )
@@ -483,26 +487,63 @@ impl DownloadManager {
         }
     }
 
-    pub async fn shutdown(&self) {
+    /// Stops admission, cancels every job, and waits up to `shutdown_timeout`
+    /// for workers to finish. A worker that does not finish is aborted, and
+    /// its cancellation is recorded in history. Returns `false` when a worker
+    /// could not be confirmed stopped or its cancellation could not be saved.
+    pub async fn shutdown(&self) -> bool {
         self.stop();
-        let _admission = self.admission.lock().await;
-        let drained = async {
-            while self
-                .registry()
-                .workers
-                .iter()
-                .any(|w| !w.task.is_finished())
-            {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+        let budget = self.engine.cfg.shutdown_timeout;
+        let Ok(_admission) = timeout(budget, self.admission.lock()).await else {
+            return false;
         };
-        if timeout(Duration::from_secs(3), drained).await.is_err() {
-            for w in &self.registry().workers {
-                if !w.task.is_finished() {
-                    w.task.abort();
-                    w.job.update(single_field("status", json!("cancelled")));
-                }
+        if timeout(budget, self.drained()).await.is_ok() {
+            return true;
+        }
+        let mut aborted = Vec::new();
+        for w in self
+            .registry()
+            .workers
+            .iter()
+            .filter(|w| !w.task.is_finished())
+        {
+            w.task.abort();
+            let terminal = fields(&[
+                ("status", json!("cancelled")),
+                ("error", Value::Null),
+                ("speed_bps", json!(0)),
+                ("eta_s", Value::Null),
+            ]);
+            let mut row = w.job.snapshot();
+            row.as_object_mut().unwrap().extend(terminal.clone());
+            aborted.push((w.job.clone(), terminal, row));
+        }
+        let confirmed = timeout(budget, self.drained()).await.is_ok();
+        let mut all_saved = confirmed;
+        for (job, mut terminal, row) in aborted {
+            let saved = confirmed
+                && matches!(
+                    timeout(budget, self.engine.store.record_job(row)).await,
+                    Ok(Ok(()))
+                );
+            if !saved {
+                terminal.insert("status".into(), json!("error"));
+                terminal.insert("error".into(), json!("Could not save download history"));
             }
+            job.update(terminal);
+            all_saved &= saved;
+        }
+        all_saved
+    }
+
+    async fn drained(&self) {
+        while self
+            .registry()
+            .workers
+            .iter()
+            .any(|w| !w.task.is_finished())
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 }
@@ -523,6 +564,9 @@ enum Failure {
     Disk,
     Retry,
     Restart,
+    /// The remote file no longer matches the metadata this transfer started
+    /// from. The file must be re-measured before any bytes are trusted.
+    Changed,
     Cancelled,
     Hub(HubError),
 }
@@ -536,6 +580,7 @@ impl From<HubError> for Failure {
     fn from(e: HubError) -> Self {
         match e {
             HubError::Transient(_) => Self::Retry,
+            HubError::RangeUnsatisfiable => Self::Changed,
             _ => Self::Hub(e),
         }
     }
@@ -764,6 +809,18 @@ impl Reservation<'_> {
         self.held += bytes;
         Ok(())
     }
+
+    /// Releases promised bytes that now occupy disk. Free space already
+    /// reflects them, so keeping them reserved would count them twice.
+    fn consume(&mut self, bytes: u64) {
+        let released = bytes.min(self.held);
+        self.held -= released;
+        *self
+            .engine
+            .reserved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) -= released;
+    }
 }
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
@@ -775,6 +832,7 @@ impl Drop for Reservation<'_> {
     }
 }
 
+#[derive(Clone)]
 struct FilePlan {
     rel: String,
     final_path: PathBuf,
@@ -1165,9 +1223,13 @@ impl Transfer<'_, '_> {
             if plan.etag.is_some() && body.etag != plan.etag
                 || plan.size.zip(body.length).is_some_and(|(a, b)| a != b)
             {
-                return Err(Failure::Invalid);
+                return Err(Failure::Changed);
             }
+            let before = self.file.metadata()?.len();
             self.file.set_len(0)?;
+            if plan.size.is_some() {
+                self.reservation.lock().unwrap().grow(before)?;
+            }
             body
         };
         let start = range.map_or(0, |r| r.0);
@@ -1185,20 +1247,29 @@ impl Transfer<'_, '_> {
             if n == 0 || expected.is_some_and(|len| next > len) {
                 return Err(Failure::Invalid);
             }
-            if plan.size.is_none() {
-                self.reservation
-                    .lock()
-                    .unwrap()
-                    .grow(if is_gguf_name(&plan.rel) {
-                        n.checked_mul(2).ok_or(Failure::Disk)?
-                    } else {
-                        n
-                    })?;
-            }
+            // An unknown-length stream holds a margin for this chunk while
+            // it is written. The margin leaves the reservation after the write.
+            let margin = if plan.size.is_none() {
+                let margin = if is_gguf_name(&plan.rel) {
+                    n.checked_mul(2).ok_or(Failure::Disk)?
+                } else {
+                    n
+                };
+                self.reservation.lock().unwrap().grow(margin)?;
+                margin
+            } else {
+                0
+            };
+            let before = file.metadata()?.len();
             // All sibling futures are polled by this worker; no await can
             // intervene between seek and write on the shared file cursor.
             file.seek(SeekFrom::Start(start + *written))?;
             file.write_all(&chunk)?;
+            let grown = file.metadata()?.len().saturating_sub(before);
+            self.reservation
+                .lock()
+                .unwrap()
+                .consume(if plan.size.is_none() { margin } else { grown });
             hash.update(&chunk);
             *written = next;
             self.progress.lock().unwrap().add(self.job, n);
@@ -1257,8 +1328,87 @@ impl Transfer<'_, '_> {
     }
 }
 
+/// Re-measurements allowed after a file changes mid-transfer. One extra
+/// attempt runs after the last refresh, so a file gets at most four GETs.
+const REFRESH_ROUNDS: u32 = 3;
+
 impl Engine {
     async fn download<'a>(
+        &'a self,
+        job: &JobHandle,
+        plan: &FilePlan,
+        token: Option<&str>,
+        progress: &StdMutex<Progress>,
+        reservation: &mut Reservation<'a>,
+    ) -> Outcome<u64> {
+        let base = progress.lock().unwrap().done;
+        let mut plan = plan.clone();
+        for round in 0..=REFRESH_ROUNDS {
+            match self
+                .download_file(job, &plan, token, progress, reservation)
+                .await
+            {
+                Err(Failure::Changed) if round < REFRESH_ROUNDS => {
+                    plan = self
+                        .refresh(job, &plan, token, progress, reservation, base)
+                        .await?;
+                }
+                Err(Failure::Changed) => break,
+                result => return result,
+            }
+        }
+        Err(Failure::Invalid)
+    }
+
+    /// Re-measures a file whose bytes no longer match its metadata. The
+    /// partial file is emptied, its reservation is re-taken at the new size,
+    /// and the bytes from the stale transfer leave the progress count.
+    async fn refresh(
+        &self,
+        job: &JobHandle,
+        plan: &FilePlan,
+        token: Option<&str>,
+        progress: &StdMutex<Progress>,
+        reservation: &mut Reservation<'_>,
+        base: u64,
+    ) -> Outcome<FilePlan> {
+        let repo = job.repo_id();
+        let head = self
+            .retry(|| self.connect(self.hub.head(repo, &plan.revision, &plan.rel, token)))
+            .await?;
+        if head.etag.as_deref().is_some_and(|s| {
+            s.len() > 512 || s.contains(['?', '/']) && s.contains("://") || contains_token(s, token)
+        }) {
+            return Err(Failure::Invalid);
+        }
+        {
+            let mut p = progress.lock().unwrap();
+            let extra = p.done - base;
+            p.sub(extra);
+        }
+        if plan.partial_path.try_exists()? {
+            let partial = checked_file(&plan.partial_path, true)?;
+            let old = partial.metadata()?.len();
+            partial.set_len(0)?;
+            if plan.size.is_some() {
+                reservation.grow(old)?;
+            }
+        }
+        let mut fresh = plan.clone();
+        fresh.size = head.length;
+        fresh.etag = head.etag;
+        fresh.accepts_ranges = head.accepts_ranges;
+        let old = plan.size.unwrap_or(0);
+        let new = fresh.size.unwrap_or(0);
+        if new > old {
+            reservation.grow(new - old)?;
+        } else {
+            reservation.consume(old - new);
+        }
+        Ok(fresh)
+    }
+
+    async fn download_file<'a>(
         &'a self,
         job: &JobHandle,
         plan: &FilePlan,
@@ -1279,6 +1429,8 @@ impl Engine {
             }
         }
         let file = checked_file(&plan.partial_path, true)?;
+        // Bytes already in the partial occupy disk and were never released.
+        reservation.consume(file.metadata()?.len());
         let mut sidecar = plan.resume(&file).await?;
         let count =
             if plan.size.is_some_and(|n| n >= self.cfg.segment_threshold) && plan.accepts_ranges {
@@ -1306,8 +1458,15 @@ impl Engine {
             reservation: StdMutex::new(reservation),
         };
         if ranged {
-            file.set_len(plan.size.unwrap())?;
-            match transfer.ranges(plan.size.unwrap(), count).await {
+            let size = plan.size.unwrap();
+            let len = file.metadata()?.len();
+            file.set_len(size)?;
+            transfer
+                .reservation
+                .lock()
+                .unwrap()
+                .consume(size.saturating_sub(len));
+            match transfer.ranges(size, count).await {
                 Err(Failure::Restart) => {
                     {
                         let mut p = progress.lock().unwrap();

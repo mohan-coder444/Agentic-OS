@@ -1352,13 +1352,19 @@ struct DownloadRequest {
 // Validation includes the offending object, including for a missing sibling.
 // Preserve harmless RC3 inputs while withholding credentials even in nested
 // objects and JSON sent as plain text.
-fn safe_input(value: &Value) -> bool {
+// A string is echoed only as the value of its own field, so a bare or array
+// string that is not part of a known field never reaches the response.
+fn safe_input(value: &Value, field: Option<&str>) -> bool {
     match value {
         Value::Object(map) => map
             .iter()
-            .all(|(k, v)| matches!(k.as_str(), "repo_id" | "include") && safe_input(v)),
-        Value::Array(items) => items.iter().all(safe_input),
-        Value::String(text) => valid_repo_id(text) || valid_include(text),
+            .all(|(k, v)| matches!(k.as_str(), "repo_id" | "include") && safe_input(v, Some(k))),
+        Value::Array(items) => items.iter().all(|item| safe_input(item, None)),
+        Value::String(text) => match field {
+            Some("repo_id") => valid_repo_id(text),
+            Some("include") => valid_include(text),
+            _ => false,
+        },
         _ => true,
     }
 }
@@ -1366,11 +1372,11 @@ fn safe_input(value: &Value) -> bool {
 fn download_request(mut parsed: Option<Value>) -> Result<DownloadRequest, Response> {
     if let Some(value) = &mut parsed
         && !value.is_object()
-        && !safe_input(value)
+        && !safe_input(value, None)
         && !value
             .as_str()
             .and_then(|s| serde_json::from_str::<Value>(s).ok())
-            .is_some_and(|v| v.is_object() && safe_input(&v))
+            .is_some_and(|v| v.is_object() && safe_input(&v, None))
     {
         *value = Value::Null;
     }
@@ -1381,7 +1387,7 @@ fn download_request(mut parsed: Option<Value>) -> Result<DownloadRequest, Respon
     let include = take_optional_string(&map, "include", &mut errors);
     let token = take_optional_string(&map, "hf_token", &mut errors);
     if !errors.is_empty() {
-        if !safe_input(&input) {
+        if !safe_input(&input, None) {
             for error in &mut errors {
                 error["input"] = Value::Null;
             }

@@ -114,6 +114,11 @@ struct FakeHub {
     gets: Mutex<Vec<Fetch>>,
     unknown_size: bool,
     get_validator: Option<String>,
+    /// Contents swapped in, one per whole-file GET, before that GET answers:
+    /// simulates the remote file changing between HEAD and GET.
+    swap_on_get: Mutex<Vec<Vec<u8>>>,
+    /// Ranged GETs left to answer with HTTP 416.
+    range_416: AtomicUsize,
 }
 
 impl FakeHub {
@@ -144,6 +149,8 @@ impl FakeHub {
             gets: Mutex::default(),
             unknown_size: false,
             get_validator: None,
+            swap_on_get: Mutex::default(),
+            range_416: AtomicUsize::new(0),
         }
     }
 
@@ -283,6 +290,22 @@ impl HubApi for FakeHub {
             .lock()
             .expect("gets lock")
             .push((file.to_string(), range));
+        if range.is_some() && self.range_416.load(Ordering::SeqCst) > 0 {
+            self.range_416.fetch_sub(1, Ordering::SeqCst);
+            return Box::pin(async move { Err(HubError::RangeUnsatisfiable) });
+        }
+        if range.is_none() {
+            let next = {
+                let mut swaps = self.swap_on_get.lock().expect("swap lock");
+                (!swaps.is_empty()).then(|| swaps.remove(0))
+            };
+            if let Some(content) = next {
+                let mut files = self.files.lock().expect("files lock");
+                if let Some(entry) = files.iter_mut().find(|entry| entry.path == file) {
+                    entry.content = content;
+                }
+            }
+        }
         if self.get_fail_remaining.load(Ordering::SeqCst) > 0 {
             self.get_fail_remaining.fetch_sub(1, Ordering::SeqCst);
             let message = self.get_error_msg.clone();
@@ -947,7 +970,10 @@ async fn killed_worker_leaves_no_final_file() {
         .expect("starts");
     hub.wait_entered().await;
 
-    h.manager.shutdown().await;
+    assert!(
+        h.manager.shutdown().await,
+        "cancelled workers are confirmed"
+    );
 
     let view = h.manager.status(&job).expect("job is still reported");
     assert_eq!(view["status"], "cancelled");
@@ -985,6 +1011,142 @@ async fn disk_reserve_blocks_before_writing() {
     );
     assert!(!h.final_path("org/name", "a.gguf").exists());
     assert!(!h.partial_path("org/name", "a.gguf").exists());
+}
+
+/// Bytes held by partial files under `dir`. Sidecars are ignored: they are
+/// a few hundred bytes and would swamp the small free-space probes below.
+fn dir_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                dir_bytes(&path)
+            } else if path.extension().is_some_and(|ext| ext == "part") {
+                // Read through an open handle: directory-entry sizes lag
+                // behind writes on Windows.
+                std::fs::File::open(&path)
+                    .and_then(|file| file.metadata())
+                    .map(|m| m.len())
+                    .unwrap_or(0)
+            } else {
+                0
+            }
+        })
+        .sum()
+}
+
+#[tokio::test]
+async fn unknown_length_chunks_are_not_counted_twice_against_free_space() {
+    // Free space falls as bytes land on disk. Each landed chunk must leave
+    // the reservation, or the next chunk sees its own bytes counted twice.
+    let mut hub = FakeHub::new(vec![("a.bin", pattern(30, 81))]);
+    hub.unknown_size = true;
+    hub.chunk_len = 10;
+    let hub = Arc::new(hub);
+    let mut cfg = test_cfg();
+    cfg.reserve_bytes = 0;
+    cfg.free_space = Arc::new(|dir: &Path| 40u64.saturating_sub(dir_bytes(dir)));
+    let h = Harness::build(hub.clone(), no_registrar(), cfg);
+
+    let job = h
+        .manager
+        .start("org/name", None, None)
+        .await
+        .expect("starts");
+    let view = h.wait_terminal(&job).await;
+    assert_eq!(view["status"], "done", "error: {}", view["error"]);
+    assert_eq!(
+        std::fs::read(h.final_path("org/name", "a.bin")).expect("final"),
+        pattern(30, 81)
+    );
+}
+
+#[tokio::test]
+async fn remote_change_between_head_and_get_refreshes_and_completes() {
+    let old = pattern(100, 91);
+    let new = pattern(100, 92);
+    let hub = Arc::new(FakeHub::new(vec![("a.gguf", old)]));
+    hub.swap_on_get.lock().unwrap().push(new.clone());
+    let h = Harness::build(hub.clone(), no_registrar(), test_cfg());
+
+    let job = h
+        .manager
+        .start("org/name", None, None)
+        .await
+        .expect("starts");
+    let view = h.wait_terminal(&job).await;
+    assert_eq!(view["status"], "done", "error: {}", view["error"]);
+    assert_eq!(hub.gets().len(), 2, "one stale GET, one fresh GET");
+    assert_eq!(
+        std::fs::read(h.final_path("org/name", "a.gguf")).expect("final"),
+        new
+    );
+}
+
+#[tokio::test]
+async fn persistent_remote_change_fails_after_bounded_refreshes() {
+    let hub = Arc::new(FakeHub::new(vec![("a.gguf", pattern(100, 101))]));
+    hub.swap_on_get
+        .lock()
+        .unwrap()
+        .extend((0..10u8).map(|seed| pattern(100, 110 + seed)));
+    let h = Harness::build(hub.clone(), no_registrar(), test_cfg());
+
+    let job = h
+        .manager
+        .start("org/name", None, None)
+        .await
+        .expect("starts");
+    let view = h.wait_terminal(&job).await;
+    assert_eq!(view["status"], "error");
+    assert_eq!(
+        hub.gets().len(),
+        4,
+        "one attempt plus three refreshes, then stop"
+    );
+    assert!(!h.final_path("org/name", "a.gguf").exists());
+}
+
+#[tokio::test]
+async fn range_416_refreshes_metadata_and_completes() {
+    let content = pattern(4096, 121);
+    let hub = Arc::new(FakeHub::new(vec![("big.gguf", content.clone())]));
+    hub.range_416.store(1, Ordering::SeqCst);
+    let h = Harness::build(hub.clone(), no_registrar(), test_cfg());
+
+    let job = h
+        .manager
+        .start("org/name", None, None)
+        .await
+        .expect("starts");
+    let view = h.wait_terminal(&job).await;
+    assert_eq!(view["status"], "done", "error: {}", view["error"]);
+    assert_eq!(
+        std::fs::read(h.final_path("org/name", "big.gguf")).expect("final"),
+        content
+    );
+}
+
+#[tokio::test]
+async fn delete_matches_history_under_case_variant_repo_ids() {
+    let hub = Arc::new(FakeHub::new(vec![("a.gguf", pattern(10, 131))]));
+    let h = Harness::build(hub, no_registrar(), test_cfg());
+    h.store
+        .record_job(json!({"job_id": "cookbook-dl-seed", "repo_id": "Org/Name", "status": "done"}))
+        .await
+        .expect("seed history");
+
+    let result = h
+        .manager
+        .delete_repo("org/name")
+        .await
+        .expect("deletes the repo");
+    assert_eq!(result["history_purged"], 1);
+    assert!(h.store.jobs_history().await.is_empty());
 }
 
 #[tokio::test]
@@ -1523,7 +1685,10 @@ async fn reserve_covers_staging_concurrent_and_unknown_length_downloads() {
     hub.unknown_size = true;
     hub.chunk_len = 50;
     let mut cfg = test_cfg();
-    cfg.free_space = Arc::new(|_| 150);
+    // Free space falls with the partial. Each 50-byte chunk must leave 100
+    // bytes free for its 2x staging margin: the first two chunks fit (free
+    // 150 then 100), the third does not (free 50).
+    cfg.free_space = Arc::new(|dir: &Path| 150u64.saturating_sub(dir_bytes(dir)));
     let h = Harness::build(Arc::new(hub), no_registrar(), cfg);
     let id = h.manager.start("org/name", None, None).await.unwrap();
     assert_eq!(h.wait_terminal(&id).await["status"], "error");
@@ -1532,7 +1697,7 @@ async fn reserve_covers_staging_concurrent_and_unknown_length_downloads() {
             .metadata()
             .unwrap()
             .len(),
-        50
+        100
     );
     assert!(!h.final_path("org/name", "a.gguf").exists());
 }

@@ -1613,6 +1613,47 @@ async fn config_body_ints_match_pydantic() {
 }
 
 #[tokio::test]
+async fn download_errors_never_echo_token_shaped_values() {
+    const TOKEN: &str = "hf_SyntheticTokenAbcdefghijklmnop0123456789";
+    let app = App::new();
+    let cases: Vec<(String, Option<&str>)> = vec![
+        (TOKEN.to_string(), Some("text/plain")),
+        (format!("\"{TOKEN}\""), Some("application/json")),
+        (format!("[\"{TOKEN}\"]"), Some("application/json")),
+        (
+            format!("{{\"repo_id\":{{\"value\":\"{TOKEN}\"}}}}"),
+            Some("application/json"),
+        ),
+        (
+            format!("{{\"hf_token\":\"{TOKEN}\",\"include\":5}}"),
+            Some("application/json"),
+        ),
+        (
+            format!("{{\"hf_token\":\"{TOKEN}\"}}"),
+            Some("application/json"),
+        ),
+        (
+            format!("{{\"repo_id\":\"{TOKEN}\"}}"),
+            Some("application/json"),
+        ),
+        (format!("{{\"repo_id\":\"{TOKEN}\"}}"), Some("text/plain")),
+    ];
+    for (body, content_type) in cases {
+        let (status, _, response) = app
+            .send_raw(
+                Method::POST,
+                "/download",
+                body.as_bytes(),
+                content_type,
+                Some(SERVICE_KEY),
+            )
+            .await;
+        assert!(status.is_client_error(), "{status}: {response}");
+        assert!(!response.contains(TOKEN), "{response}");
+    }
+}
+
+#[tokio::test]
 async fn text_plus_json_is_not_a_json_body() {
     let app = App::new();
     let (status, _, body) = app

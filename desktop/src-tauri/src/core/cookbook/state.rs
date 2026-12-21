@@ -266,7 +266,13 @@ impl Store {
         let history = read_jobs(&path);
         let kept: Vec<Value> = history
             .iter()
-            .filter(|row| row.get("repo_id").and_then(Value::as_str) != Some(repo_id))
+            .filter(|row| {
+                // Repo folders are case-insensitive on Windows, so history
+                // written under another casing still belongs to this repo.
+                !row.get("repo_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.eq_ignore_ascii_case(repo_id))
+            })
             .cloned()
             .collect();
         let purged = history.len() - kept.len();

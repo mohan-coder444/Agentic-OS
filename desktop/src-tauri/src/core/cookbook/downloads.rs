@@ -575,20 +575,55 @@ impl Drop for DownloadManager {
 #[cfg(test)]
 mod shutdown_tests {
     use super::*;
+    use std::collections::BTreeSet;
     use std::future::pending;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use tokio::sync::oneshot;
 
-    fn manager(timeout: Duration) -> (DownloadManager, Arc<Store>) {
-        let root = std::env::temp_dir().join(format!(
-            "nexus-download-shutdown-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
-        ));
-        let paths = super::super::paths::CookbookPaths::new(root).expect("paths");
+    /// A temp root created exclusively by this test process. Removal runs
+    /// only for the root this guard created; a pre-existing directory with
+    /// the same candidate name is skipped, never adopted or deleted.
+    struct TestRoot {
+        path: PathBuf,
+    }
+
+    impl TestRoot {
+        fn claim() -> Self {
+            static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
+            loop {
+                let serial = NEXT_ROOT.fetch_add(1, Ordering::SeqCst);
+                let candidate = std::env::temp_dir().join(format!(
+                    "nexus-download-shutdown-{}-{serial}",
+                    std::process::id()
+                ));
+                match std::fs::create_dir(&candidate) {
+                    Ok(()) => return Self { path: candidate },
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => {
+                        panic!("create test root {}: {error}", candidate.display());
+                    }
+                }
+            }
+        }
+    }
+
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// Field order is the drop order: the manager (and its engine's store
+    /// clone) and this store handle are gone before the root is removed.
+    struct Fixture {
+        manager: DownloadManager,
+        store: Arc<Store>,
+        _root: TestRoot,
+    }
+
+    fn manager(timeout: Duration) -> Fixture {
+        let root = TestRoot::claim();
+        let paths = super::super::paths::CookbookPaths::new(root.path.clone()).expect("paths");
         let store = Arc::new(Store::open(paths).expect("store"));
         let mut manager = DownloadManager::offline(
             store.clone(),
@@ -598,12 +633,33 @@ mod shutdown_tests {
             .expect("unique engine")
             .cfg
             .shutdown_timeout = timeout;
-        (manager, store)
+        Fixture {
+            manager,
+            store,
+            _root: root,
+        }
+    }
+
+    fn fake_job(job_id: &str, repo_id: &str) -> JobHandle {
+        // Mirror the fields production `start` seeds: `snapshot` clones only
+        // this map, so the identities must live here, not just in the
+        // separate `JobHandle::new` arguments.
+        JobHandle::new(
+            job_id.into(),
+            repo_id.into(),
+            fields(&[
+                ("job_id", json!(job_id)),
+                ("repo_id", json!(repo_id)),
+                ("kind", json!("download")),
+                ("status", json!("downloading")),
+            ]),
+        )
     }
 
     #[tokio::test]
     async fn forced_shutdown_joins_releases_and_persists_cancellation() {
-        let (manager, store) = manager(Duration::from_millis(300));
+        let fixture = manager(Duration::from_millis(300));
+        let manager = &fixture.manager;
         let dropped = Arc::new(AtomicBool::new(false));
         let dropped_by_task = dropped.clone();
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -619,11 +675,7 @@ mod shutdown_tests {
             pending::<()>().await;
         });
         ready_rx.await.expect("worker started");
-        let job = JobHandle::new(
-            "shutdown-job".into(),
-            "org/model".into(),
-            fields(&[("status", json!("downloading"))]),
-        );
+        let job = fake_job("shutdown-job", "org/model");
         manager.registry().workers.push(Worker {
             job: job.clone(),
             task,
@@ -636,7 +688,11 @@ mod shutdown_tests {
             "aborted task was not dropped"
         );
         assert_eq!(job.snapshot()["status"], "cancelled");
-        assert_eq!(store.jobs_history().await[0]["status"], "cancelled");
+        let history = fixture.store.jobs_history().await;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["job_id"], "shutdown-job");
+        assert_eq!(history[0]["repo_id"], "org/model");
+        assert_eq!(history[0]["status"], "cancelled");
         assert!(matches!(
             manager.start("org/another", None, None).await,
             Err(StartError::Invalid(_))
@@ -645,7 +701,8 @@ mod shutdown_tests {
 
     #[tokio::test]
     async fn blocked_admission_makes_shutdown_fail_and_stays_closed() {
-        let (manager, _) = manager(Duration::from_millis(20));
+        let fixture = manager(Duration::from_millis(20));
+        let manager = &fixture.manager;
         let admission = manager.admission.lock().await;
         assert!(!manager.shutdown().await);
         drop(admission);
@@ -657,7 +714,8 @@ mod shutdown_tests {
 
     #[tokio::test]
     async fn forced_shutdown_reserves_time_for_all_cancellation_rows() {
-        let (manager, store) = manager(Duration::from_secs(2));
+        let fixture = manager(Duration::from_secs(2));
+        let manager = &fixture.manager;
         for index in 0..4 {
             let (started_tx, started_rx) = oneshot::channel();
             let task = tokio::spawn(async move {
@@ -665,10 +723,9 @@ mod shutdown_tests {
                 pending::<()>().await;
             });
             started_rx.await.expect("worker started");
-            let job = JobHandle::new(
-                format!("deadline-job-{index}"),
-                format!("org/model-{index}"),
-                fields(&[("status", json!("downloading"))]),
+            let job = fake_job(
+                &format!("deadline-job-{index}"),
+                &format!("org/model-{index}"),
             );
             manager.registry().workers.push(Worker {
                 job,
@@ -677,9 +734,29 @@ mod shutdown_tests {
             });
         }
         assert!(manager.shutdown().await);
-        let history = store.jobs_history().await;
+        let history = fixture.store.jobs_history().await;
         assert_eq!(history.len(), 4);
         assert!(history.iter().all(|row| row["status"] == "cancelled"));
+        // Persisted rows may be recorded in shutdown completion order, so
+        // compare exact identities as a set, never by position.
+        let persisted: BTreeSet<(Option<String>, Option<String>)> = history
+            .iter()
+            .map(|row| {
+                (
+                    row["job_id"].as_str().map(str::to_owned),
+                    row["repo_id"].as_str().map(str::to_owned),
+                )
+            })
+            .collect();
+        let expected: BTreeSet<(Option<String>, Option<String>)> = (0..4)
+            .map(|index| {
+                (
+                    Some(format!("deadline-job-{index}")),
+                    Some(format!("org/model-{index}")),
+                )
+            })
+            .collect();
+        assert_eq!(persisted, expected);
     }
 }
 

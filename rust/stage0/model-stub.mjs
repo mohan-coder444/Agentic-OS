@@ -54,6 +54,19 @@ function loadedAfter(loaded, model, keepAlive) {
   return loaded.includes(model) ? loaded : [...loaded, model];
 }
 
+// A blob digest arrives as `sha256-<hex>` (the registrar's form) or a bare
+// hex; the canonical key is the full `sha256-<hex>` either way.
+function blobDigest(path) {
+  const tail = path.slice("/api/blobs/".length);
+  if (!tail || tail.includes("/")) return null;
+  return tail.startsWith("sha256-") ? tail : `sha256-${tail}`;
+}
+
+// A model created without a tag lands on `:latest`, like Ollama.
+function fullTag(model) {
+  return model.includes(":") ? model : `${model}:latest`;
+}
+
 async function readJson(req) {
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
@@ -114,7 +127,53 @@ async function handle(req, res, state) {
     if (!target) return send(res, 404, { error: "model not found" });
     state.models = state.models.filter((name) => name !== target);
     state.loaded = state.loaded.filter((name) => name !== target);
+    state.created.delete(target);
     return send(res, 200, {});
+  }
+  // Task 11 (registration): blob presence/upload, model creation, and the
+  // modelfile lookup the registrar uses as adoption evidence. `HEAD` answers
+  // 200 only for a blob this stub holds; `POST` stores the digest from the
+  // path and drains the streamed bytes (200, the status the Rust client
+  // accepts).
+  if (path.startsWith("/api/blobs/") && (req.method === "HEAD" || req.method === "POST")) {
+    const digest = blobDigest(path);
+    if (!digest) return send(res, 404, { error: "blob not found" });
+    if (req.method === "HEAD") {
+      res.writeHead(state.blobs.has(digest) ? 200 : 404);
+      return res.end();
+    }
+    for await (const _chunk of req) { /* drain the upload */ }
+    state.blobs.add(digest);
+    return send(res, 200, {});
+  }
+  if (req.method === "POST" && path === "/api/create") {
+    const body = await readJson(req);
+    const name = String(body.model ?? "");
+    if (!name) return send(res, 400, { error: "model name required" });
+    const tag = fullTag(name);
+    const files = body.files ?? {};
+    state.created.set(tag, { files, parameters: body.parameters ?? {} });
+    if (!state.models.includes(tag)) state.models.push(tag);
+    for (const digest of Object.values(files)) {
+      state.blobs.add(digest.startsWith("sha256-") ? digest : `sha256-${digest}`);
+    }
+    // Ollama streams progress lines and ends on a `success` status; the Rust
+    // client counts the create done only when it sees that line.
+    res.writeHead(200, { "content-type": "application/json" });
+    return res.end('{"status":"writing manifest"}\n{"status":"success"}\n');
+  }
+  if (req.method === "POST" && path === "/api/show") {
+    const body = await readJson(req);
+    const requested = String(body.model ?? "");
+    const entry = state.created.get(canonicalName(state.models, requested))
+      ?? state.created.get(fullTag(requested));
+    if (!entry) return send(res, 404, { error: "model not found" });
+    const first = Object.values(entry.files)[0] ?? "";
+    const hex = first.startsWith("sha256-") ? first.slice("sha256-".length) : first;
+    return send(res, 200, {
+      modelfile: `# stub modelfile\nFROM /models/blobs/sha256-${hex}\n`,
+      parameters: entry.parameters,
+    });
   }
   if (req.method === "POST" && path === "/api/embed") {
     const body = await readJson(req);
@@ -128,7 +187,7 @@ export async function createModelStub({ port }) {
   const log = [];
   // Per-instance mutable state: a delete or load in one run never changes the
   // next run's starting point.
-  const state = { models: [...MODELS], loaded: [] };
+  const state = { models: [...MODELS], loaded: [], blobs: new Set(), created: new Map() };
   const server = createServer((req, res) => {
     log.push({ method: req.method, path: new URL(req.url, "http://stub").pathname });
     handle(req, res, state).catch((err) => {
@@ -143,6 +202,13 @@ export async function createModelStub({ port }) {
   return {
     url: `http://127.0.0.1:${server.address().port}`,
     requests: () => log.map((entry) => ({ ...entry })),
+    // Models created through `/api/create`, for tests asserting the files map
+    // and parameters the registrar sent.
+    createdModels: () => [...state.created.entries()].map(([name, entry]) => ({
+      name,
+      files: { ...entry.files },
+      parameters: { ...entry.parameters },
+    })),
     close: () =>
       new Promise((resolve, reject) => {
         server.close((err) => (err ? reject(err) : resolve()));

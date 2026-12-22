@@ -60,7 +60,7 @@ pub struct JobHandle {
 }
 
 impl JobHandle {
-    fn new(job_id: String, repo_id: String, fields: Map<String, Value>) -> Self {
+    pub fn new(job_id: String, repo_id: String, fields: Map<String, Value>) -> Self {
         Self {
             inner: Arc::new(JobInner {
                 job_id,
@@ -103,7 +103,7 @@ impl JobHandle {
         self.inner.cancelled.is_cancelled()
     }
 
-    fn cancel(&self) {
+    pub fn cancel(&self) {
         self.inner.cancelled.cancel();
     }
 
@@ -148,6 +148,21 @@ pub trait AutoRegister: Send + Sync {
         file: &Path,
         job: &JobHandle,
     ) -> BoxFut<'_, Result<String, RegisterError>>;
+
+    /// Registration under an explicit collision policy (an explicit Run):
+    /// `Auto` behaves exactly like `register_auto`; `Explicit` may register
+    /// under a suffixed name instead of colliding. The default keeps test
+    /// fakes honest about auto registration only.
+    fn register_mode(
+        &self,
+        repo_id: &str,
+        file: &Path,
+        mode: super::register::RegisterMode,
+        job: &JobHandle,
+    ) -> BoxFut<'_, Result<String, RegisterError>> {
+        let _ = mode;
+        self.register_auto(repo_id, file, job)
+    }
 }
 
 /// The registrar this build step ships: registration is unavailable, so a
@@ -391,6 +406,61 @@ impl DownloadManager {
             job,
             task,
             repo_gate,
+        });
+        Ok(id)
+    }
+
+    /// Starts an explicit Run (`POST /serve`): a `kind: "serve"` job that
+    /// registers an already-downloaded GGUF with Ollama. The job id is
+    /// derived like RC3's (`cookbook-run-<8 hex>`); the file is picked by
+    /// the worker (the requested name, else the largest managed `.gguf`).
+    pub async fn start_run(
+        &self,
+        repo_id: &str,
+        filename: Option<String>,
+    ) -> Result<String, StartError> {
+        let invalid = || StartError::Invalid("Invalid download request".into());
+        if !valid_repo_id(repo_id)
+            || self.engine.store.paths().repo_dir(repo_id).is_err()
+            || filename
+                .as_deref()
+                .is_some_and(|name| name.contains(['/', '\\']) || name.contains(".."))
+        {
+            return Err(invalid());
+        }
+        let _admission = self.admission.lock().await;
+        let mut registry = self.registry();
+        if registry.stopped {
+            return Err(invalid());
+        }
+        let workers = &mut registry.workers;
+        if workers.len() >= super::state::HISTORY_CAP
+            && let Some(old) = workers.iter().position(|w| w.task.is_finished())
+        {
+            workers.remove(old);
+        }
+        let id = loop {
+            let mut bytes = [0; 4];
+            getrandom::fill(&mut bytes).map_err(|_| invalid())?;
+            let id = format!("cookbook-run-{}", hex(&bytes));
+            if workers.iter().all(|w| w.job.job_id() != id) {
+                break id;
+            }
+        };
+        let initial = json!({"job_id":id,"repo_id":repo_id,"kind":"serve","status":"running",
+            "bytes_done":0,"bytes_total":0,"speed_bps":0,"eta_s":null,"started_at":now_seconds(),
+            "files_total":0,"files_done":0,"current_file":filename,"elapsed_s":0,"path":null,
+            "ollama_name":null,"run_note":null,"error":null});
+        let job = JobHandle::new(
+            id.clone(),
+            repo_id.into(),
+            initial.as_object().unwrap().clone(),
+        );
+        let task = tokio::spawn(self.engine.clone().serve_worker(job.clone(), filename));
+        workers.push(Worker {
+            job,
+            task,
+            repo_gate: Arc::default(),
         });
         Ok(id)
     }
@@ -848,6 +918,86 @@ impl Engine {
         job.update(terminal);
     }
 
+    /// The explicit-Run worker: pick the managed GGUF, register it under the
+    /// explicit collision policy, and land the job in its terminal state
+    /// with the same persist-before-publish discipline as the download
+    /// worker, so shutdown (which cancels through the job flag) bounds it.
+    async fn serve_worker(self: Arc<Self>, job: JobHandle, filename: Option<String>) {
+        enum ServeRun {
+            Done,
+            Cancelled,
+            Error(String),
+        }
+        let t0 = Instant::now();
+        let root = pin_dir(self.store.paths().root());
+        let work = async {
+            if root.is_err() {
+                return ServeRun::Error("Insufficient disk space or storage unavailable".into());
+            }
+            let repo = job.repo_id().to_string();
+            let dir = match self.store.paths().repo_dir(&repo) {
+                Ok(dir) => dir,
+                Err(_) => return ServeRun::Error("Invalid download or verification failed".into()),
+            };
+            let Some(file) = pick_gguf(&dir, filename.as_deref()) else {
+                return ServeRun::Error(format!(
+                    "no .gguf found for {repo} — download a GGUF build first"
+                ));
+            };
+            if let Some(name) = file.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                job.update(single_field("current_file", json!(name)));
+            }
+            if self.transition(&job, "registering").await.is_err() {
+                return ServeRun::Error("Could not save download history".into());
+            }
+            match self
+                .registrar
+                .register_mode(&repo, &file, super::register::RegisterMode::Explicit, &job)
+                .await
+            {
+                Ok(name) => {
+                    job.update(fields(&[
+                        ("path", json!(name)),
+                        ("ollama_name", json!(name)),
+                    ]));
+                    ServeRun::Done
+                }
+                Err(RegisterError::Collision) => ServeRun::Error(
+                    "Ollama already has this name registered with different weights; nothing was overwritten".into(),
+                ),
+                Err(RegisterError::OllamaUnavailable) => {
+                    ServeRun::Error("Ollama not reachable".into())
+                }
+                Err(RegisterError::Cancelled) => ServeRun::Cancelled,
+                Err(RegisterError::Failed(message)) => ServeRun::Error(message),
+            }
+        };
+        let outcome = tokio::select! {
+            biased;
+            _=job.inner.cancelled.cancelled()=>ServeRun::Cancelled,
+            result=std::panic::AssertUnwindSafe(work).catch_unwind()=>result.unwrap_or_else(|_| ServeRun::Error("Invalid download or verification failed".into())),
+        };
+        let (status, error) = match outcome {
+            ServeRun::Done => ("done", Value::Null),
+            ServeRun::Cancelled => ("cancelled", Value::Null),
+            ServeRun::Error(message) => ("error", json!(message)),
+        };
+        let mut terminal = fields(&[
+            ("status", json!(status)),
+            ("error", error),
+            ("elapsed_s", json!(elapsed_round(t0))),
+            ("speed_bps", json!(0)),
+            ("eta_s", Value::Null),
+        ]);
+        let mut row = job.snapshot();
+        row.as_object_mut().unwrap().extend(terminal.clone());
+        if root.is_err() || self.store.record_job(row).await.is_err() {
+            terminal.insert("status".into(), json!("error"));
+            terminal.insert("error".into(), json!("Could not save download history"));
+        }
+        job.update(terminal);
+    }
+
     async fn transition(&self, job: &JobHandle, status: &str) -> Outcome<()> {
         job.update(single_field("status", json!(status)));
         self.store.record_job(job.snapshot()).await?;
@@ -991,6 +1141,9 @@ impl Engine {
                     return Ok(());
                 }
                 Err(RegisterError::OllamaUnavailable) => "Ollama offline — press Run to register",
+                Err(RegisterError::Collision) => {
+                    "Ollama already has this name with different weights — press Run to register under a suffixed name"
+                }
                 Err(RegisterError::Cancelled) => return Err(Failure::Cancelled),
                 _ => "Auto-run failed - press Run to retry",
             }
@@ -1898,6 +2051,39 @@ fn now_seconds() -> f64 {
 
 fn elapsed_round(t0: Instant) -> u64 {
     t0.elapsed().as_secs_f64().round() as u64
+}
+
+/// The GGUF an explicit Run registers: the requested file name when given,
+/// else the largest managed `.gguf` directly in the repo folder (RC3's
+/// `_run_serve` order). Entries that vanish mid-scan are skipped.
+fn pick_gguf(dir: &Path, filename: Option<&str>) -> Option<std::path::PathBuf> {
+    let mut best: Option<(u64, std::path::PathBuf)> = None;
+    for entry in std::fs::read_dir(dir).ok()? {
+        let Ok(entry) = entry else { continue };
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        if !is_gguf_name(&name) {
+            continue;
+        }
+        if let Some(want) = filename
+            && name != want
+        {
+            continue;
+        }
+        let size = metadata.len();
+        if best.as_ref().is_none_or(|(held, _)| size > *held) {
+            best = Some((size, path));
+        }
+    }
+    best.map(|(_, path)| path)
 }
 
 fn is_gguf_name(rel: &str) -> bool {

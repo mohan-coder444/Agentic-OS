@@ -301,6 +301,10 @@ impl App {
             ollama: ollama.clone(),
             catalog_loaded: true,
             hf_token: None,
+            registrar: Arc::new(nexus_desktop::core::cookbook::register::Registrar::new(
+                store.clone(),
+                ollama.clone(),
+            )),
         };
         let router = cookbook_router(context, &Secret::new(SERVICE_KEY));
         Self {

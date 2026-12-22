@@ -14,9 +14,9 @@
 // (`serve.rs`: selection, configuration, load/unload, removal) and the
 // download manager (`downloads.rs`: start/cancel/status live in-process,
 // `/downloads` merges live jobs ahead of the persisted history). `POST
-// /serve` (registering a local GGUF) still answers 501 with the same detail
-// shape so the UI can show "not in this build" instead of failing; it
-// arrives with task 11.
+// /serve` is the explicit Run: it checks Ollama is reachable (502
+// otherwise), then starts a `kind: "serve"` job that registers the largest
+// managed GGUF (or the requested `filename`) through `register.rs`.
 //
 // `/cached` lists only complete managed files: a repo folder holding a
 // `.partial` directory or a `*.parts.json` sidecar is still downloading and is
@@ -92,6 +92,7 @@ pub struct CookbookContext {
     pub catalog_loaded: bool,
     pub hf_token: Option<Secret>,
     pub downloads: Arc<DownloadManager>,
+    pub registrar: Arc<super::register::Registrar>,
 }
 
 impl CookbookContext {
@@ -183,15 +184,6 @@ fn json_invalid(message: &str) -> Response {
         "input": {},
         "ctx": {"error": message},
     })])
-}
-
-/// `{"detail":"not implemented in this build step"}`: a write path whose
-/// validation passed, before the write machinery exists.
-fn not_implemented() -> Response {
-    detail_response(
-        StatusCode::NOT_IMPLEMENTED,
-        "not implemented in this build step",
-    )
 }
 
 async fn not_found() -> Response {
@@ -1494,6 +1486,7 @@ async fn delete_downloaded(
 /// `ServeRequest` (`app.py:721-723`).
 struct ServeRequest {
     repo_id: String,
+    filename: Option<String>,
 }
 
 fn serve_request(parsed: Option<Value>) -> Result<ServeRequest, Response> {
@@ -1501,17 +1494,18 @@ fn serve_request(parsed: Option<Value>) -> Result<ServeRequest, Response> {
     let input = Value::Object(map.clone());
     let mut errors = Vec::new();
     let repo_id = take_string(&map, "repo_id", &input, &mut errors);
-    let _ = take_optional_string(&map, "filename", &mut errors);
+    let filename = take_optional_string(&map, "filename", &mut errors);
     if !errors.is_empty() {
         return Err(validation_response(errors));
     }
     Ok(ServeRequest {
         repo_id: repo_id.unwrap_or_default(),
+        filename,
     })
 }
 
 async fn start_serve(
-    State(_context): State<CookbookContext>,
+    State(context): State<CookbookContext>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
@@ -1529,7 +1523,25 @@ async fn start_serve(
             "Invalid repo_id — must be <org>/<name>",
         );
     }
-    not_implemented()
+    // `_run_serve` refused an unreachable Ollama before any job started.
+    if !context.ollama.reachable().await {
+        return detail_response(
+            StatusCode::BAD_GATEWAY,
+            "Ollama not reachable at the configured Ollama address",
+        );
+    }
+    match context
+        .downloads
+        .start_run(&request.repo_id, request.filename)
+        .await
+    {
+        Ok(job_id) => json_response(StatusCode::OK, &json!({"ok": true, "job_id": job_id})),
+        Err(StartError::TooMany) => detail_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many jobs are already running",
+        ),
+        Err(StartError::Invalid(message)) => detail_response(StatusCode::BAD_REQUEST, &message),
+    }
 }
 
 #[cfg(test)]

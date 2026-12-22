@@ -42,7 +42,6 @@ use nexus_desktop::gateway::config::Secret;
 const SERVICE_KEY: &str = "test-service-key-0123456789abcdef01";
 const FORBIDDEN: &str =
     r#"{"message":"You are not allowed to do that.","code":"FORBIDDEN","retryable":false}"#;
-const NOT_IMPLEMENTED: &str = r#"{"detail":"not implemented in this build step"}"#;
 const PROFILE: &str = include_str!("../../../rust/stage4/profiles/case-103.json");
 
 const CASE_100: &str = include_str!("../../../rust/app-cases/http/100-cookbook-api.body");
@@ -248,6 +247,10 @@ impl App {
             ollama: ollama.clone(),
             catalog_loaded,
             hf_token: hf_token.map(Secret::new),
+            registrar: Arc::new(nexus_desktop::core::cookbook::register::Registrar::new(
+                store.clone(),
+                ollama.clone(),
+            )),
         };
         let router = cookbook_router(context, &Secret::new(SERVICE_KEY));
         Self {
@@ -1732,26 +1735,24 @@ fn assert_started(status: StatusCode, body: &str) {
 }
 
 #[tokio::test]
-async fn validated_download_starts_and_serve_still_awaits_registration() {
+async fn validated_download_and_serve_both_start_jobs() {
     let app = App::new();
     let (status, body) = app.post("/download", r#"{"repo_id":"org/name"}"#).await;
     assert_started(status, &body);
-    for (method, path, body, status, expected) in [
-        (
-            Method::POST,
-            "/serve",
-            Some(r#"{"repo_id":"org/name"}"#),
-            StatusCode::NOT_IMPLEMENTED,
-            NOT_IMPLEMENTED,
-        ),
-        (
-            Method::POST,
-            "/download/cookbook-dl-00000000/cancel",
-            None,
-            StatusCode::NOT_FOUND,
-            CASE_109,
-        ),
-    ] {
+    // Task 11: POST /serve is the explicit Run — a valid request starts a
+    // `cookbook-run-…` job (the stub Ollama here answers tags, so it is
+    // reachable; the worker then errors on the missing GGUF, off-request).
+    let (status, body) = app.post("/serve", r#"{"repo_id":"org/name"}"#).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains(r#""ok":true"#), "{body}");
+    assert!(body.contains("cookbook-run-"), "{body}");
+    for (method, path, body, status, expected) in [(
+        Method::POST,
+        "/download/cookbook-dl-00000000/cancel",
+        None,
+        StatusCode::NOT_FOUND,
+        CASE_109,
+    )] {
         let (got_status, _, text) = app
             .send(method.clone(), path, body, Some(SERVICE_KEY))
             .await;

@@ -252,6 +252,52 @@ test("delete removes a model from the tag list and the loaded list", async (t) =
   assert.deepEqual(await tags(own), []);
 });
 
+// ── Blob upload, /api/create and /api/show (Task 11 registration) ──────────
+
+test("blob HEAD is 404 until POST stores it, then 200", async (t) => {
+  const own = await startStub(t);
+  const digest = "sha256-aaaa1111";
+  const beforeHead = await send(own, "HEAD", `/api/blobs/${digest}`);
+  assert.equal(beforeHead.status, 404);
+  const posted = await fetch(own.url + `/api/blobs/${digest}`, { method: "POST", body: "gguf-bytes" });
+  assert.equal(posted.status, 200);
+  const afterHead = await send(own, "HEAD", `/api/blobs/${digest}`);
+  assert.equal(afterHead.status, 200);
+});
+
+test("create records the files map, tags :latest, ends on success, and show reports FROM the blob", async (t) => {
+  const own = await startStub(t);
+  const hex = "bbbb2222cccc3333";
+  const res = await fetch(own.url + "/api/create", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: "cb-model-q4-0",
+      files: { "model.gguf": `sha256-${hex}` },
+      parameters: { temperature: 0.6 },
+    }),
+  });
+  assert.equal(res.status, 200);
+  const lines = (await res.text()).trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(lines.at(-1).status, "success");
+  assert.deepEqual(await tags(own), ["qwen2.5-coder:3b", "nomic-embed-text:latest", "cb-model-q4-0:latest"]);
+  assert.deepEqual(own.createdModels(), [
+    { name: "cb-model-q4-0:latest", files: { "model.gguf": `sha256-${hex}` }, parameters: { temperature: 0.6 } },
+  ]);
+  // The blob the create named is now held.
+  assert.equal((await send(own, "HEAD", `/api/blobs/sha256-${hex}`)).status, 200);
+
+  const shown = await send(own, "POST", "/api/show", { model: "cb-model-q4-0:latest" });
+  assert.equal(shown.status, 200);
+  assert.match(shown.body.modelfile, new RegExp(`FROM /models/blobs/sha256-${hex}`));
+  // A bare name resolves to the same created model.
+  const shownBare = await send(own, "POST", "/api/show", { model: "cb-model-q4-0" });
+  assert.equal(shownBare.status, 200);
+  assert.equal(shownBare.body.modelfile, shown.body.modelfile);
+  // A model this stub never created has no modelfile evidence.
+  assert.equal((await send(own, "POST", "/api/show", { model: "absent" })).status, 404);
+});
+
 test("each stub instance starts from the pinned tags", async (t) => {
   const first = await startStub(t);
   const second = await startStub(t);

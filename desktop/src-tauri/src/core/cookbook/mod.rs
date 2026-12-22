@@ -18,6 +18,7 @@ pub mod identity;
 pub mod models;
 pub mod ollama;
 pub mod paths;
+pub mod register;
 pub mod routes;
 pub mod serve;
 pub mod state;
@@ -60,14 +61,18 @@ pub async fn build_cookbook_context(deps: CookbookDeps) -> io::Result<CookbookCo
     let ollama: Arc<dyn ollama::OllamaApi> =
         Arc::new(ollama::HttpOllama::loopback(deps.ollama_port));
     let store = Arc::new(store);
-    // The download manager gets this build step's no-op registrar: a
-    // finished GGUF reports "Ollama offline — press Run to register" until
-    // the serve registrar (task 11) replaces it.
+    // Task 11: the real registrar backs both auto-registration after a
+    // download and the explicit Run (`POST /serve`).
+    let registrar = Arc::new(register::Registrar::new(
+        Arc::clone(&store),
+        Arc::clone(&ollama),
+    ));
+    let auto: Arc<dyn downloads::AutoRegister> = registrar.clone();
     let downloads = Arc::new(downloads::DownloadManager::new(
         Arc::clone(&store),
         deps.hub,
         Arc::clone(&ollama),
-        Arc::new(downloads::NoAutoRegister),
+        auto,
         downloads::DownloadConfig::default(),
     ));
     Ok(CookbookContext {
@@ -77,5 +82,6 @@ pub async fn build_cookbook_context(deps: CookbookDeps) -> io::Result<CookbookCo
         catalog_loaded: !models::catalog().is_empty(),
         hf_token: deps.hf_token,
         downloads,
+        registrar,
     })
 }

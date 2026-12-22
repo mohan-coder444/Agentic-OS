@@ -13,6 +13,8 @@
 // with `keep_alive` 0 (unload) or `"30m"` (load) — over the same loopback
 // client, with Python's 30 s / 120 s / 600 s bounds.
 
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -22,7 +24,7 @@ use http_body_util::{BodyExt as _, Empty, Full};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::BoxFut;
 
@@ -35,6 +37,11 @@ const REACHABLE_TIMEOUT: Duration = Duration::from_secs(8);
 const DELETE_TIMEOUT: Duration = Duration::from_secs(30);
 const UNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const LOAD_TIMEOUT: Duration = Duration::from_secs(600);
+/// Blob upload, create and show: RC3's `httpx` calls in `_register_gguf` ran
+/// with `timeout=600` (`app.py`), the bound a multi-GB upload needs.
+const CREATE_TIMEOUT: Duration = Duration::from_secs(600);
+/// The upload chunk size, RC3's 4 MiB (`_CHUNK` in `_register_gguf`).
+const UPLOAD_CHUNK: usize = 4 * 1024 * 1024;
 /// The largest body we will read. Ollama's answers are a few KiB; a runaway or
 /// hostile one is refused at 4 MiB instead of growing without bound.
 pub const MAX_BODY: usize = 4 * 1024 * 1024;
@@ -100,6 +107,44 @@ pub trait OllamaApi: Send + Sync {
     fn unload(&self, name: &str) -> BoxFut<'_, Result<(), OllamaError>>;
     /// `POST /api/generate` with `keep_alive: "30m"`: load, registration kept.
     fn load(&self, name: &str) -> BoxFut<'_, Result<(), OllamaError>>;
+    /// Whether Ollama already holds the blob `digest` (`HEAD /api/blobs/…`):
+    /// the upload skip RC3 made (`_register_gguf`'s existence check).
+    fn has_blob(&self, digest: &str) -> BoxFut<'_, Result<bool, OllamaError>> {
+        let _ = digest;
+        Box::pin(async { Err(OllamaError::Unreachable) })
+    }
+    /// Streams `path` to `POST /api/blobs/<digest>` in 4 MiB chunks, calling
+    /// `progress` with the bytes sent so far and stopping when `cancelled`
+    /// reports the job's flag. The file is read on the caller's task; the
+    /// caller bounds the whole upload (600 s, as RC3's httpx did).
+    fn push_blob<'a>(
+        &'a self,
+        digest: &'a str,
+        path: &'a std::path::Path,
+        progress: Arc<dyn Fn(u64) + Send + Sync>,
+        cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> BoxFut<'a, Result<(), OllamaError>> {
+        let _ = (digest, path, progress, cancelled);
+        Box::pin(async { Err(OllamaError::Unreachable) })
+    }
+    /// `POST /api/create` with the file map and run parameters; succeeds only
+    /// when the streamed answer carries a `success` status line, as RC3's
+    /// `_register_gguf` required.
+    fn create(
+        &self,
+        name: &str,
+        files: &[(String, String)],
+        parameters: &Map<String, Value>,
+    ) -> BoxFut<'_, Result<(), OllamaError>> {
+        let _ = (name, files, parameters);
+        Box::pin(async { Err(OllamaError::Unreachable) })
+    }
+    /// `POST /api/show`: the model's modelfile text, whose `FROM` line is the
+    /// only proof of which weights a live tag actually holds.
+    fn show_modelfile(&self, name: &str) -> BoxFut<'_, Result<String, OllamaError>> {
+        let _ = name;
+        Box::pin(async { Err(OllamaError::Status(404)) })
+    }
 }
 
 /// The real client: plain HTTP/1.1 to `127.0.0.1:<port>` through
@@ -113,6 +158,7 @@ pub struct HttpOllama {
 
 type GetClient = Client<HttpConnector, Empty<Bytes>>;
 type WriteClient = Client<HttpConnector, Full<Bytes>>;
+type UploadClient = Client<HttpConnector, axum::body::Body>;
 
 impl HttpOllama {
     /// The default loopback client: the port the configured Ollama listens
@@ -268,6 +314,218 @@ impl HttpOllama {
         .await
     }
 
+    async fn blob_present(&self, digest: &str) -> Result<bool, OllamaError> {
+        let client: GetClient = Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+        let request = hyper::Request::builder()
+            .method("HEAD")
+            .uri(self.uri(&format!("/api/blobs/{digest}")))
+            .body(Empty::new())
+            .map_err(|_| OllamaError::Invalid)?;
+        let exchange = async {
+            let response = client
+                .request(request)
+                .await
+                .map_err(|_| OllamaError::Unreachable)?;
+            Ok::<_, OllamaError>(response.status().as_u16())
+        };
+        let status = tokio::time::timeout(self.timeout, exchange)
+            .await
+            .map_err(|_| OllamaError::Unreachable)??;
+        match status {
+            200 => Ok(true),
+            404 => Ok(false),
+            other => Err(OllamaError::Status(other)),
+        }
+    }
+
+    async fn push_blob_file(
+        &self,
+        digest: &str,
+        path: &Path,
+        progress: Arc<dyn Fn(u64) + Send + Sync>,
+        cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<(), OllamaError> {
+        use tokio::io::AsyncReadExt as _;
+
+        struct Upload {
+            file: tokio::fs::File,
+            buffer: Vec<u8>,
+            sent: u64,
+            progress: Arc<dyn Fn(u64) + Send + Sync>,
+            cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+        }
+        let file = tokio::fs::File::open(path)
+            .await
+            .map_err(|_| OllamaError::Invalid)?;
+        let state = Upload {
+            file,
+            buffer: vec![0u8; UPLOAD_CHUNK],
+            sent: 0,
+            progress,
+            cancelled,
+        };
+        let stream = futures_util::stream::unfold(state, |mut state| async move {
+            if (state.cancelled)() {
+                return Some((
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "cancelled",
+                    )),
+                    state,
+                ));
+            }
+            match state.file.read(&mut state.buffer).await {
+                Ok(0) => None,
+                Ok(read) => {
+                    state.sent += read as u64;
+                    (state.progress)(state.sent);
+                    Some((Ok(Bytes::copy_from_slice(&state.buffer[..read])), state))
+                }
+                Err(error) => Some((Err(error), state)),
+            }
+        });
+        let client: UploadClient =
+            Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+        let request = hyper::Request::builder()
+            .method("POST")
+            .uri(self.uri(&format!("/api/blobs/{digest}")))
+            .body(axum::body::Body::from_stream(stream))
+            .map_err(|_| OllamaError::Invalid)?;
+        let exchange = async {
+            let response = client
+                .request(request)
+                .await
+                .map_err(|_| OllamaError::Unreachable)?;
+            let status = response.status().as_u16();
+            let mut stream = response.into_body().into_data_stream();
+            let mut bytes = 0usize;
+            while let Some(frame) = stream.next().await {
+                let frame = frame.map_err(|_| OllamaError::Invalid)?;
+                bytes += frame.len();
+                if bytes > MAX_BODY {
+                    return Err(OllamaError::Invalid);
+                }
+            }
+            Ok::<_, OllamaError>(status)
+        };
+        let status = tokio::time::timeout(CREATE_TIMEOUT, exchange)
+            .await
+            .map_err(|_| OllamaError::Unreachable)??;
+        if status != 200 {
+            return Err(OllamaError::Status(status));
+        }
+        Ok(())
+    }
+
+    async fn create_model(
+        &self,
+        name: &str,
+        files: &[(String, String)],
+        parameters: &Map<String, Value>,
+    ) -> Result<(), OllamaError> {
+        let mut file_map = Map::new();
+        for (filename, digest) in files {
+            file_map.insert(filename.clone(), Value::String(digest.clone()));
+        }
+        let body = json!({
+            "model": name,
+            "files": Value::Object(file_map),
+            "parameters": Value::Object(parameters.clone()),
+        });
+        let client: WriteClient = Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+        let payload = serde_json::to_vec(&body).map_err(|_| OllamaError::Invalid)?;
+        let request = hyper::Request::builder()
+            .method("POST")
+            .uri(self.uri("/api/create"))
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(payload)))
+            .map_err(|_| OllamaError::Invalid)?;
+        let exchange = async {
+            let response = client
+                .request(request)
+                .await
+                .map_err(|_| OllamaError::Unreachable)?;
+            let status = response.status().as_u16();
+            let mut stream = response.into_body().into_data_stream();
+            let mut bytes = Vec::new();
+            while let Some(frame) = stream.next().await {
+                let frame = frame.map_err(|_| OllamaError::Invalid)?;
+                if bytes.len() + frame.len() > MAX_BODY {
+                    return Err(OllamaError::Invalid);
+                }
+                bytes.extend_from_slice(&frame);
+            }
+            Ok::<_, OllamaError>((status, bytes))
+        };
+        let (status, bytes) = tokio::time::timeout(CREATE_TIMEOUT, exchange)
+            .await
+            .map_err(|_| OllamaError::Unreachable)??;
+        if status != 200 {
+            return Err(OllamaError::Status(status));
+        }
+        // `/api/create` streams progress lines; only a `success` line counts
+        // as created, exactly as RC3's reader required.
+        let text = String::from_utf8_lossy(&bytes);
+        let succeeded = text.lines().any(|line| {
+            serde_json::from_str::<Value>(line)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .as_deref()
+                == Some("success")
+        });
+        if succeeded {
+            Ok(())
+        } else {
+            Err(OllamaError::Invalid)
+        }
+    }
+
+    async fn show_modelfile_text(&self, name: &str) -> Result<String, OllamaError> {
+        let client: WriteClient = Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+        let payload =
+            serde_json::to_vec(&json!({"model": name})).map_err(|_| OllamaError::Invalid)?;
+        let request = hyper::Request::builder()
+            .method("POST")
+            .uri(self.uri("/api/show"))
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(payload)))
+            .map_err(|_| OllamaError::Invalid)?;
+        let exchange = async {
+            let response = client
+                .request(request)
+                .await
+                .map_err(|_| OllamaError::Unreachable)?;
+            let status = response.status().as_u16();
+            let mut stream = response.into_body().into_data_stream();
+            let mut bytes = Vec::new();
+            while let Some(frame) = stream.next().await {
+                let frame = frame.map_err(|_| OllamaError::Invalid)?;
+                if bytes.len() + frame.len() > MAX_BODY {
+                    return Err(OllamaError::Invalid);
+                }
+                bytes.extend_from_slice(&frame);
+            }
+            Ok::<_, OllamaError>((status, bytes))
+        };
+        let (status, bytes) = tokio::time::timeout(LOAD_TIMEOUT, exchange)
+            .await
+            .map_err(|_| OllamaError::Unreachable)??;
+        if status != 200 {
+            return Err(OllamaError::Status(status));
+        }
+        let value: Value = serde_json::from_slice(&bytes).map_err(|_| OllamaError::Invalid)?;
+        value
+            .get("modelfile")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or(OllamaError::Invalid)
+    }
+
     async fn read_tags(&self) -> Result<Vec<OllamaModel>, OllamaError> {
         let value = self.read_json("/api/tags").await?;
         Ok(entries(&value)
@@ -338,6 +596,43 @@ impl OllamaApi for HttpOllama {
     fn load(&self, name: &str) -> BoxFut<'_, Result<(), OllamaError>> {
         let name = name.to_string();
         Box::pin(async move { self.load_model(&name).await })
+    }
+
+    fn has_blob(&self, digest: &str) -> BoxFut<'_, Result<bool, OllamaError>> {
+        let digest = digest.to_string();
+        Box::pin(async move { self.blob_present(&digest).await })
+    }
+
+    fn push_blob<'a>(
+        &'a self,
+        digest: &'a str,
+        path: &'a Path,
+        progress: Arc<dyn Fn(u64) + Send + Sync>,
+        cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> BoxFut<'a, Result<(), OllamaError>> {
+        let digest = digest.to_string();
+        let path = path.to_path_buf();
+        Box::pin(async move {
+            self.push_blob_file(&digest, &path, progress, cancelled)
+                .await
+        })
+    }
+
+    fn create(
+        &self,
+        name: &str,
+        files: &[(String, String)],
+        parameters: &Map<String, Value>,
+    ) -> BoxFut<'_, Result<(), OllamaError>> {
+        let name = name.to_string();
+        let files = files.to_vec();
+        let parameters = parameters.clone();
+        Box::pin(async move { self.create_model(&name, &files, &parameters).await })
+    }
+
+    fn show_modelfile(&self, name: &str) -> BoxFut<'_, Result<String, OllamaError>> {
+        let name = name.to_string();
+        Box::pin(async move { self.show_modelfile_text(&name).await })
     }
 }
 

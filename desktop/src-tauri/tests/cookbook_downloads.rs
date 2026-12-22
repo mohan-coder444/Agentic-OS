@@ -544,6 +544,10 @@ impl Harness {
             catalog_loaded: true,
             hf_token: hf_token.map(Secret::new),
             downloads: Arc::clone(&self.manager),
+            registrar: Arc::new(nexus_desktop::core::cookbook::register::Registrar::new(
+                Arc::clone(&self.store),
+                self.ollama.clone(),
+            )),
         };
         cookbook_router(context, &Secret::new(SERVICE_KEY))
     }

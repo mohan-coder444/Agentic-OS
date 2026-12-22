@@ -872,6 +872,7 @@ impl Engine {
         let mut reservation = Reservation {
             engine: self,
             held: 0,
+            file_accounted: 0,
         };
         reservation.grow(bytes.checked_add(staging).ok_or(Failure::Disk)?)?;
         let _repo = ensure_dir(&dir)?;
@@ -927,6 +928,11 @@ impl Engine {
 struct Reservation<'a> {
     engine: &'a Engine,
     held: u64,
+    /// Bytes of the file currently transferring that have been released
+    /// from `held` because they are confirmed on disk. Reset per file;
+    /// truncation re-takes exactly this, never another file's share or
+    /// the staging reserve.
+    file_accounted: u64,
 }
 impl Reservation<'_> {
     fn grow(&mut self, bytes: u64) -> Outcome<()> {
@@ -1310,9 +1316,57 @@ struct Transfer<'a, 'engine> {
     progress: &'a StdMutex<Progress>,
     sidecar: StdMutex<Sidecar>,
     reservation: StdMutex<&'a mut Reservation<'engine>>,
+    /// Extents whose bytes have been confirmed on disk (hash-verified at
+    /// resume or written by this transfer) and released from the
+    /// reservation. Coalesced, so retries that rewrite a span add nothing.
+    accounted: StdMutex<Vec<(u64, u64)>>,
 }
 
 impl Transfer<'_, '_> {
+    /// Records a confirmed write of `[start, end)`. Only the part not
+    /// already accounted (verified at resume or written by an earlier
+    /// attempt of this span) leaves the reservation, so overwriting a
+    /// segment on retry never double-releases.
+    fn account(&self, start: u64, end: u64) {
+        let newly = {
+            let mut intervals = self.accounted.lock().unwrap();
+            let overlap: u64 = intervals
+                .iter()
+                .map(|&(s, e)| end.min(e).saturating_sub(start.max(s)))
+                .sum();
+            intervals.push((start, end));
+            intervals.sort_unstable();
+            let mut merged: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
+            for &(s, e) in intervals.iter() {
+                match merged.last_mut() {
+                    Some(last) if s <= last.1 => last.1 = last.1.max(e),
+                    _ => merged.push((s, e)),
+                }
+            }
+            *intervals = merged;
+            (end - start).saturating_sub(overlap)
+        };
+        if newly > 0 {
+            let mut reservation = self.reservation.lock().unwrap();
+            reservation.file_accounted += newly;
+            reservation.consume(newly);
+        }
+    }
+
+    /// Truncates the partial for a fresh single stream. Re-takes only the
+    /// accounted bytes being destroyed; sparse holes were never released,
+    /// so they must not be reserved twice.
+    fn truncate(&self) -> Outcome<()> {
+        self.file.set_len(0)?;
+        self.accounted.lock().unwrap().clear();
+        let mut reservation = self.reservation.lock().unwrap();
+        let accounted = std::mem::take(&mut reservation.file_accounted);
+        if self.plan.size.is_some() {
+            reservation.grow(accounted)?;
+        }
+        Ok(())
+    }
+
     async fn fetch(&self, range: Option<(u64, u64)>) -> Outcome<()> {
         self.engine
             .retry(|| async {
@@ -1344,7 +1398,14 @@ impl Transfer<'_, '_> {
                 ))
                 .await?;
             let body = response.ok_or(Failure::Restart)?;
-            if body.length != Some(end - first) || body.etag != plan.etag {
+            // A changed validator means the metadata this transfer started
+            // from is stale: refresh through HEAD instead of falling back to
+            // a whole GET under it. A length mismatch with a matching
+            // validator is an ignored range: restart as a single stream.
+            if plan.etag.is_some() && body.etag != plan.etag {
+                return Err(Failure::Changed);
+            }
+            if body.length != Some(end - first) {
                 return Err(Failure::Restart);
             }
             body
@@ -1358,11 +1419,7 @@ impl Transfer<'_, '_> {
             {
                 return Err(Failure::Changed);
             }
-            let before = self.file.metadata()?.len();
-            self.file.set_len(0)?;
-            if plan.size.is_some() {
-                self.reservation.lock().unwrap().grow(before)?;
-            }
+            self.truncate()?;
             body
         };
         let start = range.map_or(0, |r| r.0);
@@ -1393,16 +1450,19 @@ impl Transfer<'_, '_> {
             } else {
                 0
             };
-            let before = file.metadata()?.len();
             // All sibling futures are polled by this worker; no await can
             // intervene between seek and write on the shared file cursor.
-            file.seek(SeekFrom::Start(start + *written))?;
+            let pos = start + *written;
+            file.seek(SeekFrom::Start(pos))?;
             file.write_all(&chunk)?;
-            let grown = file.metadata()?.len().saturating_sub(before);
-            self.reservation
-                .lock()
-                .unwrap()
-                .consume(if plan.size.is_none() { margin } else { grown });
+            if plan.size.is_none() {
+                self.reservation.lock().unwrap().consume(margin);
+            } else {
+                // Release only extents confirmed written now. File length
+                // proves nothing: a preallocated sparse partial already
+                // reports the full size before any byte lands.
+                self.account(pos, pos + n);
+            }
             hash.update(&chunk);
             *written = next;
             self.progress.lock().unwrap().add(self.job, n);
@@ -1476,6 +1536,9 @@ impl Engine {
     ) -> Outcome<u64> {
         let base = progress.lock().unwrap().done;
         let mut plan = plan.clone();
+        // Per-file accounted bytes live on the reservation and survive
+        // `download_file`, so `refresh` re-takes exactly them on truncation.
+        reservation.file_accounted = 0;
         for round in 0..=REFRESH_ROUNDS {
             match self
                 .download_file(job, &plan, token, progress, reservation)
@@ -1519,12 +1582,15 @@ impl Engine {
             let extra = p.done - base;
             p.sub(extra);
         }
+        let accounted = std::mem::take(&mut reservation.file_accounted);
         if plan.partial_path.try_exists()? {
             let partial = checked_file(&plan.partial_path, true)?;
-            let old = partial.metadata()?.len();
             partial.set_len(0)?;
+            // Re-take only what truncation actually destroys: bytes already
+            // released as confirmed-written. Logical length would also
+            // re-take sparse holes that were never released.
             if plan.size.is_some() {
-                reservation.grow(old)?;
+                reservation.grow(accounted)?;
             }
         }
         let mut fresh = plan.clone();
@@ -1562,9 +1628,14 @@ impl Engine {
             }
         }
         let file = checked_file(&plan.partial_path, true)?;
-        // Bytes already in the partial occupy disk and were never released.
-        reservation.consume(file.metadata()?.len());
         let mut sidecar = plan.resume(&file).await?;
+        let initial_segments = sidecar.segments.clone();
+        // Only hash-verified extents are confirmed on disk. The partial's
+        // logical length may be a sparse preallocation whose holes occupy
+        // nothing, so it must not release the reservation.
+        let verified: u64 = initial_segments.iter().map(|s| s.end - s.start).sum();
+        reservation.consume(verified);
+        reservation.file_accounted = verified;
         let count =
             if plan.size.is_some_and(|n| n >= self.cfg.segment_threshold) && plan.accepts_ranges {
                 self.cfg.segments.max(1) as u64
@@ -1589,16 +1660,13 @@ impl Engine {
             progress,
             sidecar: StdMutex::new(sidecar),
             reservation: StdMutex::new(reservation),
+            accounted: StdMutex::new(initial_segments.iter().map(|s| (s.start, s.end)).collect()),
         };
         if ranged {
             let size = plan.size.unwrap();
-            let len = file.metadata()?.len();
+            // Preallocation only extends the logical length; the reservation
+            // is released per extent as writes actually land (`account`).
             file.set_len(size)?;
-            transfer
-                .reservation
-                .lock()
-                .unwrap()
-                .consume(size.saturating_sub(len));
             match transfer.ranges(size, count).await {
                 Err(Failure::Restart) => {
                     {

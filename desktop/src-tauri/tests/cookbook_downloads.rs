@@ -117,6 +117,9 @@ struct FakeHub {
     /// Contents swapped in, one per whole-file GET, before that GET answers:
     /// simulates the remote file changing between HEAD and GET.
     swap_on_get: Mutex<Vec<Vec<u8>>>,
+    /// Contents swapped in, one per ranged GET, before that GET answers.
+    swap_on_range: Mutex<Vec<Vec<u8>>>,
+    heads: AtomicUsize,
     /// Ranged GETs left to answer with HTTP 416.
     range_416: AtomicUsize,
 }
@@ -150,6 +153,8 @@ impl FakeHub {
             unknown_size: false,
             get_validator: None,
             swap_on_get: Mutex::default(),
+            swap_on_range: Mutex::default(),
+            heads: AtomicUsize::new(0),
             range_416: AtomicUsize::new(0),
         }
     }
@@ -182,6 +187,10 @@ impl FakeHub {
 
     fn gets(&self) -> Vec<Fetch> {
         self.gets.lock().expect("gets lock").clone()
+    }
+
+    fn heads(&self) -> usize {
+        self.heads.load(Ordering::SeqCst)
     }
 
     fn stream_for(
@@ -252,6 +261,7 @@ impl HubApi for FakeHub {
             .unwrap()
             .push((repo_id.into(), token.map(str::to_owned)));
         assert_eq!(revision, self.revision);
+        self.heads.fetch_add(1, Ordering::SeqCst);
         let found = self
             .files
             .lock()
@@ -293,6 +303,18 @@ impl HubApi for FakeHub {
         if range.is_some() && self.range_416.load(Ordering::SeqCst) > 0 {
             self.range_416.fetch_sub(1, Ordering::SeqCst);
             return Box::pin(async move { Err(HubError::RangeUnsatisfiable) });
+        }
+        if range.is_some() {
+            let next = {
+                let mut swaps = self.swap_on_range.lock().expect("range swap lock");
+                (!swaps.is_empty()).then(|| swaps.remove(0))
+            };
+            if let Some(content) = next {
+                let mut files = self.files.lock().expect("files lock");
+                if let Some(entry) = files.iter_mut().find(|entry| entry.path == file) {
+                    entry.content = content;
+                }
+            }
         }
         if range.is_none() {
             let next = {
@@ -1129,6 +1151,160 @@ async fn range_416_refreshes_metadata_and_completes() {
         std::fs::read(h.final_path("org/name", "big.gguf")).expect("final"),
         content
     );
+}
+
+#[tokio::test]
+async fn range_validator_change_refreshes_instead_of_stale_single_stream() {
+    let old = pattern(4096, 141);
+    let new = pattern(4096, 142);
+    let hub = Arc::new(FakeHub::new(vec![("big.gguf", old.clone())]));
+    // First ranged GET is answered from the old bytes; the second swaps the
+    // remote file, so its etag no longer matches the HEAD metadata.
+    hub.swap_on_range
+        .lock()
+        .unwrap()
+        .extend([old.clone(), new.clone()]);
+    let h = Harness::build(hub.clone(), no_registrar(), test_cfg());
+
+    let job = h
+        .manager
+        .start("org/name", Some("big.gguf"), None)
+        .await
+        .expect("starts");
+    let view = h.wait_terminal(&job).await;
+    assert_eq!(view["status"], "done", "error: {}", view["error"]);
+    let ranges: Vec<Option<(u64, u64)>> = hub.gets().iter().map(|(_, range)| *range).collect();
+    assert_eq!(
+        ranges,
+        vec![
+            Some((0, 1023)),
+            Some((1024, 2047)),
+            Some((0, 1023)),
+            Some((1024, 2047)),
+            Some((2048, 3071)),
+            Some((3072, 4095)),
+        ],
+        "a changed range validator re-HEADs and re-fetches ranges; no stale whole GET: {ranges:?}"
+    );
+    assert_eq!(hub.heads(), 2, "initial HEAD plus one bounded refresh HEAD");
+    assert_eq!(
+        std::fs::read(h.final_path("org/name", "big.gguf")).expect("final"),
+        new
+    );
+}
+
+/// Bytes actually landed in `.part` files: a sparse `set_len` hole reads as
+/// zeros, so this probe does not fall until writes land.
+fn nonzero_part_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                nonzero_part_bytes(&path)
+            } else if path.extension().is_some_and(|ext| ext == "part") {
+                std::fs::read(&path)
+                    .map(|bytes| bytes.iter().filter(|b| **b != 0).count() as u64)
+                    .unwrap_or(0)
+            } else {
+                0
+            }
+        })
+        .sum()
+}
+
+#[tokio::test]
+async fn sparse_preallocation_does_not_release_reservation_to_competing_worker() {
+    // Reservation leg: free probe (7000 - landed bytes) with a 1000 floor.
+    // A 4096-byte ranged file holds 4096 of reservation; a competing
+    // 3000-byte download needs held + 3000 + 1000 <= free, so it must be
+    // refused until the first file's rejects are actually written.
+    for resumed in [false, true] {
+        let content = pattern(4096, 151);
+        let hub = Arc::new(FakeHub::gated(
+            vec![
+                ("big.bin", content.clone()),
+                ("other.bin", pattern(3000, 152)),
+            ],
+            0,
+        ));
+        let mut cfg = test_cfg();
+        cfg.reserve_bytes = 1000;
+        cfg.free_space = Arc::new(|dir: &Path| 7000u64.saturating_sub(nonzero_part_bytes(dir)));
+        let h = Harness::build(hub.clone(), no_registrar(), cfg);
+        if resumed {
+            // Sparse partial: one verified segment written, the rest is a
+            // preallocated hole with the full logical length.
+            let (partial, _) = h.seed_partial(
+                "org/name",
+                "big.bin",
+                &content[..1024],
+                Some(json!({
+                    "revision": "rev-seed",
+                    "etag": sha256_hex(&content),
+                    "size": 4096,
+                    "segments": [{ "start": 0, "end": 1024, "sha256": sha256_hex(&content[..1024]) }],
+                })),
+            );
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&partial)
+                .expect("open sparse partial")
+                .set_len(4096)
+                .expect("preallocate sparse partial");
+        }
+
+        let first = h
+            .manager
+            .start("org/name", Some("big.bin"), None)
+            .await
+            .expect("first starts");
+        hub.wait_entered().await;
+
+        let second = h
+            .manager
+            .start("org/second", Some("other.bin"), None)
+            .await
+            .expect("second starts");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let second_view = loop {
+            let view = h.manager.status(&second).expect("second job");
+            if matches!(
+                view["status"].as_str(),
+                Some("done" | "error" | "cancelled")
+            ) {
+                break view;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "competing download was admitted before writes landed (resumed={resumed}): {view:?} gets={:?}",
+                hub.gets()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(second_view["status"], "error", "resumed={resumed}");
+        assert!(
+            hub.gets().iter().all(|(path, _)| path == "big.bin"),
+            "refused worker fetched nothing (resumed={resumed}): {:?}",
+            hub.gets()
+        );
+
+        hub.release();
+        let view = h.wait_terminal(&first).await;
+        assert_eq!(
+            view["status"], "done",
+            "resumed={resumed}: {}",
+            view["error"]
+        );
+        assert_eq!(
+            std::fs::read(h.final_path("org/name", "big.bin")).expect("final"),
+            content,
+            "resumed={resumed}"
+        );
+    }
 }
 
 #[tokio::test]

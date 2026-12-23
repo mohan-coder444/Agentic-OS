@@ -625,3 +625,235 @@ async fn injected_shutdown_false_prevents_replacement() {
         .shutdown_servers_bounded(Duration::from_secs(3))
         .await;
 }
+
+// ---- integrated round 1 regressions ------------------------------------------
+
+#[tokio::test]
+async fn cookbook_generation_never_lags_slots_during_config_changes() {
+    let root_a = task12_root("gen-a");
+    let root_b = task12_root("gen-b");
+    let (hub_a, _state_a) = Task12BlockingHub::new();
+    let (hub_b, _state_b) = Task12BlockingHub::new();
+    let builds: Arc<Mutex<Vec<std::path::PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+    let factory_builds = builds.clone();
+    let root_a_for_factory = root_a.clone();
+    let factory: CookbookDepsFactory = Arc::new(move |paths, hf_token| {
+        factory_builds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(paths.root().to_path_buf());
+        let hub: Arc<dyn HubApi> = if paths.root() == root_a_for_factory.as_path() {
+            hub_a.clone()
+        } else {
+            hub_b.clone()
+        };
+        CookbookDeps {
+            paths,
+            probe: Arc::new(Task12PanicProbe {
+                called: Arc::new(AtomicBool::new(false)),
+            }),
+            ollama_port: 1,
+            hf_token,
+            hub,
+        }
+    });
+    let handle = task12_handle(factory);
+
+    // A reader thread continuously observes (slots.generation,
+    // cookbook_generation) under the slots lock. The router-facing
+    // atomic must never lag the slots generation: a request in that
+    // gap would pass the old router's gate into the old context
+    // after the new config has begun applying.
+    let stop_reader = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mismatches = Arc::new(AtomicUsize::new(0));
+    let reader = {
+        let inner = handle.inner.clone();
+        let stop_reader = Arc::clone(&stop_reader);
+        let reads = Arc::clone(&reads);
+        let mismatches = Arc::clone(&mismatches);
+        std::thread::spawn(move || {
+            while !stop_reader.load(Ordering::SeqCst) {
+                let slots = inner
+                    .slots
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if slots.generation != inner.cookbook_generation.load(Ordering::SeqCst) {
+                    mismatches.fetch_add(1, Ordering::SeqCst);
+                }
+                reads.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+    };
+
+    for i in 0..60 {
+        match i % 3 {
+            0 => {
+                let mut config = test_config(spare_port(), "task12-gen-key");
+                test_cookbook_config(&mut config, &root_a);
+                handle.apply_config(config);
+            }
+            1 => {
+                let mut config = test_config(spare_port(), "task12-gen-key");
+                test_cookbook_config(&mut config, &root_b);
+                handle.apply_config(config);
+            }
+            _ => handle.clear(),
+        }
+    }
+    stop_reader.store(true, Ordering::SeqCst);
+    reader.join().expect("reader thread finished");
+
+    assert!(
+        reads.load(Ordering::SeqCst) > 1000,
+        "the reader actually observed the transitions"
+    );
+    assert_eq!(
+        mismatches.load(Ordering::SeqCst),
+        0,
+        "cookbook_generation lagged slots.generation across a config change"
+    );
+    handle.stop();
+}
+
+#[tokio::test]
+async fn cookbook_pair_binds_both_or_neither_when_http_port_held() {
+    let root = task12_root("pair-held-http");
+    let http_port = spare_port();
+    let tls_port = spare_port();
+    // A stranger holds the HTTP port; the TLS port stays free. The
+    // pair must fail without the TLS listener ever accepting.
+    let _holder =
+        std::net::TcpListener::bind(("127.0.0.1", http_port)).expect("stranger holds http port");
+
+    let tls_accepts = Arc::new(AtomicUsize::new(0));
+    let hammer_stop = Arc::new(AtomicBool::new(false));
+    let hammer = {
+        let tls_accepts = Arc::clone(&tls_accepts);
+        let hammer_stop = Arc::clone(&hammer_stop);
+        tokio::spawn(async move {
+            while !hammer_stop.load(Ordering::SeqCst) {
+                if tokio::net::TcpStream::connect(("127.0.0.1", tls_port))
+                    .await
+                    .is_ok()
+                {
+                    tls_accepts.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        })
+    };
+
+    let (hub, _hub_state) = Task12BlockingHub::new();
+    let builds: Arc<Mutex<Vec<std::path::PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+    let handle = task12_handle(task12_factory(
+        hub,
+        Arc::new(Task12PanicProbe {
+            called: Arc::new(AtomicBool::new(false)),
+        }),
+        1,
+        builds,
+    ));
+    let mut config = test_config(spare_port(), "task12-pair-key");
+    test_cookbook_config(&mut config, &root);
+    handle.apply_config(config);
+    handle
+        .clone()
+        .run_bind_loop(
+            spare_port(),
+            spare_port(),
+            (http_port, tls_port),
+            Arc::new(FakeChecker {
+                auth: false,
+                chat: false,
+            }),
+        )
+        .await;
+    until("cookbook pair conflict state", || {
+        handle.cookbook_state() == CoreState::PortBusy { by_docker: false }
+    })
+    .await;
+    // Cover several worker retries (50ms bind retry) while hammering.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    hammer_stop.store(true, Ordering::SeqCst);
+    hammer.abort();
+
+    assert_eq!(
+        tls_accepts.load(Ordering::SeqCst),
+        0,
+        "the TLS listener accepted connections although the HTTP bind failed"
+    );
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", tls_port))
+            .await
+            .is_err(),
+        "nothing may listen on the TLS port after a failed pair bind"
+    );
+
+    drop(_holder);
+    handle.stop();
+    handle
+        .shutdown_servers_bounded(Duration::from_secs(3))
+        .await;
+}
+
+#[tokio::test]
+async fn stop_with_held_connection_still_persists_download_cancellation() {
+    let root = task12_root("stop-held");
+    task12_assert_disk_reserve(&root);
+    let http_port = spare_port();
+    let (hub, hub_state) = Task12BlockingHub::new();
+    let builds: Arc<Mutex<Vec<std::path::PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+    let handle = task12_handle(task12_factory(
+        hub,
+        Arc::new(Task12PanicProbe {
+            called: Arc::new(AtomicBool::new(false)),
+        }),
+        1,
+        builds,
+    ));
+    let mut config = test_config(spare_port(), "task12-stopheld-key");
+    test_cookbook_config(&mut config, &root);
+    let job_id = task12_start_blocked_download(
+        &handle,
+        config,
+        "task12-stopheld-key",
+        http_port,
+        &hub_state,
+    )
+    .await;
+
+    // Hold one partial HTTP request open on the Cookbook port: the
+    // graceful listener shutdown cannot finish quickly, and must
+    // not be allowed to eat the budget for download cancellation.
+    use tokio::io::AsyncWriteExt as _;
+    let mut held = tokio::net::TcpStream::connect(("127.0.0.1", http_port))
+        .await
+        .expect("the Cookbook listener accepts the held connection");
+    held.write_all(b"POST /download HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n")
+        .await
+        .expect("the partial head is sent and then held");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let started = std::time::Instant::now();
+    handle.stop();
+    handle
+        .shutdown_servers_bounded(Duration::from_secs(3))
+        .await;
+    let elapsed = started.elapsed();
+    drop(held);
+
+    let row = task12_history_row(&root, &job_id);
+    assert_eq!(
+        row["status"], "cancelled",
+        "the cancellation persisted despite the held connection: {row}"
+    );
+    assert_eq!(
+        hub_state.in_flight.load(Ordering::SeqCst),
+        0,
+        "the blocked download worker is gone"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "bounded shutdown overran grossly: {elapsed:?}"
+    );
+}

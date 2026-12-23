@@ -315,15 +315,31 @@ pub async fn serve_tls_router_with(
     material: &crate::core::cookbook::tls::TlsMaterial,
     limits: TlsServerLimits,
 ) -> Result<Server, Error> {
+    let bound = bind_tls_router(port, material)?;
+    Ok(serve_tls_router_on(bound, app, limits))
+}
+
+/// Both loopback listeners and the TLS acceptor for one TLS endpoint,
+/// bound and configured but not yet serving. Pairing
+/// [`bind_tls_router`] with [`serve_tls_router_on`] lets a caller bind
+/// every endpoint of a pair before exposing any of them.
+pub struct BoundTlsRouter {
+    listeners: Vec<tokio::net::TcpListener>,
+    acceptor: tokio_rustls::TlsAcceptor,
+    port: u16,
+}
+
+/// Binds both loopback addresses on `port` (0 picks one) or neither,
+/// and builds the TLS acceptor, without serving anything yet.
+pub fn bind_tls_router(
+    port: u16,
+    material: &crate::core::cookbook::tls::TlsMaterial,
+) -> Result<BoundTlsRouter, Error> {
     let listeners = crate::net::bind_both(port)?;
     let port = listeners[0].local_addr().map(|a| a.port()).unwrap_or(port);
     let config = tls_server_config(material)
         .map_err(|source| Error::new(listener_host(&listeners[0]), port, source))?;
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-    let permits = Arc::new(tokio::sync::Semaphore::new(limits.max_connections));
-
-    let (stop, _) = watch::channel(());
-    let mut tasks = Vec::with_capacity(listeners.len());
     let mut ready = Vec::with_capacity(listeners.len());
     for listener in listeners {
         let host = listener_host(&listener);
@@ -332,7 +348,26 @@ pub async fn serve_tls_router_with(
                 .map_err(|source| Error::new(host, port, source))?,
         );
     }
-    for listener in ready {
+    Ok(BoundTlsRouter {
+        listeners: ready,
+        acceptor,
+        port,
+    })
+}
+
+/// Serves `app` over TLS on listeners already bound by
+/// [`bind_tls_router`], under `limits`.
+pub fn serve_tls_router_on(bound: BoundTlsRouter, app: Router, limits: TlsServerLimits) -> Server {
+    let BoundTlsRouter {
+        listeners,
+        acceptor,
+        port,
+    } = bound;
+    let permits = Arc::new(tokio::sync::Semaphore::new(limits.max_connections));
+
+    let (stop, _) = watch::channel(());
+    let mut tasks = Vec::with_capacity(listeners.len());
+    for listener in listeners {
         let acceptor = acceptor.clone();
         let app = app.clone();
         let permits = Arc::clone(&permits);
@@ -399,12 +434,12 @@ pub async fn serve_tls_router_with(
             while connections.join_next().await.is_some() {}
         }));
     }
-    Ok(Server {
+    Server {
         port,
         scheme: "https",
         stop,
         tasks,
-    })
+    }
 }
 
 /// The rustls server configuration for `material`: TLS 1.2 and 1.3 only.
@@ -433,14 +468,17 @@ fn tls_server_config(
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
-/// Serves `app` on both loopback addresses on `port` (0 picks one) or
-/// neither, returning the Stage 1 `Server` handle. The gateway shares this
-/// bind so both servers fail the same way when a port is taken.
-pub(crate) async fn serve_router(app: Router, port: u16) -> Result<Server, Error> {
+/// Binds both loopback addresses on `port` (0 picks one) or neither,
+/// without serving anything yet. Pairing this with
+/// [`serve_router_on`] lets a caller bind every endpoint of a pair
+/// before exposing any of them: a failed bind drops the bound
+/// listeners unserved. The gateway shares this bind so both servers
+/// fail the same way when a port is taken.
+pub(crate) fn bind_router_listeners(
+    port: u16,
+) -> Result<(Vec<tokio::net::TcpListener>, u16), Error> {
     let listeners = crate::net::bind_both(port)?;
     let port = listeners[0].local_addr().map(|a| a.port()).unwrap_or(port);
-    let (stop, _) = watch::channel(());
-    let mut tasks = Vec::with_capacity(listeners.len());
     let mut ready = Vec::with_capacity(listeners.len());
     for listener in listeners {
         let host = listener_host(&listener);
@@ -449,7 +487,18 @@ pub(crate) async fn serve_router(app: Router, port: u16) -> Result<Server, Error
                 .map_err(|source| Error::new(host, port, source))?,
         );
     }
-    for listener in ready {
+    Ok((ready, port))
+}
+
+/// Serves `app` on listeners already bound by [`bind_router_listeners`].
+pub(crate) fn serve_router_on(
+    listeners: Vec<tokio::net::TcpListener>,
+    port: u16,
+    app: Router,
+) -> Server {
+    let (stop, _) = watch::channel(());
+    let mut tasks = Vec::with_capacity(listeners.len());
+    for listener in listeners {
         let app = app.clone();
         let mut stopped = stop.subscribe();
         tasks.push(tokio::spawn(async move {
@@ -460,12 +509,19 @@ pub(crate) async fn serve_router(app: Router, port: u16) -> Result<Server, Error
                 .await;
         }));
     }
-    Ok(Server {
+    Server {
         port,
         scheme: "http",
         stop,
         tasks,
-    })
+    }
+}
+
+/// Serves `app` on both loopback addresses on `port` (0 picks one) or
+/// neither, returning the Stage 1 `Server` handle.
+pub(crate) async fn serve_router(app: Router, port: u16) -> Result<Server, Error> {
+    let (listeners, port) = bind_router_listeners(port)?;
+    Ok(serve_router_on(listeners, port, app))
 }
 
 struct State {

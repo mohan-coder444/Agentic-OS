@@ -813,11 +813,14 @@ impl CoreHandle {
         let generation = {
             let mut slots = self.lock_slots();
             slots.generation += 1;
+            // The router-facing generation advances inside the same
+            // slots-lock transition, so a request can never pass the
+            // old router's gate after the slots generation moved on.
+            self.inner
+                .cookbook_generation
+                .store(slots.generation, Ordering::SeqCst);
             slots.generation
         };
-        self.inner
-            .cookbook_generation
-            .store(generation, Ordering::SeqCst);
         self.cancel_init();
         let mut selection = self
             .inner
@@ -983,16 +986,26 @@ impl CoreHandle {
     }
 
     async fn stop_cookbook_bound(&self, bound: CookbookBound) -> bool {
-        let servers_stopped = tokio::time::timeout(ROLLBACK_TIMEOUT, async {
-            bound.http.shutdown().await;
-            bound.tls.shutdown().await;
-        })
-        .await
-        .is_ok();
-        let context_stopped = tokio::time::timeout(ROLLBACK_TIMEOUT, bound.context.shutdown())
-            .await
-            .is_ok_and(|stopped| stopped);
-        servers_stopped && context_stopped
+        // Context shutdown and graceful listener shutdown run
+        // concurrently, each under its own rollback bound: a slow
+        // connection draining must never eat the context's budget
+        // (download cancellation has to persist before teardown),
+        // and the context stops admitting work while the listeners
+        // drain behind the generation gate.
+        let CookbookBound {
+            generation: _,
+            context,
+            http,
+            tls,
+        } = bound;
+        let (servers_stopped, context_stopped) = tokio::join!(
+            tokio::time::timeout(ROLLBACK_TIMEOUT, async move {
+                http.shutdown().await;
+                tls.shutdown().await;
+            }),
+            tokio::time::timeout(ROLLBACK_TIMEOUT, context.shutdown()),
+        );
+        servers_stopped.is_ok() && context_stopped.is_ok_and(|stopped| stopped)
     }
 
     fn publish_cookbook_for(&self, generation: u64, state: CoreState) {
@@ -1127,12 +1140,26 @@ impl CoreHandle {
                         self.inner.cookbook_generation.clone(),
                     );
                     let observation = self.current_observation();
-                    let http_result = crate::server::serve_router(router.clone(), ports.0).await;
-                    let tls_router = super::cookbook::tls::read_only_router(router);
-                    let tls_result =
-                        crate::server::serve_tls_router(tls_router, ports.1, &tls_material).await;
-                    match (http_result, tls_result) {
-                        (Ok(http), Ok(tls)) => {
+                    // Bind BOTH endpoints before serving either: a
+                    // failed pair (8004 held by a stranger while 8006
+                    // is free, or the reverse) must never expose the
+                    // surviving listener, even briefly. Bound-but-
+                    // unserved listeners simply drop.
+                    let http_bind = crate::server::bind_router_listeners(ports.0);
+                    let tls_bind = crate::server::bind_tls_router(ports.1, &tls_material);
+                    match (http_bind, tls_bind) {
+                        (Ok((http_listeners, http_port)), Ok(tls_bound)) => {
+                            let http = crate::server::serve_router_on(
+                                http_listeners,
+                                http_port,
+                                router.clone(),
+                            );
+                            let tls_router = super::cookbook::tls::read_only_router(router);
+                            let tls = crate::server::serve_tls_router_on(
+                                tls_bound,
+                                tls_router,
+                                crate::server::TlsServerLimits::default(),
+                            );
                             if self.generation() == generation
                                 && !self.inner.stop.load(Ordering::SeqCst)
                             {
@@ -1176,12 +1203,8 @@ impl CoreHandle {
                                 } else {
                                     CoreState::Failed
                                 };
-                            if let Ok(http) = http {
-                                shutdown_bounded(http).await;
-                            }
-                            if let Ok(tls) = tls {
-                                shutdown_bounded(tls).await;
-                            }
+                            // Any successfully bound listeners drop
+                            // unserved at the end of this arm.
                             pending = Some((generation, context, tls_material));
                             self.publish_cookbook_observation(generation, state, observation);
                             attempted_generation = None;
@@ -1227,12 +1250,23 @@ impl CoreHandle {
             // result can then never grant legacy forwarding afterwards
             // (a fresh cycle re-checks).
             let obs = self.current_observation();
-            let auth_res =
-                crate::server::serve_router(self.inner.auth_outer.clone(), auth_port).await;
-            let chat_res =
-                crate::server::serve_router(self.inner.chat_outer.clone(), chat_port).await;
-            match (auth_res, chat_res) {
-                (Ok(auth_server), Ok(chat_server)) => {
+            // Bind both ports before serving either (the same rule
+            // as the Cookbook pair): a half-bound pair never serves,
+            // and bound-but-unserved listeners simply drop.
+            let auth_bind = crate::server::bind_router_listeners(auth_port);
+            let chat_bind = crate::server::bind_router_listeners(chat_port);
+            match (auth_bind, chat_bind) {
+                (Ok((auth_listeners, auth_bound_port)), Ok((chat_listeners, chat_bound_port))) => {
+                    let auth_server = crate::server::serve_router_on(
+                        auth_listeners,
+                        auth_bound_port,
+                        self.inner.auth_outer.clone(),
+                    );
+                    let chat_server = crate::server::serve_router_on(
+                        chat_listeners,
+                        chat_bound_port,
+                        self.inner.chat_outer.clone(),
+                    );
                     // Publication lock: recheck stop while holding the
                     // servers slot. A bind that loses this race is
                     // disposed of bounded and never stored, so a late
@@ -1257,11 +1291,12 @@ impl CoreHandle {
                     self.publish_auth_chat(CoreState::Listening, CoreState::Listening, obs);
                     return;
                 }
-                (auth_res, chat_res) => {
-                    // Record both ports from this cycle's attempts
-                    // (docker refinement only for a busy port), roll
-                    // back any bound listener bounded, then publish.
-                    let auth_state = match &auth_res {
+                (auth_bind, chat_bind) => {
+                    // Record both ports from this cycle's bind
+                    // attempts (docker refinement only for a busy
+                    // port), then publish. Nothing was served, so
+                    // there is no rollback.
+                    let auth_state = match &auth_bind {
                         Ok(_) => CoreState::Starting,
                         Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
                             let by_docker =
@@ -1270,7 +1305,7 @@ impl CoreHandle {
                         }
                         Err(_) => CoreState::Failed,
                     };
-                    let chat_state = match &chat_res {
+                    let chat_state = match &chat_bind {
                         Ok(_) => CoreState::Starting,
                         Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
                             let by_docker =
@@ -1279,12 +1314,6 @@ impl CoreHandle {
                         }
                         Err(_) => CoreState::Failed,
                     };
-                    if let Ok(server) = auth_res {
-                        shutdown_bounded(server).await;
-                    }
-                    if let Ok(server) = chat_res {
-                        shutdown_bounded(server).await;
-                    }
                     self.publish_auth_chat(auth_state, chat_state, obs);
                 }
             }
@@ -1296,6 +1325,13 @@ impl CoreHandle {
 
     /// Takes the bound servers (if any) down, bounded: a dying
     /// connection must not keep the process alive past exit.
+    ///
+    /// The Cookbook worker and the auth/chat graceful shutdowns run
+    /// against the SAME overall deadline concurrently, from the same
+    /// start instant. The worker stops its Cookbook context first
+    /// (downloads cancelled and persisted) — a slow auth/chat drain
+    /// can no longer consume the budget and get the worker aborted
+    /// before that cleanup runs.
     pub async fn shutdown_servers_bounded(&self, bound: Duration) {
         let deadline = tokio::time::Instant::now() + bound;
         let servers = self
@@ -1304,13 +1340,12 @@ impl CoreHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if let Some(servers) = servers {
-            let _ = tokio::time::timeout_at(deadline, async move {
+        let servers_task = servers.map(|servers| {
+            tokio::spawn(async move {
                 servers.auth.shutdown().await;
                 servers.chat.shutdown().await;
             })
-            .await;
-        }
+        });
         let worker = self
             .inner
             .cookbook_worker
@@ -1326,6 +1361,9 @@ impl CoreHandle {
                 // not be able to publish a replacement listener later.
                 worker.abort();
             }
+        }
+        if let Some(task) = servers_task {
+            let _ = tokio::time::timeout_at(deadline, task).await;
         }
     }
 }

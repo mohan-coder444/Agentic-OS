@@ -2068,15 +2068,18 @@ async fn ollama_wire_delete_sends_the_api_delete_for_the_tag() {
 }
 
 #[tokio::test]
-async fn ollama_wire_preserves_colon_digest_and_reads_show_parameters() {
+async fn ollama_wire_preserves_colon_digest_and_reads_atomic_show_evidence() {
     let (port, task) = serve_once_capturing(ok_reply(
         r#"{"modelfile":"FROM /models/blobs/sha256-abcdef\n","parameters":"temperature 0.6\nnum_ctx 4096\n"}"#,
     ))
     .await;
     let client = HttpOllama::loopback(port);
     assert_eq!(
-        client.show_parameters("cb-model-q4-0").await,
-        Ok("temperature 0.6\nnum_ctx 4096\n".into())
+        client.show_evidence("cb-model-q4-0").await,
+        Ok((
+            "FROM /models/blobs/sha256-abcdef\n".into(),
+            "temperature 0.6\nnum_ctx 4096\n".into()
+        ))
     );
     let request = task.await.expect("server task");
     let text = String::from_utf8_lossy(&request);

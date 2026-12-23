@@ -3,7 +3,7 @@
 // network, no Docker: the fake records blobs, creates and modelfiles the way
 // the host would, so collision/reuse decisions are pinned deterministically.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -72,11 +72,14 @@ struct FakeState {
     // Bare model name (no `:latest`) → modelfile text.
     modelfiles: HashMap<String, String>,
     parameters: HashMap<String, String>,
+    show_responses: VecDeque<(String, String)>,
+    show_calls: usize,
     created: Vec<CreateCall>,
     push_calls: usize,
     create_calls: usize,
     fail_push: bool,
     appear_on_push: Option<(String, String)>,
+    sibling_on_push: bool,
     create_mode: CreateMode,
 }
 
@@ -138,11 +141,14 @@ impl FakeOllama {
                 blobs: HashSet::new(),
                 modelfiles: HashMap::new(),
                 parameters: HashMap::new(),
+                show_responses: VecDeque::new(),
+                show_calls: 0,
                 created: Vec::new(),
                 push_calls: 0,
                 create_calls: 0,
                 fail_push: false,
                 appear_on_push: None,
+                sibling_on_push: false,
                 create_mode: CreateMode::Ok,
             }),
             parked: AtomicBool::new(false),
@@ -167,8 +173,32 @@ impl FakeOllama {
         }
     }
 
+    fn set_show_responses(&self, responses: Vec<(String, String)>) {
+        let mut state = self.state.lock().unwrap();
+        state.show_responses = responses.into();
+        state.show_calls = 0;
+    }
+
+    fn show_calls(&self) -> usize {
+        self.state.lock().unwrap().show_calls
+    }
+
     fn set_appear_on_push(&self, name: &str, digest: &str) {
         self.state.lock().unwrap().appear_on_push = Some((name.to_string(), digest.to_string()));
+    }
+
+    fn set_appear_on_push_with_sibling(&self, name: &str, digest: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.appear_on_push = Some((name.to_string(), digest.to_string()));
+        state.sibling_on_push = true;
+    }
+
+    fn add_tag(&self, name: &str) {
+        self.state.lock().unwrap().tags.push(OllamaModel {
+            name: name.to_string(),
+            size: 1,
+            digest: None,
+        });
     }
 
     fn set_create_mode(&self, mode: CreateMode) {
@@ -348,9 +378,21 @@ impl OllamaApi for FakeOllama {
                                     bare(&name),
                                     format!("FROM /models/blobs/{}\n", digest.replace(':', "-")),
                                 );
-                                state
-                                    .parameters
-                                    .insert(bare(&name), "temperature 0.6".into());
+                                state.parameters.insert(
+                                    bare(&name),
+                                    test_defaults()
+                                        .iter()
+                                        .map(|(key, value)| format!("{key} {value}"))
+                                        .collect::<Vec<_>>()
+                                        .join("\n"),
+                                );
+                                if std::mem::take(&mut state.sibling_on_push) {
+                                    state.tags.push(OllamaModel {
+                                        name: format!("{}:7b", bare(&name)),
+                                        size: 1,
+                                        digest: None,
+                                    });
+                                }
                             }
                             Ok(())
                         }
@@ -427,30 +469,24 @@ impl OllamaApi for FakeOllama {
         })
     }
 
-    fn show_modelfile(&self, name: &str) -> BoxFut<'_, Result<String, OllamaError>> {
-        let state = self.state.lock().unwrap();
+    fn show_evidence(&self, name: &str) -> BoxFut<'_, Result<(String, String), OllamaError>> {
+        let mut state = self.state.lock().unwrap();
+        state.show_calls += 1;
         if !state.reachable {
             return Box::pin(async { Err(OllamaError::Unreachable) });
         }
-        match state.modelfiles.get(&bare(name)) {
-            Some(text) => {
-                let text = text.clone();
-                Box::pin(async move { Ok(text) })
-            }
-            None => Box::pin(async { Err(OllamaError::Status(404)) }),
-        }
-    }
-
-    fn show_parameters(&self, name: &str) -> BoxFut<'_, Result<String, OllamaError>> {
-        let state = self.state.lock().unwrap();
-        if !state.reachable {
-            return Box::pin(async { Err(OllamaError::Unreachable) });
-        }
-        match state.parameters.get(&bare(name)) {
-            Some(text) => {
-                let text = text.clone();
-                Box::pin(async move { Ok(text) })
-            }
+        let evidence = if let Some(evidence) = state.show_responses.pop_front() {
+            Some(evidence)
+        } else {
+            state.modelfiles.get(&bare(name)).and_then(|modelfile| {
+                state
+                    .parameters
+                    .get(&bare(name))
+                    .map(|parameters| (modelfile.clone(), parameters.clone()))
+            })
+        };
+        match evidence {
+            Some(evidence) => Box::pin(async move { Ok(evidence) }),
             None => Box::pin(async { Err(OllamaError::Invalid) }),
         }
     }
@@ -1035,6 +1071,263 @@ async fn late_sibling_appearance_after_upload_is_not_retargeted() {
         )
         .await;
     assert_eq!(result, Err(RegisterError::Collision));
+    assert_eq!(h.fake.create_calls(), 0);
+}
+
+#[tokio::test]
+async fn matching_latest_with_initial_sibling_is_not_adopted() {
+    let h = Harness::new("initial-latest-with-sibling");
+    let content = b"matching latest with sibling";
+    let file = h.write_file("org/model", "model-q4_0.gguf", content);
+    h.fake.seed_model("cb-model-q4-0", content);
+    h.fake.add_tag("cb-model-q4-0:7b");
+    h.seed_registry(json!({
+        "cb-model-q4-0": {
+            "repo_id": "org/model",
+            "gguf": "model-q4_0.gguf",
+            "blob_digest": "sha256:older",
+            "config": {"options": {"temperature": 0.6}}
+        }
+    }))
+    .await;
+    h.store
+        .set_active(Some("cb-model-q4-0:latest"))
+        .await
+        .expect("set active");
+    let before = h.registry().await;
+
+    let result = h
+        .registrar
+        .register(
+            "org/model",
+            &file,
+            RegisterMode::Auto,
+            &job_handle("org/model"),
+        )
+        .await;
+
+    assert_eq!(result, Err(RegisterError::Collision));
+    assert_eq!(h.fake.create_calls(), 0);
+    assert_eq!(h.registry().await, before);
+    assert_eq!(
+        h.store.active().await.as_deref(),
+        Some("cb-model-q4-0:latest")
+    );
+}
+
+#[tokio::test]
+async fn matching_late_latest_with_sibling_is_not_adopted() {
+    let h = Harness::new("late-latest-with-sibling");
+    let content = b"matching late latest with sibling";
+    let file = h.write_file("org/model", "model-q4_0.gguf", content);
+    h.fake
+        .set_appear_on_push_with_sibling("cb-model-q4-0", &blob_digest(content));
+
+    let result = h
+        .registrar
+        .register(
+            "org/model",
+            &file,
+            RegisterMode::Auto,
+            &job_handle("org/model"),
+        )
+        .await;
+
+    assert_eq!(result, Err(RegisterError::Collision));
+    assert_eq!(h.fake.create_calls(), 0);
+    assert!(h.registry().await.is_empty());
+}
+
+#[tokio::test]
+async fn explicit_suffix_with_matching_latest_and_sibling_is_refused() {
+    let q = ImportedQwen::new("suffix-latest-with-sibling").await;
+    let suffixed = suffixed_name(&q.base, &blob_digest(&q.fresh));
+    q.harness.fake.seed_model_with_parameters(
+        &suffixed,
+        &q.fresh,
+        &Map::from_iter([("temperature".into(), json!(0.2))]),
+    );
+    q.harness.fake.add_tag(&format!("{suffixed}:8b"));
+    let before = q.harness.registry().await;
+
+    let result = q
+        .harness
+        .registrar
+        .register(
+            q.repo_id(),
+            &q.file,
+            RegisterMode::Explicit,
+            &job_handle(q.repo_id()),
+        )
+        .await;
+
+    assert_eq!(result, Err(RegisterError::Collision));
+    assert_eq!(q.harness.fake.create_calls(), 0);
+    assert_eq!(q.harness.registry().await, before);
+    q.assert_original_preserved().await;
+}
+
+#[tokio::test]
+async fn integral_live_float_options_match_without_accepting_changed_values() {
+    let h = Harness::new("integral-float-option");
+    let content = b"integral float option evidence";
+    let file = h.write_file("org/model", "model-q4_0.gguf", content);
+    h.fake.seed_model("cb-model-q4-0", content);
+    let parameters_text = |presence_penalty: &str| {
+        test_defaults()
+            .iter()
+            .map(|(key, value)| {
+                if key == "presence_penalty" {
+                    format!("{key} {presence_penalty}")
+                } else {
+                    format!("{key} {value}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    h.fake
+        .set_parameters_text("cb-model-q4-0", Some(&parameters_text("0")));
+    h.seed_registry(json!({
+        "cb-model-q4-0": {
+            "repo_id": "org/model",
+            "gguf": "model-q4_0.gguf",
+            "local_sha256": blob_digest(content),
+            "config": {"options": {"temperature": 0.6}}
+        }
+    }))
+    .await;
+
+    let result = h
+        .registrar
+        .register(
+            "org/model",
+            &file,
+            RegisterMode::Auto,
+            &job_handle("org/model"),
+        )
+        .await;
+
+    assert_eq!(result, Ok("cb-model-q4-0".into()));
+    assert_eq!(h.fake.create_calls(), 0);
+
+    h.fake
+        .set_parameters_text("cb-model-q4-0", Some(&parameters_text("0.1")));
+    let changed = h
+        .registrar
+        .register(
+            "org/model",
+            &file,
+            RegisterMode::Auto,
+            &job_handle("org/model"),
+        )
+        .await;
+    assert_eq!(changed, Err(RegisterError::Collision));
+    assert_eq!(h.fake.create_calls(), 0);
+}
+
+#[tokio::test]
+async fn duplicate_live_parameter_is_uncertain_evidence() {
+    let h = Harness::new("duplicate-live-parameter");
+    let content = b"duplicate parameter evidence";
+    let file = h.write_file("org/model", "model-q4_0.gguf", content);
+    h.fake.seed_model("cb-model-q4-0", content);
+    let mut parameters_text = test_defaults()
+        .iter()
+        .map(|(key, value)| format!("{key} {value}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    parameters_text.push_str("\ntemperature 0.6");
+    h.fake
+        .set_parameters_text("cb-model-q4-0", Some(&parameters_text));
+
+    let result = h
+        .registrar
+        .register(
+            "org/model",
+            &file,
+            RegisterMode::Auto,
+            &job_handle("org/model"),
+        )
+        .await;
+
+    assert_eq!(result, Err(RegisterError::Collision));
+    assert_eq!(h.fake.create_calls(), 0);
+}
+
+#[tokio::test]
+async fn unparseable_live_parameter_is_uncertain_evidence() {
+    let h = Harness::new("unparseable-live-parameter");
+    let content = b"unparseable parameter evidence";
+    let file = h.write_file("org/model", "model-q4_0.gguf", content);
+    h.fake.seed_model("cb-model-q4-0", content);
+    let parameters_text = test_defaults()
+        .iter()
+        .map(|(key, value)| {
+            if key == "temperature" {
+                format!("{key} warm")
+            } else {
+                format!("{key} {value}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    h.fake
+        .set_parameters_text("cb-model-q4-0", Some(&parameters_text));
+    h.seed_registry(json!({
+        "cb-model-q4-0": {
+            "repo_id": "org/model",
+            "gguf": "model-q4_0.gguf",
+            "local_sha256": blob_digest(content),
+            "config": {"options": {"temperature": "warm"}}
+        }
+    }))
+    .await;
+
+    let result = h
+        .registrar
+        .register(
+            "org/model",
+            &file,
+            RegisterMode::Auto,
+            &job_handle("org/model"),
+        )
+        .await;
+
+    assert_eq!(result, Err(RegisterError::Collision));
+    assert_eq!(h.fake.create_calls(), 0);
+}
+
+#[tokio::test]
+async fn adoption_never_combines_weights_and_options_from_two_show_responses() {
+    let h = Harness::new("changing-show-response");
+    let content = b"show evidence must be atomic";
+    let file = h.write_file("org/model", "model-q4_0.gguf", content);
+    h.fake.seed_model("cb-model-q4-0", content);
+    let matching_modelfile = modelfile_for(&blob_digest(content), &test_defaults());
+    let different_modelfile = modelfile_for("sha256:different", &test_defaults());
+    let matching_parameters = test_defaults()
+        .iter()
+        .map(|(key, value)| format!("{key} {value}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    h.fake.set_show_responses(vec![
+        (matching_modelfile, "temperature 0.1".into()),
+        (different_modelfile, matching_parameters),
+    ]);
+
+    let result = h
+        .registrar
+        .register(
+            "org/model",
+            &file,
+            RegisterMode::Auto,
+            &job_handle("org/model"),
+        )
+        .await;
+
+    assert_eq!(result, Err(RegisterError::Collision));
+    assert_eq!(h.fake.show_calls(), 1);
     assert_eq!(h.fake.create_calls(), 0);
 }
 

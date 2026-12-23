@@ -137,14 +137,9 @@ pub trait OllamaApi: Send + Sync {
         let _ = (name, files, parameters);
         Box::pin(async { Err(OllamaError::Unreachable) })
     }
-    /// `POST /api/show`: the model's modelfile text, whose `FROM` line is the
-    /// only proof of which weights a live tag actually holds.
-    fn show_modelfile(&self, name: &str) -> BoxFut<'_, Result<String, OllamaError>> {
-        let _ = name;
-        Box::pin(async { Err(OllamaError::Status(404)) })
-    }
-    /// The effective `parameters` table returned by `POST /api/show`.
-    fn show_parameters(&self, name: &str) -> BoxFut<'_, Result<String, OllamaError>> {
+    /// One `POST /api/show` response: both fields jointly prove live model
+    /// weights and effective options, so separate requests must not be joined.
+    fn show_evidence(&self, name: &str) -> BoxFut<'_, Result<(String, String), OllamaError>> {
         let _ = name;
         Box::pin(async { Err(OllamaError::Invalid) })
     }
@@ -486,10 +481,6 @@ impl HttpOllama {
         }
     }
 
-    async fn show_modelfile_text(&self, name: &str) -> Result<String, OllamaError> {
-        Ok(self.show_model(name).await?.0)
-    }
-
     async fn show_model(&self, name: &str) -> Result<(String, String), OllamaError> {
         let client: WriteClient = Client::builder(TokioExecutor::new()).build(HttpConnector::new());
         let payload =
@@ -641,18 +632,9 @@ impl OllamaApi for HttpOllama {
         Box::pin(async move { self.create_model(&name, &files, &parameters).await })
     }
 
-    fn show_modelfile(&self, name: &str) -> BoxFut<'_, Result<String, OllamaError>> {
+    fn show_evidence(&self, name: &str) -> BoxFut<'_, Result<(String, String), OllamaError>> {
         let name = name.to_string();
-        Box::pin(async move { self.show_modelfile_text(&name).await })
-    }
-
-    fn show_parameters(&self, name: &str) -> BoxFut<'_, Result<String, OllamaError>> {
-        let name = name.to_string();
-        Box::pin(async move {
-            self.show_model(&name)
-                .await
-                .map(|(_, parameters)| parameters)
-        })
+        Box::pin(async move { self.show_model(&name).await })
     }
 }
 

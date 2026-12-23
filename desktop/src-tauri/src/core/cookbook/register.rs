@@ -262,17 +262,19 @@ impl Registrar {
             .cloned();
         let stored_config = entry_config.clone().or_else(|| preserved.clone());
 
+        if sibling {
+            // A sibling makes short-name evidence ambiguous even when
+            // `:latest` appears to match. Never write the short key.
+            return Ok(Attempt::Collision(entry_config));
+        }
         if exact_live {
             // Both source weights and effective options are positive evidence.
-            let proven = match (
-                self.ollama.show_modelfile(name).await,
-                self.ollama.show_parameters(name).await,
-            ) {
-                (Ok(text), Ok(parameters)) => {
+            let proven = match self.ollama.show_evidence(name).await {
+                Ok((text, parameters)) => {
                     from_digest(&text).as_deref() == Some(digest)
                         && live_options_match(&parameters, stored_config.as_ref())
                 }
-                _ => false,
+                Err(_) => false,
             };
             if !proven {
                 return Ok(Attempt::Collision(entry_config));
@@ -289,11 +291,6 @@ impl Registrar {
                 self.write_entry(name, facts, true, None).await?;
             }
             return Ok(Attempt::Registered(name.to_string()));
-        }
-        if sibling {
-            // The short name currently resolves to a sibling tag; adding
-            // `:latest` would retarget it. Collision, never a create.
-            return Ok(Attempt::Collision(entry_config));
         }
         if let Some(local) = entry
             .as_ref()
@@ -356,19 +353,16 @@ impl Registrar {
         let late_sibling = late_tags
             .iter()
             .any(|tag| tag.name != latest && tag_base(&tag.name) == name);
-        if late_sibling && !late_latest {
+        if late_sibling {
             return Ok(Attempt::Collision(entry_config));
         }
         if late_latest {
-            let proven = match (
-                self.ollama.show_modelfile(name).await,
-                self.ollama.show_parameters(name).await,
-            ) {
-                (Ok(text), Ok(parameters)) => {
+            let proven = match self.ollama.show_evidence(name).await {
+                Ok((text, parameters)) => {
                     from_digest(&text).as_deref() == Some(digest)
                         && live_options_match(&parameters, stored_config.as_ref())
                 }
-                _ => false,
+                Err(_) => false,
             };
             if !proven {
                 return Ok(Attempt::Collision(entry_config));
@@ -508,22 +502,33 @@ fn live_options_match(text: &str, stored_config: Option<&Value>) -> bool {
         if key.is_empty() || value.is_empty() || live.contains_key(key) {
             return false;
         }
-        let parsed = serde_json::from_str(value).unwrap_or_else(|_| {
-            if let Ok(number) = value.parse::<i64>() {
-                json!(number)
-            } else if let Ok(number) = value.parse::<f64>() {
-                json!(number)
-            } else {
-                Value::String(value.trim_matches('"').to_string())
-            }
-        });
+        let Ok(parsed) = serde_json::from_str(value) else {
+            return false;
+        };
         live.insert(key.to_string(), parsed);
     }
     let intended = merged_parameters(stored_config);
     live.len() == intended.len()
-        && intended
-            .iter()
-            .all(|(key, value)| live.get(key).is_some_and(|found| found == value))
+        && intended.iter().all(|(key, value)| {
+            live.get(key)
+                .is_some_and(|found| values_equivalent(found, value))
+        })
+}
+
+fn values_equivalent(left: &Value, right: &Value) -> bool {
+    if left == right {
+        return true;
+    }
+    match (left.as_number(), right.as_number()) {
+        (Some(left), Some(right)) => match (left.as_f64(), right.as_f64()) {
+            (Some(left), Some(right)) => {
+                const MAX_EXACT_INTEGER: f64 = 9_007_199_254_740_992.0;
+                left == right && left.abs() <= MAX_EXACT_INTEGER && right.abs() <= MAX_EXACT_INTEGER
+            }
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// The name before its `:tag` — the base a short name resolves against.

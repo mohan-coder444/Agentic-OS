@@ -254,27 +254,29 @@ test("delete removes a model from the tag list and the loaded list", async (t) =
 
 // ── Blob upload, /api/create and /api/show (Task 11 registration) ──────────
 
-test("blob HEAD is 404 until POST stores it, then 200", async (t) => {
+test("canonical colon blob digest is normalized once for upload and HEAD", async (t) => {
   const own = await startStub(t);
-  const digest = "sha256-aaaa1111";
+  const digest = "sha256:aaaa1111";
   const beforeHead = await send(own, "HEAD", `/api/blobs/${digest}`);
   assert.equal(beforeHead.status, 404);
   const posted = await fetch(own.url + `/api/blobs/${digest}`, { method: "POST", body: "gguf-bytes" });
   assert.equal(posted.status, 200);
   const afterHead = await send(own, "HEAD", `/api/blobs/${digest}`);
   assert.equal(afterHead.status, 200);
+  assert.equal((await send(own, "HEAD", "/api/blobs/sha256-aaaa1111")).status, 200);
 });
 
-test("create records the files map, tags :latest, ends on success, and show reports FROM the blob", async (t) => {
+test("canonical blob create round-trips through show with faithful parameter evidence", async (t) => {
   const own = await startStub(t);
   const hex = "bbbb2222cccc3333";
+  const digest = `sha256:${hex}`;
   const res = await fetch(own.url + "/api/create", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
       model: "cb-model-q4-0",
-      files: { "model.gguf": `sha256-${hex}` },
-      parameters: { temperature: 0.6 },
+      files: { "model.gguf": digest },
+      parameters: { temperature: 0.6, num_ctx: 4096 },
     }),
   });
   assert.equal(res.status, 200);
@@ -282,14 +284,16 @@ test("create records the files map, tags :latest, ends on success, and show repo
   assert.equal(lines.at(-1).status, "success");
   assert.deepEqual(await tags(own), ["qwen2.5-coder:3b", "nomic-embed-text:latest", "cb-model-q4-0:latest"]);
   assert.deepEqual(own.createdModels(), [
-    { name: "cb-model-q4-0:latest", files: { "model.gguf": `sha256-${hex}` }, parameters: { temperature: 0.6 } },
+    { name: "cb-model-q4-0:latest", files: { "model.gguf": digest }, parameters: { temperature: 0.6, num_ctx: 4096 } },
   ]);
   // The blob the create named is now held.
+  assert.equal((await send(own, "HEAD", `/api/blobs/${digest}`)).status, 200);
   assert.equal((await send(own, "HEAD", `/api/blobs/sha256-${hex}`)).status, 200);
 
   const shown = await send(own, "POST", "/api/show", { model: "cb-model-q4-0:latest" });
   assert.equal(shown.status, 200);
   assert.match(shown.body.modelfile, new RegExp(`FROM /models/blobs/sha256-${hex}`));
+  assert.equal(shown.body.parameters, "temperature 0.6\nnum_ctx 4096\n");
   // A bare name resolves to the same created model.
   const shownBare = await send(own, "POST", "/api/show", { model: "cb-model-q4-0" });
   assert.equal(shownBare.status, 200);

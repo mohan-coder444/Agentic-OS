@@ -54,12 +54,20 @@ function loadedAfter(loaded, model, keepAlive) {
   return loaded.includes(model) ? loaded : [...loaded, model];
 }
 
-// A blob digest arrives as `sha256-<hex>` (the registrar's form) or a bare
-// hex; the canonical key is the full `sha256-<hex>` either way.
+// Wire digests use Ollama's `sha256:<hex>` form; the stub stores the blob
+// under one `sha256-<hex>` key. Keep accepting the registrar's and bare forms.
 function blobDigest(path) {
   const tail = path.slice("/api/blobs/".length);
   if (!tail || tail.includes("/")) return null;
+  if (tail.startsWith("sha256:")) return `sha256-${tail.slice("sha256:".length)}`;
   return tail.startsWith("sha256-") ? tail : `sha256-${tail}`;
+}
+
+function parameterText(parameters) {
+  const lines = Object.entries(parameters).flatMap(([key, value]) =>
+    (Array.isArray(value) ? value : [value]).map((item) => `${key} ${JSON.stringify(item)}`),
+  );
+  return lines.length ? `${lines.join("\n")}\n` : "";
 }
 
 // A model created without a tag lands on `:latest`, like Ollama.
@@ -155,7 +163,9 @@ async function handle(req, res, state) {
     state.created.set(tag, { files, parameters: body.parameters ?? {} });
     if (!state.models.includes(tag)) state.models.push(tag);
     for (const digest of Object.values(files)) {
-      state.blobs.add(digest.startsWith("sha256-") ? digest : `sha256-${digest}`);
+      if (typeof digest === "string") {
+        state.blobs.add(blobDigest(`/api/blobs/${digest}`));
+      }
     }
     // Ollama streams progress lines and ends on a `success` status; the Rust
     // client counts the create done only when it sees that line.
@@ -169,10 +179,12 @@ async function handle(req, res, state) {
       ?? state.created.get(fullTag(requested));
     if (!entry) return send(res, 404, { error: "model not found" });
     const first = Object.values(entry.files)[0] ?? "";
-    const hex = first.startsWith("sha256-") ? first.slice("sha256-".length) : first;
+    const normalized = typeof first === "string" ? blobDigest(`/api/blobs/${first}`) : null;
+    if (!normalized) return send(res, 404, { error: "model blob not found" });
+    const hex = normalized.slice("sha256-".length);
     return send(res, 200, {
       modelfile: `# stub modelfile\nFROM /models/blobs/sha256-${hex}\n`,
-      parameters: entry.parameters,
+      parameters: parameterText(entry.parameters),
     });
   }
   if (req.method === "POST" && path === "/api/embed") {

@@ -12,6 +12,8 @@
 use std::fmt;
 use std::path::Path;
 
+use super::cookbook::paths::CookbookPaths;
+use super::cookbook::tls::{self, TlsMaterial};
 use super::standalone::resolve_project_id;
 use crate::gateway::config::{RedisTarget, Secret, read_env_file, required};
 
@@ -28,6 +30,19 @@ pub struct CoreConfig {
     pub redis: RedisTarget,
     pub service_key: Secret,
     pub project_id: String,
+    /// Per-selected-folder Cookbook paths and certificate.
+    pub cookbook: Option<CookbookRuntimeConfig>,
+    /// Optional Hugging Face token for the selected Cookbook folder.
+    pub hf_token: Option<Secret>,
+}
+
+/// The filesystem and secret inputs the lifecycle needs to construct the
+/// selected folder's Cookbook runtime. `TlsMaterial` redacts its private key
+/// in Debug, and `Secret` redacts the token.
+#[derive(Clone, Debug)]
+pub struct CookbookRuntimeConfig {
+    pub paths: CookbookPaths,
+    pub tls: TlsMaterial,
 }
 
 impl fmt::Debug for CoreConfig {
@@ -38,6 +53,8 @@ impl fmt::Debug for CoreConfig {
             .field("redis", &self.redis)
             .field("service_key", &self.service_key)
             .field("project_id", &self.project_id)
+            .field("cookbook", &self.cookbook)
+            .field("hf_token", &self.hf_token)
             .finish()
     }
 }
@@ -72,12 +89,30 @@ fn map(error: crate::gateway::ConfigError) -> ConfigError {
 /// Loads the core configuration from `project_folder`. A missing or
 /// empty required variable is an error naming its file and variable.
 pub fn load(project_folder: &Path) -> Result<CoreConfig, ConfigError> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| ConfigError::new("LOCALAPPDATA is not available for Cookbook state."))?;
+    load_with_local_app_data(project_folder, &local_app_data)
+}
+
+/// Loads core configuration and prepares the selected folder's isolated
+/// Cookbook state and TLS material. The app calls `load`, which reads
+/// `LOCALAPPDATA` once; this explicit form keeps tests out of the real profile.
+pub fn load_with_local_app_data(
+    project_folder: &Path,
+    local_app_data: &Path,
+) -> Result<CoreConfig, ConfigError> {
     let root_env = project_folder.join(".env");
     let gateway_env = project_folder.join("backend").join("gateway").join(".env");
     let auth_env = project_folder
         .join("backend")
         .join("services")
         .join("auth")
+        .join(".env");
+    let cookbook_env = project_folder
+        .join("backend")
+        .join("services")
+        .join("cookbook")
         .join(".env");
 
     let gateway_values = read_env_file(&gateway_env).map_err(map)?;
@@ -94,10 +129,26 @@ pub fn load(project_folder: &Path) -> Result<CoreConfig, ConfigError> {
         .filter(|value| !value.is_empty())
         .map(|value| Secret::new(value.clone()));
 
+    // Validate the optional Cookbook env before creating per-folder state.
+    // A missing file is supported; a present but unreadable file fails closed.
+    let cookbook_values = match read_env_file(&cookbook_env) {
+        Ok(values) => values,
+        Err(_error) if !cookbook_env.exists() => Default::default(),
+        Err(error) => return Err(map(error)),
+    };
     // No flag and no process environment in the desktop app: the auth
     // env file, then the service-account file's `project_id` only.
     let project_id = resolve_project_id(None, None, &root_env)
         .map_err(|error| ConfigError::new(error.to_string()))?;
+    let paths = CookbookPaths::for_project(local_app_data, project_folder)
+        .map_err(|_| ConfigError::new("Could not prepare the selected folder's Cookbook state."))?;
+    let tls = tls::ensure_material(&paths.tls_dir()).map_err(|_| {
+        ConfigError::new("Could not prepare the selected folder's Cookbook TLS material.")
+    })?;
+    let hf_token = cookbook_values
+        .get("HF_TOKEN")
+        .filter(|value| !value.is_empty())
+        .map(|value| Secret::new(value.clone()));
 
     Ok(CoreConfig {
         mongo_uri: Secret::new(mongo_uri),
@@ -109,5 +160,7 @@ pub fn load(project_folder: &Path) -> Result<CoreConfig, ConfigError> {
         },
         service_key: Secret::new(service_key),
         project_id,
+        cookbook: Some(CookbookRuntimeConfig { paths, tls }),
+        hf_token,
     })
 }

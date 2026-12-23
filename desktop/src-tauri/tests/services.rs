@@ -27,6 +27,21 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
+fn test_configs() -> DesktopConfigs {
+    test_configs_with_ttl(Duration::from_secs(5))
+}
+
+fn test_configs_with_ttl(ttl: Duration) -> DesktopConfigs {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    DesktopConfigs::with_ttl(ttl)
+        .cookbook_local_app_data(temp_dir(&format!("configs-profile-{id}")))
+}
+
+fn load_test_core_config(folder: &Path) -> nexus_desktop::core::config::CoreConfig {
+    let local_app_data = folder.join(".test-local-app-data");
+    nexus_desktop::core::config::load_with_local_app_data(folder, &local_app_data).unwrap()
+}
 // The fake docker, built by cargo as an example of this package.
 // `cargo test` builds the examples into <target>/<profile>/examples.
 fn fake_docker() -> PathBuf {
@@ -59,6 +74,7 @@ fn fake_with_env(name: &str, behavior: &str, timeout: Duration, extra: &[(&str, 
     let dir = temp_dir(&format!("fake-{name}"));
     let log = dir.join("calls.log");
     let mut compose = Compose::with_binary(fake_docker(), timeout)
+        .cookbook_local_app_data(dir.join("local-app-data"))
         .env("NEXUS_FAKE_DOCKER", behavior)
         .env("NEXUS_FAKE_DOCKER_LOG", &log);
     for (key, value) in extra {
@@ -121,7 +137,7 @@ async fn no_folder_never_spawns() {
     let f = fake("none", "ok", LONG);
     let gateway = Gateway::new();
     let core = CoreHandle::new();
-    let configs = DesktopConfigs::new();
+    let configs = test_configs();
     let start = start_services(
         &f.compose,
         None,
@@ -151,7 +167,7 @@ async fn a_missing_folder_is_not_a_missing_binary() {
     let f = fake("gone", "ok", LONG);
     let gateway = Gateway::new();
     let core = CoreHandle::new();
-    let configs = DesktopConfigs::new();
+    let configs = test_configs();
     let gone = temp_dir("gone").join("moved away");
     for outcome in [
         start_services(
@@ -194,11 +210,14 @@ async fn a_missing_folder_is_not_a_missing_binary() {
 
 #[tokio::test]
 async fn a_missing_binary_is_reported() {
-    let compose = Compose::with_binary(temp_dir("nobin").join("docker.exe"), LONG);
+    let compose = Compose::with_binary(temp_dir("nobin").join("docker.exe"), LONG)
+        .cookbook_local_app_data(temp_dir("nobin-profile"));
     let project = temp_dir("nobin-project");
+    write_full_project(&project);
+    std::fs::write(project.join(".env"), "NEXUS_SERVICE_KEY=synthetic-key\n").unwrap();
     let gateway = Gateway::new();
     let core = CoreHandle::new();
-    let configs = DesktopConfigs::new();
+    let configs = test_configs();
     assert_eq!(
         start_services(
             &compose,
@@ -224,7 +243,7 @@ async fn success_runs_the_fixed_commands_in_the_folder() {
     write_full_project(&project);
     let gateway = Gateway::new();
     let core = CoreHandle::new();
-    let configs = DesktopConfigs::new();
+    let configs = test_configs();
 
     assert_eq!(
         start_services(
@@ -248,7 +267,7 @@ async fn success_runs_the_fixed_commands_in_the_folder() {
     let log = calls(&f.log);
     assert_eq!(log.len(), 3, "{log:?}");
     for (line, args) in log.iter().zip([
-        "compose|rm|-sf|gateway|auth|chat",
+        "compose|rm|-sf|gateway|auth|chat|cookbook",
         "compose|up|-d",
         "compose|stop",
     ]) {
@@ -262,13 +281,197 @@ async fn success_runs_the_fixed_commands_in_the_folder() {
     }
 }
 
+#[test]
+fn core_config_loads_optional_redacted_hf_token_and_folder_scoped_tls_paths() {
+    let project = full_folder("cookbook-config", "synthetic-key");
+    let local_app_data = temp_dir("isolated-local-app-data");
+    let cookbook_env = project.join("backend").join("services").join("cookbook");
+    std::fs::create_dir_all(&cookbook_env).unwrap();
+    std::fs::write(cookbook_env.join(".env"), "HF_TOKEN=hf_synthetic_secret\n").unwrap();
+
+    let config =
+        nexus_desktop::core::config::load_with_local_app_data(&project, &local_app_data).unwrap();
+    let cookbook = config.cookbook.as_ref().expect("Cookbook config");
+    assert_eq!(
+        config.hf_token.as_ref().map(|token| token.as_str()),
+        Some("hf_synthetic_secret")
+    );
+    assert!(format!("{config:?}").contains("[redacted]"));
+    assert!(!format!("{config:?}").contains("hf_synthetic_secret"));
+    assert!(cookbook.paths.root().starts_with(&local_app_data));
+    assert!(cookbook.paths.tls_dir().join("cert.pem").is_file());
+
+    std::fs::remove_file(cookbook_env.join(".env")).unwrap();
+    let config =
+        nexus_desktop::core::config::load_with_local_app_data(&project, &local_app_data).unwrap();
+    assert!(config.hf_token.is_none());
+}
+
+#[tokio::test]
+async fn start_creates_tls_material_and_passes_ca_path_to_compose() {
+    let f = fake_with_env(
+        "cookbook-ca",
+        "ok",
+        LONG,
+        &[("NEXUS_FAKE_DOCKER_RECORD_COOKBOOK_CA", "1")],
+    );
+    let project = full_folder("cookbook-ca-project", "synthetic-key");
+    let local_app_data = temp_dir("cookbook-ca-local-app-data");
+    let gateway = Gateway::new();
+    let core = CoreHandle::new();
+    let configs = test_configs();
+
+    assert_eq!(
+        nexus_desktop::services::start_services_with_local_app_data(
+            &f.compose,
+            Some(&project),
+            &gateway,
+            &core,
+            &configs,
+            configs.generation(),
+            &local_app_data,
+        )
+        .await,
+        Outcome::succeeded("started", "Nexus AI services are starting.")
+    );
+    let tls_dir =
+        nexus_desktop::core::cookbook::paths::CookbookPaths::for_project(&local_app_data, &project)
+            .unwrap()
+            .tls_dir();
+    let cert = tls_dir.join("cert.pem");
+    assert!(cert.is_file());
+    let log = calls(&f.log);
+    assert!(
+        log.iter().any(|line| {
+            line == &format!(
+                "env\tNEXUS_COOKBOOK_CA_FILE={}",
+                cert.to_string_lossy()
+                    .replace(std::path::MAIN_SEPARATOR, "/")
+            )
+        }),
+        "{log:?}"
+    );
+    assert!(
+        log[0].ends_with("compose|rm|-sf|gateway|auth|chat|cookbook"),
+        "Cookbook must remain available until lifecycle ownership is implemented: {log:?}"
+    );
+}
+
+#[test]
+fn compose_diagnostics_redact_folder_secrets_and_token_shapes() {
+    let text = nexus_desktop::services::redact_compose_diagnostics(
+        "key=service-secret redis=redis-secret Bearer abcdef hf_abcdefghij Authorization:Bearer synthetic \"hf_quotedtoken\" HF_TOKEN=hf_attachedtoken",
+        Some("service-secret"),
+        Some("redis-secret"),
+        Some("hf_configuredtoken"),
+    );
+    assert!(!text.contains("synthetic"));
+    assert!(!text.contains("hf_quotedtoken"));
+    assert!(!text.contains("hf_attachedtoken"));
+    assert!(!text.contains("hf_configuredtoken"));
+    assert!(text.contains("Authorization:Bearer [redacted]"));
+    assert!(text.contains("HF_TOKEN=[redacted]"));
+}
+
+#[test]
+fn bearer_redaction_handles_attached_and_quoted_tokens_without_overmatching() {
+    for input in [
+        "Bearer=synthetic-token",
+        "Bearer: synthetic-token",
+        "Bearer:synthetic-token",
+        "Authorization:Bearer synthetic-token",
+        r#"{"authorization":"Bearer synthetic-token"}"#,
+        "Authorization: Bearer=hf_embeddedtoken",
+    ] {
+        let redacted = nexus_desktop::services::redact_compose_diagnostics(input, None, None, None);
+        assert!(
+            !redacted.contains("synthetic-token") && !redacted.contains("hf_embeddedtoken"),
+            "token leaked for {input:?}: {redacted:?}"
+        );
+    }
+
+    let ordinary = "standardbearer ordinary-text";
+    assert_eq!(
+        nexus_desktop::services::redact_compose_diagnostics(ordinary, None, None, None),
+        ordinary
+    );
+}
+
+#[tokio::test]
+async fn compose_failure_text_redacts_service_key_redis_password_and_tokens() {
+    let f = fake_with_env(
+        "diagnostic-redaction",
+        "diagnostics-fail",
+        LONG,
+        &[(
+            "NEXUS_FAKE_DOCKER_DIAGNOSTICS",
+            "key=\"synthetic-service-key\" redis='synthetic-redis' Bearer synthetic-bearer Authorization:Bearer synthetic-attached hf_synthetic_token configured=hf_synthetic_configured",
+        )],
+    );
+    let project = temp_dir("diagnostic-redaction-project");
+    let cookbook_env = project.join("backend/services/cookbook");
+    std::fs::create_dir_all(&cookbook_env).unwrap();
+    std::fs::write(
+        project.join(".env"),
+        "NEXUS_SERVICE_KEY=synthetic-service-key\nREDIS_PASSWORD=synthetic-redis\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cookbook_env.join(".env"),
+        "HF_TOKEN=hf_synthetic_configured\n",
+    )
+    .unwrap();
+    let outcome = stop_services(&f.compose, Some(&project)).await;
+    assert!(!outcome.ok);
+    assert!(
+        !outcome.message.contains("synthetic-service-key")
+            && !outcome.message.contains("synthetic-redis")
+            && !outcome.message.contains("synthetic-bearer")
+            && !outcome.message.contains("synthetic-attached")
+            && !outcome.message.contains("hf_synthetic_token")
+            && !outcome.message.contains("hf_synthetic_configured"),
+        "{}",
+        outcome.message
+    );
+    assert_eq!(
+        outcome.message,
+        "key=\"[redacted]\" redis='[redacted]' Bearer [redacted] Authorization:Bearer [redacted] [redacted] configured=[redacted]"
+    );
+}
+
+#[tokio::test]
+async fn successful_docker_ps_keeps_machine_readable_port_mapping_intact() {
+    let f = fake_with_env(
+        "ps-secret-mapping",
+        "ok",
+        LONG,
+        &[("NEXUS_FAKE_DOCKER_PS_AUTH", "held")],
+    );
+    let project = temp_dir("ps-secret-mapping-project");
+    let cookbook_env = project.join("backend/services/cookbook");
+    std::fs::create_dir_all(&cookbook_env).unwrap();
+    std::fs::write(
+        cookbook_env.join(".env"),
+        "HF_TOKEN=127.0.0.1:8001->8001/tcp\n",
+    )
+    .unwrap();
+
+    assert!(
+        f.compose
+            .docker_service_holds_port_with_timeout("auth", &["127.0.0.1"], 8001, 8001, LONG,)
+            .await
+    );
+}
+
 #[tokio::test]
 async fn a_stopped_daemon_is_reported_and_up_never_runs() {
     let f = fake("daemon", "daemon-down", LONG);
     let project = temp_dir("daemon-project");
+    write_full_project(&project);
+    std::fs::write(project.join(".env"), "NEXUS_SERVICE_KEY=synthetic-key\n").unwrap();
     let gateway = Gateway::new();
     let core = CoreHandle::new();
-    let configs = DesktopConfigs::new();
+    let configs = test_configs();
     assert_eq!(
         start_services(
             &f.compose,
@@ -287,7 +490,7 @@ async fn a_stopped_daemon_is_reported_and_up_never_runs() {
     let log = calls(&f.log);
     assert_eq!(log.len(), 1, "{log:?}");
     assert!(
-        log[0].ends_with("compose|rm|-sf|gateway|auth|chat"),
+        log[0].ends_with("compose|rm|-sf|gateway|auth|chat|cookbook"),
         "{log:?}"
     );
 }
@@ -296,6 +499,8 @@ async fn a_stopped_daemon_is_reported_and_up_never_runs() {
 async fn compose_failure_carries_trimmed_stderr() {
     let f = fake("fail", "fail", LONG);
     let project = temp_dir("fail-project");
+    write_full_project(&project);
+    std::fs::write(project.join(".env"), "NEXUS_SERVICE_KEY=synthetic-key\n").unwrap();
     assert_eq!(
         stop_services(&f.compose, Some(&project)).await,
         Outcome::failed(
@@ -306,7 +511,7 @@ async fn compose_failure_carries_trimmed_stderr() {
     let f = fake("silent", "fail-silent", LONG);
     let gateway = Gateway::new();
     let core = CoreHandle::new();
-    let configs = DesktopConfigs::new();
+    let configs = test_configs();
     assert_eq!(
         start_services(
             &f.compose,
@@ -325,9 +530,11 @@ async fn compose_failure_carries_trimmed_stderr() {
 async fn a_hung_compose_times_out_and_is_killed() {
     let f = fake("hang", "hang", Duration::from_millis(700));
     let project = temp_dir("hang-project");
+    write_full_project(&project);
+    std::fs::write(project.join(".env"), "NEXUS_SERVICE_KEY=synthetic-key\n").unwrap();
     let gateway = Gateway::new();
     let core = CoreHandle::new();
-    let configs = DesktopConfigs::new();
+    let configs = test_configs();
     let started = std::time::Instant::now();
     let outcome = start_services(
         &f.compose,
@@ -355,7 +562,7 @@ async fn a_hung_compose_times_out_and_is_killed() {
 }
 
 #[tokio::test]
-async fn start_services_retires_the_gateway_and_ensures_the_key() {
+async fn start_retires_gateway_auth_chat_and_cookbook() {
     let f = fake("ensure", "ok", LONG);
     let project = temp_dir("ensure-project");
     write_full_project(&project);
@@ -363,7 +570,7 @@ async fn start_services_retires_the_gateway_and_ensures_the_key() {
     std::fs::write(project.join(".env"), original).unwrap();
     let gateway = Gateway::new();
     let core = CoreHandle::new();
-    let configs = DesktopConfigs::new();
+    let configs = test_configs();
 
     assert_eq!(
         start_services(
@@ -382,7 +589,7 @@ async fn start_services_retires_the_gateway_and_ensures_the_key() {
     let log = calls(&f.log);
     assert_eq!(log.len(), 2, "{log:?}");
     assert!(
-        log[0].ends_with("compose|rm|-sf|gateway|auth|chat"),
+        log[0].ends_with("compose|rm|-sf|gateway|auth|chat|cookbook"),
         "{log:?}"
     );
     assert!(log[1].ends_with("compose|up|-d"), "{log:?}");
@@ -425,7 +632,7 @@ async fn start_services_ignores_a_missing_gateway_service() {
     write_full_project(&project);
     let gateway = Gateway::new();
     let core = CoreHandle::new();
-    let configs = DesktopConfigs::new();
+    let configs = test_configs();
     assert_eq!(
         start_services(
             &f.compose,
@@ -441,7 +648,7 @@ async fn start_services_ignores_a_missing_gateway_service() {
     let log = calls(&f.log);
     assert_eq!(log.len(), 2, "{log:?}");
     assert!(
-        log[0].ends_with("compose|rm|-sf|gateway|auth|chat"),
+        log[0].ends_with("compose|rm|-sf|gateway|auth|chat|cookbook"),
         "{log:?}"
     );
     assert!(log[1].ends_with("compose|up|-d"), "{log:?}");
@@ -451,10 +658,11 @@ async fn start_services_ignores_a_missing_gateway_service() {
 async fn start_services_does_not_ignore_other_rm_failures() {
     let f = fake("rmfail", "fail", LONG);
     let project = temp_dir("rmfail-project");
-    write_gateway_env(&project);
+    write_full_project(&project);
+    std::fs::write(project.join(".env"), "NEXUS_SERVICE_KEY=synthetic-key\n").unwrap();
     let gateway = Gateway::new();
     let core = CoreHandle::new();
-    let configs = DesktopConfigs::new();
+    let configs = test_configs();
     assert_eq!(
         start_services(
             &f.compose,
@@ -473,7 +681,7 @@ async fn start_services_does_not_ignore_other_rm_failures() {
     let log = calls(&f.log);
     assert_eq!(log.len(), 1, "{log:?}");
     assert!(
-        log[0].ends_with("compose|rm|-sf|gateway|auth|chat"),
+        log[0].ends_with("compose|rm|-sf|gateway|auth|chat|cookbook"),
         "{log:?}"
     );
 }
@@ -486,7 +694,7 @@ async fn start_services_reports_a_key_failure_without_spawning() {
     std::fs::create_dir_all(project.join(".env")).unwrap();
     let gateway = Gateway::new();
     let core = CoreHandle::new();
-    let configs = DesktopConfigs::new();
+    let configs = test_configs();
     assert_eq!(
         start_services(
             &f.compose,
@@ -737,7 +945,7 @@ fn load_gateway_config_names_a_missing_service_key() {
 #[test]
 fn the_coordinator_caches_a_failed_attempt_for_its_ttl() {
     let project = temp_dir("cfg-throttle");
-    let configs = DesktopConfigs::with_ttl(Duration::from_secs(60));
+    let configs = test_configs_with_ttl(Duration::from_secs(60));
     let gateway = Gateway::new();
     let core = CoreHandle::new();
     configs.try_configure(&gateway, &core, Some(&project), configs.generation());
@@ -765,7 +973,7 @@ fn the_coordinator_caches_a_failed_attempt_for_its_ttl() {
 
 #[test]
 fn the_coordinator_applies_a_folder_as_a_unit() {
-    let configs = DesktopConfigs::with_ttl(Duration::from_secs(60));
+    let configs = test_configs_with_ttl(Duration::from_secs(60));
     let gateway = Gateway::new();
     let core = CoreHandle::new();
 
@@ -1080,43 +1288,42 @@ async fn health_reports_running_only_when_all_four_answer() {
     assert_eq!(status.detail, "Gateway is running.");
     // Cached for five seconds: the second call probes nothing.
     let _ = health.status().await;
-    assert_eq!(hit_counts(&hits), [1, 1, 1, 1]);
+    assert_eq!(hit_counts(&hits), [0, 0, 1, 0]);
     // Invalidated after a successful service change.
     health.invalidate();
     let _ = health.status().await;
-    assert_eq!(hit_counts(&hits), [2, 2, 2, 2]);
+    assert_eq!(hit_counts(&hits), [0, 0, 2, 0]);
 }
 
 #[tokio::test]
 async fn health_names_chat_when_chat_is_down() {
     let (mut addrs, _) = four_services().await;
-    addrs[1] = closed_port();
+    addrs[2] = closed_port();
     let health = Health::new_services(addrs, Duration::from_secs(3), Duration::from_secs(5));
     let status = health.status().await;
     assert!(!status.reachable);
-    assert_eq!(status.detail, "The chat service is not running.");
+    assert_eq!(status.detail, "The agent service is not running.");
 }
 
 #[tokio::test]
 async fn health_names_auth_first_when_auth_and_cookbook_are_down() {
     let (mut addrs, _) = four_services().await;
-    addrs[0] = closed_port();
-    addrs[3] = closed_port();
+    addrs[2] = closed_port();
     let health = Health::new_services(addrs, Duration::from_secs(3), Duration::from_secs(5));
     let status = health.status().await;
     assert!(!status.reachable);
-    assert_eq!(status.detail, "The auth service is not running.");
+    assert_eq!(status.detail, "The agent service is not running.");
 }
 
 #[tokio::test]
 async fn health_names_a_service_answering_non_200() {
     let (mut addrs, _) = four_services().await;
     let (bad, _) = stub_service(503, Duration::ZERO).await;
-    addrs[3] = bad;
+    addrs[2] = bad;
     let health = Health::new_services(addrs, Duration::from_secs(3), Duration::from_secs(5));
     let status = health.status().await;
     assert!(!status.reachable);
-    assert_eq!(status.detail, "The cookbook service is not running.");
+    assert_eq!(status.detail, "The agent service is not running.");
 }
 
 #[tokio::test]
@@ -1168,12 +1375,7 @@ fn health_defaults_match_rc3() {
     let health = Health::services();
     assert_eq!(
         health.addrs(),
-        [
-            SocketAddr::from((Ipv4Addr::LOCALHOST, 8001)),
-            SocketAddr::from((Ipv4Addr::LOCALHOST, 8002)),
-            SocketAddr::from((Ipv4Addr::LOCALHOST, 8003)),
-            SocketAddr::from((Ipv4Addr::LOCALHOST, 8004)),
-        ]
+        [SocketAddr::from((Ipv4Addr::LOCALHOST, 8003)),]
     );
     assert_eq!(health.timeout(), Duration::from_secs(3));
     assert_eq!(health.ttl(), Duration::from_secs(5));
@@ -1283,7 +1485,7 @@ async fn start_loads_the_core_and_it_serves_degraded_until_mongo_answers() {
     write_full_project(&project);
     let gateway = Gateway::new();
     let core = CoreHandle::new();
-    let configs = DesktopConfigs::new();
+    let configs = test_configs();
 
     assert_eq!(
         start_services(
@@ -1308,7 +1510,9 @@ async fn start_loads_the_core_and_it_serves_degraded_until_mongo_answers() {
         std::sync::Arc::new(f.compose.clone());
     let loop_core = core.clone();
     let bind = tokio::spawn(async move {
-        loop_core.run_bind_loop(auth_port, chat_port, checker).await;
+        loop_core
+            .run_bind_loop(auth_port, chat_port, (0, 0), checker)
+            .await;
     });
 
     let (auth_status, auth_body) = until_http(auth_port, "/api").await;
@@ -1399,7 +1603,7 @@ fn full_folder(name: &str, key: &str) -> PathBuf {
 
 #[test]
 fn selection_clears_both_at_once_and_a_stale_publish_cannot_reinstall() {
-    let configs = DesktopConfigs::new();
+    let configs = test_configs();
     let gateway = Gateway::new();
     let core = CoreHandle::new();
     let folder_a = full_folder("select-a", "key-a-test-value");
@@ -1427,7 +1631,7 @@ fn selection_clears_both_at_once_and_a_stale_publish_cannot_reinstall() {
         &gateway,
         &core,
         load_gateway_config(&folder_a).unwrap(),
-        nexus_desktop::core::config::load(&folder_a).unwrap(),
+        load_test_core_config(&folder_a),
     );
     assert!(!published, "stale publish refused");
     assert!(!gateway.is_configured());
@@ -1446,7 +1650,7 @@ fn selection_clears_both_at_once_and_a_stale_publish_cannot_reinstall() {
         &gateway,
         &core,
         load_gateway_config(&folder_a).unwrap(),
-        nexus_desktop::core::config::load(&folder_a).unwrap(),
+        load_test_core_config(&folder_a),
     );
     assert!(!published, "stale publish refused after B loaded");
     assert_eq!(configs.loaded_folder(), Some(folder_b));
@@ -1461,7 +1665,7 @@ async fn start_with_a_partial_folder_publishes_neither_config() {
     write_gateway_env(&project); // gateway valid; auth env missing: core cannot load
     let gateway = Gateway::new();
     let core = CoreHandle::new();
-    let configs = DesktopConfigs::new();
+    let configs = test_configs();
     let outcome = start_services(
         &f.compose,
         Some(&project),
@@ -1490,7 +1694,7 @@ async fn a_stale_start_does_not_reinstall_the_old_folder() {
     let project = full_folder("stale-start", "key-test-value");
     let gateway = Gateway::new();
     let core = CoreHandle::new();
-    let configs = DesktopConfigs::new();
+    let configs = test_configs();
     configs.try_configure(&gateway, &core, Some(&project), configs.generation());
     assert!(gateway.is_configured());
     assert!(core.is_configured());
@@ -1535,6 +1739,7 @@ async fn health_status_precedence_is_gateway_then_auth_then_chat() {
             },
             CoreState::PortBusy { by_docker: true },
             CoreState::Listening,
+            CoreState::Listening,
             None,
         )
         .await;
@@ -1550,6 +1755,7 @@ async fn health_status_precedence_is_gateway_then_auth_then_chat() {
         .status_with_states(
             GatewayState::Listening,
             CoreState::PortBusy { by_docker: true },
+            CoreState::Listening,
             CoreState::Listening,
             None,
         )
@@ -1567,6 +1773,7 @@ async fn health_status_precedence_is_gateway_then_auth_then_chat() {
             GatewayState::Listening,
             CoreState::PortBusy { by_docker: true },
             CoreState::Listening,
+            CoreState::Listening,
             Some("Choose the Nexus AI project folder first.".to_string()),
         )
         .await;
@@ -1582,6 +1789,7 @@ async fn health_status_precedence_is_gateway_then_auth_then_chat() {
             GatewayState::Listening,
             CoreState::Starting,
             CoreState::PortBusy { by_docker: true },
+            CoreState::Listening,
             None,
         )
         .await;
@@ -1597,6 +1805,7 @@ async fn health_status_precedence_is_gateway_then_auth_then_chat() {
             GatewayState::Listening,
             CoreState::Listening,
             CoreState::PortBusy { by_docker: false },
+            CoreState::Listening,
             None,
         )
         .await;
@@ -1609,6 +1818,7 @@ async fn health_status_precedence_is_gateway_then_auth_then_chat() {
     let status = health
         .status_with_states(
             GatewayState::Listening,
+            CoreState::Listening,
             CoreState::Listening,
             CoreState::Listening,
             Some("Choose the Nexus AI project folder first.".to_string()),
@@ -1624,11 +1834,37 @@ async fn health_status_precedence_is_gateway_then_auth_then_chat() {
             GatewayState::Listening,
             CoreState::Listening,
             CoreState::Listening,
+            CoreState::Listening,
             None,
         )
         .await;
     assert!(status.reachable);
-    assert_eq!(hit_counts(&hits), [1, 1, 1, 1]);
+    assert_eq!(hit_counts(&hits), [0, 0, 1, 0]);
+}
+
+#[tokio::test]
+async fn status_precedence_cookbook_follows_auth_and_chat() {
+    let (addrs, _) = four_services().await;
+    let health = Health::new_services(addrs, Duration::from_secs(3), Duration::from_secs(5));
+    let status = health
+        .status_with_states(
+            GatewayState::Listening,
+            CoreState::Listening,
+            CoreState::Listening,
+            CoreState::PortBusy { by_docker: false },
+            Some("config unavailable".to_string()),
+        )
+        .await;
+    assert_eq!(status.detail, "Another program is using port 8004.");
+}
+
+#[tokio::test]
+async fn external_health_probes_only_agent() {
+    let (addrs, hits) = four_services().await;
+    let health = Health::new_services(addrs, Duration::from_secs(3), Duration::from_secs(5));
+    let status = health.status().await;
+    assert!(status.reachable, "{status:?}");
+    assert_eq!(hit_counts(&hits), [0, 0, 1, 0]);
 }
 
 #[tokio::test]
@@ -1701,11 +1937,11 @@ struct RecordSink {
 }
 
 impl nexus_desktop::core::lifecycle::OwnershipSink for RecordSink {
-    fn set_core_ownership(&self, auth_allowed: bool, chat_allowed: bool) {
+    fn set_core_ownership(&self, ownership: nexus_desktop::core::lifecycle::Ownership) {
         self.events
             .lock()
             .unwrap()
-            .push((auth_allowed, chat_allowed));
+            .push((ownership.auth, ownership.chat));
     }
 }
 
@@ -1713,7 +1949,7 @@ impl nexus_desktop::core::lifecycle::OwnershipSink for RecordSink {
 fn publish_and_selection_commit_serialize() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    let configs = Arc::new(DesktopConfigs::new());
+    let configs = Arc::new(test_configs());
     let gateway = Gateway::new();
     let core = CoreHandle::new();
     let folder_a = full_folder("race-a", "key-a-test-value");
@@ -1743,7 +1979,7 @@ fn publish_and_selection_commit_serialize() {
             &publish_gateway,
             &publish_core,
             load_gateway_config(&folder_a_pub).unwrap(),
-            nexus_desktop::core::config::load(&folder_a_pub).unwrap(),
+            load_test_core_config(&folder_a_pub),
         )
     });
     inside_rx.recv().expect("publish reached the hook");
@@ -1787,7 +2023,7 @@ fn publish_and_selection_commit_serialize() {
 #[test]
 fn snapshot_retries_when_selection_moves_mid_read() {
     use std::sync::{Arc, Mutex};
-    let configs = DesktopConfigs::new();
+    let configs = test_configs();
     let folder_a = full_folder("snap-a", "key-a-test-value");
     let folder_b = full_folder("snap-b", "key-b-test-value");
     let current = Arc::new(Mutex::new(Some(folder_a.clone())));
@@ -1824,7 +2060,7 @@ async fn start_revokes_legacy_grants_before_retirement_and_restores_after() {
     let project = full_folder("retire", "key-test-value");
     let gateway = Gateway::new();
     let core = CoreHandle::new();
-    let configs = Arc::new(DesktopConfigs::new());
+    let configs = Arc::new(test_configs());
     let events = Arc::new(std::sync::Mutex::new(Vec::new()));
     core.set_ownership_sink(Arc::new(RecordSink {
         events: events.clone(),
@@ -1848,7 +2084,7 @@ async fn start_revokes_legacy_grants_before_retirement_and_restores_after() {
     let loop_core = core.clone();
     let bind = tokio::spawn(async move {
         loop_core
-            .run_bind_loop(auth_port, closed_port().port(), checker)
+            .run_bind_loop(auth_port, closed_port().port(), (0, 0), checker)
             .await;
     });
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -1939,7 +2175,7 @@ async fn overlapping_start_fails_cleanly_without_a_second_rm() {
     let project = full_folder("overlap", "key-test-value");
     let gateway = Gateway::new();
     let core = CoreHandle::new();
-    let configs = Arc::new(DesktopConfigs::new());
+    let configs = Arc::new(test_configs());
     let first_gateway = gateway.clone();
     let first_core = core.clone();
     let first_configs = configs.clone();

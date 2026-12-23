@@ -1963,7 +1963,8 @@ async fn gateway_reloads_config_when_the_project_folder_changes() {
     std::fs::remove_file(folder_c.join("backend").join("gateway").join(".env"))
         .expect("break folder c");
 
-    let loader = DesktopConfigs::with_ttl(Duration::from_secs(60));
+    let loader = DesktopConfigs::with_ttl(Duration::from_secs(60))
+        .cookbook_local_app_data(folder_a.with_file_name("local-app-data"));
     let gateway = Gateway::new();
     let core = CoreHandle::new();
     loader.try_configure(&gateway, &core, Some(&folder_a), loader.generation());
@@ -2516,7 +2517,11 @@ async fn core_forwarding_is_gated_on_known_ownership() {
 
     // Auth revoked: 503 without touching the upstream; chat and agent
     // still forward; the gateway's own /api still answers.
-    gateway.set_core_ownership(false, true);
+    gateway.set_core_ownership(nexus_desktop::core::lifecycle::Ownership {
+        auth: false,
+        chat: true,
+        cookbook: true,
+    });
     let resp = call(addr, "GET", "/auth/api", &[], &[]).await;
     assert_eq!(resp.status, 503, "body: {}", resp.text());
     assert!(
@@ -2536,7 +2541,11 @@ async fn core_forwarding_is_gated_on_known_ownership() {
     assert_eq!(resp.text(), BODY_API);
 
     // Swap the revocation: auth forwards again, chat is refused live.
-    gateway.set_core_ownership(true, false);
+    gateway.set_core_ownership(nexus_desktop::core::lifecycle::Ownership {
+        auth: true,
+        chat: false,
+        cookbook: true,
+    });
     let resp = call(addr, "GET", "/auth/api", &[], &[]).await;
     assert_eq!(resp.status, 200);
     assert_eq!(count(&auth_hits), 2);
@@ -2544,5 +2553,46 @@ async fn core_forwarding_is_gated_on_known_ownership() {
     assert_eq!(resp.status, 503, "body: {}", resp.text());
     assert_eq!(count(&chat_hits), 1, "revoked upstream not touched");
 
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn cookbook_is_gated_when_ownership_unknown_and_agent_is_not() {
+    // Simulate the desktop's startup state, where Cookbook ownership has
+    // not yet been established. Agent remains an external, ungated service.
+    let redis = start_redis(RedisMode::Map(session_map(&[]))).await;
+    let (agent_addr, agent_hits) = start_stub(200, vec![], b"agent".to_vec()).await;
+    let (cook_addr, cook_hits) = start_stub(200, vec![], b"cookbook".to_vec()).await;
+    let gateway = Gateway::new();
+    gateway.configure(GatewayConfig {
+        jwt_secret: Secret::new(JWT_SECRET),
+        redis: RedisTarget {
+            host: "127.0.0.1".into(),
+            port: redis.port(),
+            password: None,
+        },
+        service_key: Secret::new(SERVICE_KEY),
+        upstreams: Upstreams {
+            auth: "http://127.0.0.1:1".parse().unwrap(),
+            chat: "http://127.0.0.1:1".parse().unwrap(),
+            agent: uri_for(agent_addr),
+            cookbook: uri_for(cook_addr),
+        },
+        allowed_origins: vec![],
+    });
+    gateway.set_core_ownership(nexus_desktop::core::lifecycle::Ownership {
+        auth: false,
+        chat: false,
+        cookbook: false,
+    });
+    let server = serve_gateway(gateway, 0).await.expect("serve");
+    let addr = SocketAddr::from(([127, 0, 0, 1], server.port()));
+
+    let resp = call(addr, "GET", "/cookbook/api", &[], &[]).await;
+    assert_eq!(resp.status, 503);
+    assert_eq!(count(&cook_hits), 0, "refused before forwarding");
+    let resp = call(addr, "GET", "/agent/api", &[], &[]).await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(count(&agent_hits), 1, "agent is not ownership-gated");
     server.shutdown().await;
 }

@@ -27,6 +27,7 @@ use axum::http::{HeaderName, HeaderValue, Method, Uri, header};
 use axum::response::Response;
 use serde_json::Value;
 
+use crate::core::lifecycle::Ownership;
 use session::RedisClient;
 
 /// RC3's exact public set (`requireSession.js`): method + path, no
@@ -56,16 +57,17 @@ struct Runtime {
     client: proxy::GatewayClient,
 }
 
-/// Which of the desktop's own services (auth, chat) the gateway may
+/// Which of the desktop's own services (auth, chat, cookbook) the gateway may
 /// forward to. The standalone gateway has no embedded listeners and
 /// always forwards (the default); the desktop restricts forwarding to
 /// ports whose ownership is known — its own bound listeners or the
 /// confirmed legacy Docker bindings — and revokes it live the moment
-/// ownership is lost. Agent and cookbook are never gated.
+/// ownership is lost. Agent remains ungated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CoreOwnership {
     auth: bool,
     chat: bool,
+    cookbook: bool,
 }
 
 impl Default for CoreOwnership {
@@ -73,6 +75,7 @@ impl Default for CoreOwnership {
         Self {
             auth: true,
             chat: true,
+            cookbook: true,
         }
     }
 }
@@ -133,19 +136,21 @@ impl Gateway {
     /// auth/chat services. Read live per request — unlike the
     /// configuration snapshot — so revocation takes effect at once.
     /// The standalone gateway never calls this and forwards freely.
-    pub fn set_core_ownership(&self, auth_allowed: bool, chat_allowed: bool) {
+    pub fn set_core_ownership(&self, ownership: Ownership) {
         *self.ownership.write().expect("gateway lock poisoned") = CoreOwnership {
-            auth: auth_allowed,
-            chat: chat_allowed,
+            auth: ownership.auth,
+            chat: ownership.chat,
+            cookbook: ownership.cookbook,
         };
     }
 
-    fn core_allowed(&self, is_auth: bool) -> bool {
+    fn core_allowed(&self, service: &str) -> bool {
         let ownership = self.ownership.read().expect("gateway lock poisoned");
-        if is_auth {
-            ownership.auth
-        } else {
-            ownership.chat
+        match service {
+            "auth" => ownership.auth,
+            "chat" => ownership.chat,
+            "cookbook" => ownership.cookbook,
+            _ => true,
         }
     }
 
@@ -229,14 +234,18 @@ async fn handle(gateway: Gateway, request: Request<Body>) -> Response {
     // carries) instead of being forwarded — with the service key —
     // to whatever happens to hold the port.
     for (prefix, upstream, core_service) in [
-        ("/auth", &runtime.config.upstreams.auth, Some(true)),
-        ("/chat", &runtime.config.upstreams.chat, Some(false)),
+        ("/auth", &runtime.config.upstreams.auth, Some("auth")),
+        ("/chat", &runtime.config.upstreams.chat, Some("chat")),
         ("/agent", &runtime.config.upstreams.agent, None),
-        ("/cookbook", &runtime.config.upstreams.cookbook, None),
+        (
+            "/cookbook",
+            &runtime.config.upstreams.cookbook,
+            Some("cookbook"),
+        ),
     ] {
         if is_mount(&path, prefix) {
-            if let Some(is_auth) = core_service
-                && !gateway.core_allowed(is_auth)
+            if let Some(service) = core_service
+                && !gateway.core_allowed(service)
             {
                 return apply_cors(errors::service_unavailable(), &cors_headers);
             }

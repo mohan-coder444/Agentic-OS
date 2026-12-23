@@ -1317,6 +1317,20 @@ async fn cookbook_pair_answers_over_http_and_read_only_tls_with_the_key_inside()
 }
 
 #[tokio::test]
+async fn unkeyed_direct_cookbook_request_is_refused() {
+    let state = temp_root("cookbook-direct-unkeyed");
+    let serve = cookbook_serve(&state, 0, 0).await;
+    let (auth, chat) = fake_routers();
+    let server = serve_core_with_cookbook(auth, chat, 0, 0, Some(serve))
+        .await
+        .expect("serve direct Cookbook router");
+    let port = server.cookbook_port().unwrap();
+    let (status, _) = get("127.0.0.1", port, "/serve/models", &[]).await;
+    assert_eq!(status, 403);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_failed_cookbook_tls_bind_releases_the_http_port() {
     let state = temp_root("cookbook-bind");
     // A held socket on the TLS port makes that bind fail; the HTTP port is

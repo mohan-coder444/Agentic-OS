@@ -564,8 +564,8 @@ async function main() {
       .filter((line) => line.startsWith(`${project}\t`))
       .map((line) => line.slice(project.length + 1));
     step(
-      "startServices() retires gateway/auth/chat then runs compose up -d in the folder",
-      started.code === "started" && projectCalls[0] === "compose|rm|-sf|gateway|auth|chat" && projectCalls[1] === "compose|up|-d",
+      "startServices() retires gateway/auth/chat/cookbook then runs compose up -d in the folder",
+      started.code === "started" && projectCalls[0] === "compose|rm|-sf|gateway|auth|chat|cookbook" && projectCalls[1] === "compose|up|-d",
       projectCalls.join(" ; ")
     );
     step(

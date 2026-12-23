@@ -279,6 +279,47 @@ async fn material_regenerates_when_near_expiry() {
     assert_eq!(again.key_der, renewed.key_der);
 }
 
+#[test]
+fn concurrent_material_provisioning_agrees_on_one_pair() {
+    let dir = TempDir::new("concurrent");
+    const CALLERS: usize = 8;
+    let barrier = Arc::new(std::sync::Barrier::new(CALLERS));
+    let materials: Vec<TlsMaterial> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..CALLERS)
+            .map(|_| {
+                let barrier = Arc::clone(&barrier);
+                let path = dir.path();
+                scope.spawn(move || {
+                    barrier.wait();
+                    ensure_material(path).expect("concurrent provisioning")
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("caller thread"))
+            .collect()
+    });
+
+    let first = &materials[0];
+    assert!(
+        materials.iter().all(
+            |material| material.cert_pem == first.cert_pem && material.key_der == first.key_der
+        ),
+        "every concurrent caller must receive the same pair"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("cert.pem")).expect("cert.pem"),
+        first.cert_pem
+    );
+
+    // The pair left on disk is the agreed pair: a later call reuses it
+    // instead of replacing a mismatched cert/key left by racing writers.
+    let after = ensure_material(dir.path()).expect("the settled material is reused");
+    assert_eq!(after.cert_pem, first.cert_pem);
+    assert_eq!(after.key_der, first.key_der);
+}
+
 // ── The listener ───────────────────────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread")]

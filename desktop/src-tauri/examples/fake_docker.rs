@@ -30,6 +30,10 @@ fn main() {
         };
         append(&format!("env\tNEXUS_SERVICE_KEY={recorded}"));
     }
+    if std::env::var_os("NEXUS_FAKE_DOCKER_RECORD_COOKBOOK_CA").is_some() {
+        let path = std::env::var("NEXUS_COOKBOOK_CA_FILE").unwrap_or_else(|_| "unset".into());
+        append(&format!("env\tNEXUS_COOKBOOK_CA_FILE={path}"));
+    }
 
     // The Tauri smoke points this shim at the real docker for `run` calls
     // only (the attendance verifier's isolated runner), so a live edit can
@@ -99,6 +103,14 @@ fn main() {
         Ok("fail") => {
             eprintln!("  no configuration file provided: not found  \n");
             std::process::exit(14);
+        }
+        Ok("diagnostics-fail") => {
+            eprintln!(
+                "{}",
+                std::env::var("NEXUS_FAKE_DOCKER_DIAGNOSTICS")
+                    .unwrap_or_else(|_| "synthetic compose failure".into())
+            );
+            std::process::exit(1);
         }
         Ok("fail-silent") => std::process::exit(1),
         Ok("hang") => {

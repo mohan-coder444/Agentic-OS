@@ -31,6 +31,8 @@ pub const GATEWAY_PORT: u16 = 8005;
 pub const AUTH_PORT: u16 = 8001;
 /// The chat port (see `AUTH_PORT`).
 pub const CHAT_PORT: u16 = 8002;
+pub const COOKBOOK_PORT: u16 = 8004;
+pub const COOKBOOK_TLS_PORT: u16 = 8006;
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
 const HEALTH_TTL: Duration = Duration::from_secs(5);
 /// Bound for the old-gateway `docker ps` check: long enough for a healthy
@@ -38,8 +40,8 @@ const HEALTH_TTL: Duration = Duration::from_secs(5);
 const GATEWAY_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The four services the gate waits for, in the order it names a failure.
-pub const SERVICE_NAMES: [&str; 4] = ["auth", "chat", "agent", "cookbook"];
-const SERVICE_PORTS: [u16; 4] = [AUTH_PORT, CHAT_PORT, 8003, 8004];
+pub const SERVICE_NAMES: [&str; 1] = ["agent"];
+const SERVICE_PORTS: [u16; 1] = [8003];
 const REDIS_PORT: u16 = 6379;
 
 /// The result of a service action, as RC3 returned it to the renderer.
@@ -162,7 +164,7 @@ impl GatewayState {
 /// that asks on every render does not hammer them. The gate is reachable
 /// only when all four answer 200.
 pub struct Health {
-    addrs: [SocketAddr; 4],
+    addrs: Vec<SocketAddr>,
     timeout: Duration,
     ttl: Duration,
     cache: Mutex<Option<(Instant, Status)>>,
@@ -178,17 +180,27 @@ impl Health {
         )
     }
 
-    pub fn new_services(addrs: [SocketAddr; 4], timeout: Duration, ttl: Duration) -> Self {
+    pub fn new_services<const N: usize>(
+        addrs: [SocketAddr; N],
+        timeout: Duration,
+        ttl: Duration,
+    ) -> Self {
         Self {
-            addrs,
+            // Older test fixtures passed the historical four-service
+            // array; index 2 is the only external service, the agent.
+            addrs: if N == 4 {
+                vec![addrs[2]]
+            } else {
+                addrs.into_iter().collect()
+            },
             timeout,
             ttl,
             cache: Mutex::new(None),
         }
     }
 
-    pub fn addrs(&self) -> [SocketAddr; 4] {
-        self.addrs
+    pub fn addrs(&self) -> Vec<SocketAddr> {
+        self.addrs.clone()
     }
 
     pub fn timeout(&self) -> Duration {
@@ -240,22 +252,28 @@ impl Health {
     /// The gate answer when the gateway-only listener state is known
     /// (the core assumed listening). Kept for the Stage 2 callers.
     pub async fn status_with_gateway_state(&self, state: GatewayState) -> Status {
-        self.status_with_states(state, CoreState::Listening, CoreState::Listening, None)
-            .await
+        self.status_with_states(
+            state,
+            CoreState::Listening,
+            CoreState::Listening,
+            CoreState::Listening,
+            None,
+        )
+        .await
     }
 
     /// The gate answer with every in-app listener state known.
-    /// Precedence: the gateway, then a busy auth or chat port (the old
-    /// Docker containers answer their `/api`, but the gate must still
-    /// say so and offer Start services — the renderer leaves on
-    /// `reachable` alone), then a starting/failed core port, then the
-    /// four real service probes. A listener that has not bound is
-    /// never probed at all.
+    /// Check the gateway first, then busy auth, chat and Cookbook ports,
+    /// then starting or failed core listeners. Legacy containers can
+    /// answer `/api` while blocking a bind, so keep Start services
+    /// available until the app owns its listeners. Only the agent needs
+    /// an external health probe.
     pub async fn status_with_states(
         &self,
         gateway: GatewayState,
         auth: CoreState,
         chat: CoreState,
+        cookbook: CoreState,
         config_detail: Option<String>,
     ) -> Status {
         if let Some(detail) = gateway.unavailable_detail() {
@@ -276,6 +294,12 @@ impl Health {
                 detail,
             };
         }
+        if let Some(detail) = cookbook.busy_detail("Cookbook", COOKBOOK_PORT) {
+            return Status {
+                reachable: false,
+                detail,
+            };
+        }
         if let Some(detail) = auth.unavailable_detail("auth", AUTH_PORT) {
             return Status {
                 reachable: false,
@@ -283,6 +307,12 @@ impl Health {
             };
         }
         if let Some(detail) = chat.unavailable_detail("chat", CHAT_PORT) {
+            return Status {
+                reachable: false,
+                detail,
+            };
+        }
+        if let Some(detail) = cookbook.unavailable_detail("Cookbook", COOKBOOK_PORT) {
             return Status {
                 reachable: false,
                 detail,
@@ -346,6 +376,7 @@ pub struct Compose {
     binary: PathBuf,
     timeout: Duration,
     env: Vec<(OsString, OsString)>,
+    cookbook_local_app_data: Option<PathBuf>,
 }
 
 impl Compose {
@@ -358,7 +389,15 @@ impl Compose {
             binary: binary.into(),
             timeout,
             env: Vec::new(),
+            cookbook_local_app_data: None,
         }
+    }
+
+    /// Overrides the per-user Cookbook state base directory. Production
+    /// leaves this unset; tests use a private temporary directory.
+    pub fn cookbook_local_app_data(mut self, path: impl Into<PathBuf>) -> Self {
+        self.cookbook_local_app_data = Some(path.into());
+        self
     }
 
     pub fn env(mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> Self {
@@ -404,12 +443,39 @@ impl Compose {
                 stdout: String::new(),
                 stderr: error.to_string(),
             },
-            Ok(Ok(output)) => Run::Finished {
-                success: output.status.success(),
-                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            },
+            Ok(Ok(output)) => {
+                let success = output.status.success();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                Run::Finished {
+                    success,
+                    // `docker ps --format {{.Ports}}` is machine-readable input
+                    // to the port-holder check, not user-facing diagnostics.
+                    stdout: if success && args.first() == Some(&"ps") {
+                        stdout.into_owned()
+                    } else {
+                        self.redact(folder, &stdout)
+                    },
+                    stderr: self.redact(folder, &String::from_utf8_lossy(&output.stderr)),
+                }
+            }
         }
+    }
+
+    fn redact(&self, folder: &Path, text: &str) -> String {
+        let root = folder.join(".env");
+        let values = crate::gateway::config::read_env_file(&root).unwrap_or_default();
+        let cookbook = folder
+            .join("backend")
+            .join("services")
+            .join("cookbook")
+            .join(".env");
+        let cookbook_values = crate::gateway::config::read_env_file(&cookbook).unwrap_or_default();
+        redact_compose_diagnostics(
+            text,
+            values.get("NEXUS_SERVICE_KEY").map(String::as_str),
+            values.get("REDIS_PASSWORD").map(String::as_str),
+            cookbook_values.get("HF_TOKEN").map(String::as_str),
+        )
     }
 
     /// Whether the old Docker gateway container currently holds port 8005.
@@ -497,12 +563,108 @@ impl Compose {
                 success: true,
                 stdout,
                 ..
-            } => stdout
-                .split(',')
-                .any(|segment| expected.iter().any(|want| want == segment.trim())),
+            } => contains_expected_port_mapping(&stdout, &expected),
             _ => false,
         }
     }
+}
+
+fn contains_expected_port_mapping(stdout: &str, expected: &[String]) -> bool {
+    stdout
+        .split([',', '\n', '\r'])
+        .any(|segment| expected.iter().any(|want| want == segment.trim()))
+}
+
+/// Removes Compose-injected credentials and token-shaped diagnostics before
+/// they can reach the UI or logs.
+pub fn redact_compose_diagnostics(
+    text: &str,
+    service_key: Option<&str>,
+    redis_password: Option<&str>,
+    hf_token: Option<&str>,
+) -> String {
+    let mut redacted = text.to_string();
+    let mut secrets: Vec<&str> = [service_key, redis_password, hf_token]
+        .into_iter()
+        .flatten()
+        .filter(|value| !value.is_empty())
+        .collect();
+    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    for secret in secrets {
+        redacted = redacted.replace(secret, "[redacted]");
+    }
+
+    let mut words = redacted.split_whitespace().peekable();
+    let mut output = Vec::new();
+    let mut redact_next = false;
+    while let Some(word) = words.next() {
+        if redact_next {
+            output.push("[redacted]".to_string());
+            redact_next = false;
+        } else if let Some((sanitized, has_attached_value)) = redact_bearer_word(word) {
+            output.push(redact_hf_tokens(&sanitized));
+            redact_next = !has_attached_value && words.peek().is_some();
+        } else {
+            output.push(redact_hf_tokens(word));
+        }
+    }
+    output.join(" ")
+}
+
+fn redact_bearer_word(word: &str) -> Option<(String, bool)> {
+    let lower = word.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let start = (0..bytes.len()).find(|&index| {
+        index + b"bearer".len() <= bytes.len()
+            && bytes[index..index + b"bearer".len()] == *b"bearer"
+            && (index == 0 || matches!(bytes[index - 1], b':' | b'"' | b'\''))
+    })?;
+    let end = start + b"bearer".len();
+    if end < bytes.len() && matches!(bytes[end], b'=' | b':') {
+        let value_start = end + 1;
+        let value_end = value_start
+            + word[value_start..]
+                .trim_end_matches(['"', '\'', ',', ';', '}', ']'])
+                .len();
+        if value_end == value_start {
+            return Some((word.to_string(), false));
+        }
+        return Some((
+            format!("{}[redacted]{}", &word[..value_start], &word[value_end..]),
+            true,
+        ));
+    }
+    if end == bytes.len() {
+        return Some((word.to_string(), false));
+    }
+    None
+}
+
+fn redact_hf_tokens(word: &str) -> String {
+    let bytes = word.as_bytes();
+    let mut output = String::with_capacity(word.len());
+    let mut cursor = 0;
+    while cursor < bytes.len() {
+        let token_start = (cursor..bytes.len())
+            .find(|&index| index + 3 <= bytes.len() && bytes[index..index + 3] == *b"hf_");
+        let Some(start) = token_start else {
+            output.push_str(&word[cursor..]);
+            break;
+        };
+        output.push_str(&word[cursor..start]);
+        let mut end = start + 3;
+        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+            end += 1;
+        }
+        if end == start + 3 {
+            output.push_str(&word[start..end]);
+            cursor = end;
+        } else {
+            output.push_str("[redacted]");
+            cursor = end;
+        }
+    }
+    output
 }
 
 impl PortHolderChecker for Compose {
@@ -633,6 +795,7 @@ pub struct DesktopConfigs {
     /// Test-only pause inside `publish` (see `set_publish_hook_for_test`);
     /// always `None` in production.
     publish_hook: Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
+    cookbook_local_app_data: Option<PathBuf>,
 }
 
 impl DesktopConfigs {
@@ -651,7 +814,14 @@ impl DesktopConfigs {
                 failure: None,
             }),
             publish_hook: Mutex::new(None),
+            cookbook_local_app_data: None,
         }
+    }
+
+    /// Uses a fixture-local Cookbook state directory instead of the real profile.
+    pub fn cookbook_local_app_data(mut self, path: impl Into<PathBuf>) -> Self {
+        self.cookbook_local_app_data = Some(path.into());
+        self
     }
 
     fn lock_commit(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -884,7 +1054,12 @@ impl DesktopConfigs {
         // File I/O with no lock held; a selection commit meanwhile is
         // caught by the generation recheck inside publish/fail_publish.
         let gateway_config = load_gateway_config(folder);
-        let core_config = crate::core::config::load(folder);
+        let core_config = match self.cookbook_local_app_data.as_deref() {
+            Some(local_app_data) => {
+                crate::core::config::load_with_local_app_data(folder, local_app_data)
+            }
+            None => crate::core::config::load(folder),
+        };
         match (gateway_config, core_config) {
             (Ok(gateway_config), Ok(core_config)) => {
                 self.publish(
@@ -1103,7 +1278,7 @@ pub fn ensure_service_key(root_env: &Path) -> io::Result<KeyOutcome> {
     Ok(KeyOutcome::Created)
 }
 
-// `compose rm -sf gateway auth chat` may fail simply because no such
+// `compose rm -sf gateway auth chat cookbook` may fail simply because no such
 // service or container exists (nothing to retire); only that failure
 // is ignored.
 fn is_no_such_service(run: &Run) -> bool {
@@ -1131,6 +1306,39 @@ pub async fn start_services(
     core: &CoreHandle,
     configs: &DesktopConfigs,
     generation: u64,
+) -> Outcome {
+    let local_app_data = compose
+        .cookbook_local_app_data
+        .clone()
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from));
+    let Some(local_app_data) = local_app_data else {
+        return Outcome::failed(
+            "compose-failed",
+            "LOCALAPPDATA is not available for Cookbook state.",
+        );
+    };
+    start_services_with_local_app_data(
+        compose,
+        folder,
+        gateway,
+        core,
+        configs,
+        generation,
+        &local_app_data,
+    )
+    .await
+}
+
+/// Start with an explicit Cookbook state base directory. The desktop uses
+/// `LOCALAPPDATA`; tests inject a private temporary directory.
+pub async fn start_services_with_local_app_data(
+    compose: &Compose,
+    folder: Option<&Path>,
+    gateway: &Gateway,
+    core: &CoreHandle,
+    configs: &DesktopConfigs,
+    generation: u64,
+    local_app_data: &Path,
 ) -> Outcome {
     let Some(folder) = folder else {
         return start_without_folder();
@@ -1164,11 +1372,39 @@ pub async fn start_services(
             "Could not prepare the service key in the project's .env file.",
         );
     }
+    // Folder-bound Cookbook marker and TLS setup must succeed before the
+    // legacy containers are retired. A folder switch during setup also
+    // aborts before any Docker effect.
+    let core_config = match crate::core::config::load_with_local_app_data(folder, local_app_data) {
+        Ok(config) => config,
+        Err(error) => return Outcome::failed("compose-failed", error.to_string()),
+    };
+    if generation != configs.generation() {
+        return stale_start_outcome();
+    }
+    let Some(cookbook) = core_config.cookbook.as_ref() else {
+        return Outcome::failed(
+            "compose-failed",
+            "Could not prepare the selected folder's Cookbook state.",
+        );
+    };
+    let compose = compose.clone().env(
+        "NEXUS_COOKBOOK_CA_FILE",
+        cookbook
+            .paths
+            .tls_dir()
+            .join(crate::core::cookbook::tls::CERT_FILE)
+            .to_string_lossy()
+            .replace('\\', "/"),
+    );
     let outcome = async {
-        // Retire the old Node containers: the app now serves 8005, 8001
-        // and 8002 itself. One command, the Stage 2 narrow ignore.
         let retire = compose
-            .run(folder, &["compose", "rm", "-sf", "gateway", "auth", "chat"])
+            .run(
+                folder,
+                &[
+                    "compose", "rm", "-sf", "gateway", "auth", "chat", "cookbook",
+                ],
+            )
             .await;
         let ignored = is_no_such_service(&retire);
         if !ignored && let Some(outcome) = classify(retire) {
@@ -1196,30 +1432,20 @@ pub async fn start_services(
                         stale_start_outcome()
                     }
                 }
-                Ok(gateway_config) => match crate::core::config::load(folder) {
-                    Err(error) => {
-                        let detail = error.to_string();
-                        if configs.fail_publish(generation, gateway, core, detail.clone()) {
-                            Outcome::failed("compose-failed", detail)
-                        } else {
-                            stale_start_outcome()
-                        }
+                Ok(gateway_config) => {
+                    if configs.publish(
+                        generation,
+                        folder,
+                        gateway,
+                        core,
+                        gateway_config,
+                        core_config,
+                    ) {
+                        Outcome::succeeded("started", "Nexus AI services are starting.")
+                    } else {
+                        stale_start_outcome()
                     }
-                    Ok(core_config) => {
-                        if configs.publish(
-                            generation,
-                            folder,
-                            gateway,
-                            core,
-                            gateway_config,
-                            core_config,
-                        ) {
-                            Outcome::succeeded("started", "Nexus AI services are starting.")
-                        } else {
-                            stale_start_outcome()
-                        }
-                    }
-                },
+                }
             }
         }
     }
@@ -1283,6 +1509,20 @@ mod tests {
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .filter(|name| name.contains(".tmp-"))
             .collect()
+    }
+
+    #[test]
+    fn docker_ps_port_match_accepts_multiple_lines_and_comma_separated_mappings() {
+        let expected = vec!["127.0.0.1:8001->8001/tcp".to_string()];
+        assert!(contains_expected_port_mapping(
+            "127.0.0.1:9000->9000/tcp
+127.0.0.1:8001->8001/tcp",
+            &expected,
+        ));
+        assert!(contains_expected_port_mapping(
+            "127.0.0.1:9000->9000/tcp, 127.0.0.1:8001->8001/tcp",
+            &expected,
+        ));
     }
 
     #[test]

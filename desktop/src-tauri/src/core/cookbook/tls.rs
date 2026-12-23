@@ -32,6 +32,7 @@
 
 use std::io;
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
@@ -86,17 +87,28 @@ impl std::fmt::Debug for TlsMaterial {
     }
 }
 
+/// Serializes provisioning within this process: the check in `reusable`,
+/// the generation and the two separate file writes must be one step, or
+/// concurrent callers for one directory can each mint a pair and leave a
+/// mismatched cert/key (or a returned pair unlike the files) behind.
+static PROVISIONING_LOCK: Mutex<()> = Mutex::new(());
+
 /// Ensures `dir` holds a usable `cert.pem`/`key.pem` pair and returns it.
 ///
 /// The files are reused when they still parse, still match each other, still
 /// cover the required names and stay valid for more than [`RENEW_BEFORE`];
 /// otherwise a fresh pair is written with [`write_atomic`] and returned.
+/// Concurrent callers in this process are serialized and agree on one pair.
 pub fn ensure_material(dir: &Path) -> io::Result<TlsMaterial> {
     ensure_material_at(dir, SystemTime::now())
 }
 
 /// [`ensure_material`] with the clock supplied, so tests can move it.
 pub fn ensure_material_at(dir: &Path, now: SystemTime) -> io::Result<TlsMaterial> {
+    // Poison-safe: a panicked caller must not block later provisioning.
+    let _provisioning = PROVISIONING_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     std::fs::create_dir_all(dir)?;
     let now = i64::try_from(
         now.duration_since(UNIX_EPOCH)

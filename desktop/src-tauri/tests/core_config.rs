@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use nexus_desktop::core::config::load;
+use nexus_desktop::core::config::{CoreConfig, load_with_local_app_data};
 
 const MONGO: &str =
     "mongodb+srv://user:MONGO-SENTINEL-PASS@cluster.example/nexus-test-db?retryWrites=true";
@@ -90,6 +90,11 @@ fn project(name: &str, fixture: &Fixture) -> PathBuf {
     root
 }
 
+fn load_fixture(root: &Path) -> Result<CoreConfig, nexus_desktop::core::config::ConfigError> {
+    let local_app_data = root.parent().unwrap().join("fixture-local-app-data");
+    load_with_local_app_data(root, &local_app_data)
+}
+
 fn assert_no_secrets(text: &str) {
     for sentinel in [
         MONGO,
@@ -104,9 +109,23 @@ fn assert_no_secrets(text: &str) {
 }
 
 #[test]
+fn unreadable_optional_cookbook_env_fails_before_provisioning_state() {
+    let root = project("cookbook-env-unreadable", &full(true, true, true, true));
+    let cookbook_env = root.join("backend/services/cookbook/.env");
+    std::fs::create_dir_all(&cookbook_env).unwrap();
+    let local_app_data = root.parent().unwrap().join("must-not-be-created");
+
+    let error = load_with_local_app_data(&root, &local_app_data).unwrap_err();
+    assert!(error.to_string().contains(".env"));
+    assert!(
+        !local_app_data.exists(),
+        "failure must precede state/TLS provisioning"
+    );
+}
+#[test]
 fn loads_from_a_folder_with_spaces() {
     let root = project("ok", &full(true, true, true, true));
-    let config = load(&root).expect("full fixture loads");
+    let config = load_fixture(&root).expect("full fixture loads");
     assert_eq!(config.mongo_uri.as_str(), MONGO);
     assert_eq!(config.jwt_secret.as_str(), JWT);
     assert_eq!(config.service_key.as_str(), KEY);
@@ -127,7 +146,7 @@ fn project_id_falls_back_to_the_key_file_and_env_wins() {
         "{{\"project_id\":\"file-project\",\"private_key\":\"{PRIVATE_KEY}\",\"type\":\"service_account\"}}"
     ));
     let root = project("fileproj", &fixture);
-    let config = load(&root).expect("key-file project id loads");
+    let config = load_fixture(&root).expect("key-file project id loads");
     assert_eq!(config.project_id, "file-project");
     assert_no_secrets(&format!("{config:?}"));
 
@@ -135,20 +154,20 @@ fn project_id_falls_back_to_the_key_file_and_env_wins() {
     let mut fixture = full(true, true, true, true);
     fixture.key_file = Some("{\"project_id\":\"file-project\"}".to_string());
     let root = project("envwins", &fixture);
-    assert_eq!(load(&root).unwrap().project_id, "env-project");
+    assert_eq!(load_fixture(&root).unwrap().project_id, "env-project");
 
     // An empty env value counts as absent and falls through.
     let mut fixture = full(true, true, true, false);
     fixture.auth_env.push_str("FIREBASE_PROJECT_ID=\n");
     fixture.key_file = Some("{\"project_id\":\"file-project\"}".to_string());
     let root = project("emptyenv", &fixture);
-    assert_eq!(load(&root).unwrap().project_id, "file-project");
+    assert_eq!(load_fixture(&root).unwrap().project_id, "file-project");
 }
 
 #[test]
 fn missing_mongo_names_the_auth_file_and_variable_only() {
     let root = project("nomongo", &full(false, true, true, true));
-    let error = load(&root).unwrap_err();
+    let error = load_fixture(&root).unwrap_err();
     let message = error.to_string();
     let auth_env = root
         .join("backend")
@@ -166,7 +185,7 @@ fn missing_mongo_names_the_auth_file_and_variable_only() {
 #[test]
 fn missing_jwt_names_the_gateway_file_and_variable_only() {
     let root = project("nojwt", &full(true, false, true, true));
-    let error = load(&root).unwrap_err();
+    let error = load_fixture(&root).unwrap_err();
     let message = error.to_string();
     let gateway_env = root
         .join("backend")
@@ -182,7 +201,7 @@ fn missing_jwt_names_the_gateway_file_and_variable_only() {
 #[test]
 fn missing_key_and_missing_files_name_file_and_variable_only() {
     let root = project("nokey", &full(true, true, false, true));
-    let error = load(&root).unwrap_err();
+    let error = load_fixture(&root).unwrap_err();
     let message = error.to_string();
     assert!(message.contains("NEXUS_SERVICE_KEY"), "{message}");
     assert!(
@@ -199,7 +218,7 @@ fn missing_key_and_missing_files_name_file_and_variable_only() {
         &root.join("backend").join("gateway").join(".env"),
         &format!("JWT_SECRET={JWT}\n"),
     );
-    let error = load(&root).unwrap_err();
+    let error = load_fixture(&root).unwrap_err();
     let message = error.to_string();
     let auth_env = root
         .join("backend")
@@ -222,7 +241,7 @@ fn missing_project_id_names_the_key_file_without_other_fields() {
         "{{\"private_key\":\"{PRIVATE_KEY}\",\"type\":\"service_account\"}}"
     ));
     let root = project("noproj", &fixture);
-    let error = load(&root).unwrap_err();
+    let error = load_fixture(&root).unwrap_err();
     let message = error.to_string();
     let key_file = root
         .join("backend")
@@ -239,7 +258,7 @@ fn missing_project_id_names_the_key_file_without_other_fields() {
 #[test]
 fn debug_redacts_every_secret() {
     let root = project("debug", &full(true, true, true, true));
-    let config = load(&root).unwrap();
+    let config = load_fixture(&root).unwrap();
     let debug = format!("{config:?}");
     assert!(
         debug.contains("env-project"),

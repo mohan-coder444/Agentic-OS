@@ -23,7 +23,7 @@ use nexus_desktop::attendance::edit::{
 use nexus_desktop::attendance::store::{Store, attendance_root};
 use nexus_desktop::attendance::worker::{BoxFut, PinnedWorker};
 use nexus_desktop::core::lifecycle::OwnershipSink;
-use nexus_desktop::core::lifecycle::{CoreHandle, PortHolderChecker};
+use nexus_desktop::core::lifecycle::{CoreHandle, Ownership, PortHolderChecker};
 use nexus_desktop::gateway::{Gateway, serve_gateway};
 use nexus_desktop::policy::{
     APP_DOCUMENT, APP_ORIGIN, Leases, MAIN, WindowLease, WindowOpen, is_allowed_navigation,
@@ -31,8 +31,8 @@ use nexus_desktop::policy::{
 };
 use nexus_desktop::server::Server;
 use nexus_desktop::services::{
-    AUTH_PORT, CHAT_PORT, Compose, DesktopConfigs, GATEWAY_PORT, GatewayState, Health, Outcome,
-    Settings, start_services, stop_services,
+    AUTH_PORT, CHAT_PORT, COOKBOOK_PORT, COOKBOOK_TLS_PORT, Compose, DesktopConfigs, GATEWAY_PORT,
+    GatewayState, Health, Outcome, Settings, start_services, stop_services,
 };
 use nexus_desktop::signin::SignIn;
 
@@ -66,8 +66,8 @@ pub struct Shell {
 struct GatewayOwnership(Gateway);
 
 impl OwnershipSink for GatewayOwnership {
-    fn set_core_ownership(&self, auth_allowed: bool, chat_allowed: bool) {
-        self.0.set_core_ownership(auth_allowed, chat_allowed);
+    fn set_core_ownership(&self, ownership: Ownership) {
+        self.0.set_core_ownership(ownership);
     }
 }
 
@@ -117,6 +117,7 @@ async fn nexus_status(
         );
         let auth = shell.core.auth_state();
         let chat = shell.core.chat_state();
+        let cookbook = shell.core.cookbook_state();
         let config_detail =
             shell
                 .desktop_configs
@@ -127,7 +128,7 @@ async fn nexus_status(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let health = shell
             .health
-            .status_with_states(state, auth, chat, config_detail)
+            .status_with_states(state, auth, chat, cookbook, config_detail)
             .await;
         if shell.desktop_configs.generation() == generation {
             return Ok(json!({
@@ -407,7 +408,7 @@ pub fn run(
     // ever granted by a validated core port state (the sink below and
     // each status()), never by default. The standalone gateway binary
     // does not do this and keeps forwarding freely.
-    gateway.set_core_ownership(false, false);
+    gateway.set_core_ownership(Ownership::default());
     let listener_gateway = gateway.clone();
     let listener_state = gateway_state.clone();
     let listener_server = gateway_server.clone();
@@ -581,7 +582,13 @@ fn spawn_gateway_listener(
 fn spawn_core_listener(core: CoreHandle, compose: Compose) {
     let checker: Arc<dyn PortHolderChecker> = Arc::new(compose);
     tauri::async_runtime::spawn(async move {
-        core.run_bind_loop(AUTH_PORT, CHAT_PORT, checker).await;
+        core.run_bind_loop(
+            AUTH_PORT,
+            CHAT_PORT,
+            (COOKBOOK_PORT, COOKBOOK_TLS_PORT),
+            checker,
+        )
+        .await;
     });
 }
 

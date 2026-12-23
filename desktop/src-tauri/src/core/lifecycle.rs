@@ -22,13 +22,14 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::Response;
 use serde_json::json;
 use tower_service::Service;
@@ -36,6 +37,10 @@ use tower_service::Service;
 use super::auth::{AuthState, InMemoryUserStore, MongoUserStore, UserStore, auth_router};
 use super::chat::{ChatState, ChatStore, FakeChatStore, MongoChatStore, chat_router};
 use super::config::CoreConfig;
+use super::cookbook::hardware::WindowsProbe;
+use super::cookbook::hub::{HttpHub, HubApi};
+use super::cookbook::routes::{CookbookContext, cookbook_router};
+use super::cookbook::{CookbookDeps, build_cookbook_context};
 use super::db::Db;
 use super::errors::{Code, fail};
 use super::firebase::{GoogleVerifier, IdTokenVerifier};
@@ -125,7 +130,14 @@ pub trait PortHolderChecker: Send + Sync {
 /// or stopped — and can never be re-granted by a late check. The
 /// desktop passes a gateway adapter; tests pass recorders.
 pub trait OwnershipSink: Send + Sync {
-    fn set_core_ownership(&self, auth_allowed: bool, chat_allowed: bool);
+    fn set_core_ownership(&self, ownership: Ownership);
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ownership {
+    pub auth: bool,
+    pub chat: bool,
+    pub cookbook: bool,
 }
 
 /// Cancellation for one database-init generation. Replacement, clear
@@ -182,17 +194,48 @@ pub(crate) type Connector = Arc<
 pub(crate) type VerifierFactory =
     Arc<dyn Fn(&CoreConfig) -> Arc<dyn IdTokenVerifier> + Send + Sync>;
 
+/// Builds the Cookbook dependencies for one folder generation from
+/// its paths and configured Hub token. Production discovers the
+/// Windows hardware probe and talks to the real Hub and the host
+/// Ollama port; unit tests inject fakes (a blocking HubApi, a probe
+/// that must never run, a sentinel Ollama port) so the persistent
+/// Cookbook worker's cancellation and shutdown paths can be proven
+/// without hardware or live services.
+pub(crate) type CookbookDepsFactory = Arc<
+    dyn Fn(
+            super::cookbook::paths::CookbookPaths,
+            Option<crate::gateway::config::Secret>,
+        ) -> CookbookDeps
+        + Send
+        + Sync,
+>;
+
+fn production_cookbook_deps(
+    paths: super::cookbook::paths::CookbookPaths,
+    hf_token: Option<crate::gateway::config::Secret>,
+) -> CookbookDeps {
+    CookbookDeps {
+        paths,
+        probe: Arc::new(WindowsProbe::discover()),
+        ollama_port: 11434,
+        hf_token,
+        hub: Arc::new(HttpHub::production()) as Arc<dyn HubApi>,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Auth,
     Chat,
+    Cookbook,
 }
 
 impl Kind {
-    fn api_message(self) -> &'static str {
+    fn api_body(self) -> serde_json::Value {
         match self {
-            Kind::Auth => "Hello from Auth",
-            Kind::Chat => "Hello from Chat",
+            Kind::Auth => json!({"message":"Hello from Auth"}),
+            Kind::Chat => json!({"message":"Hello from Chat"}),
+            Kind::Cookbook => json!({"msg":"cookbook"}),
         }
     }
 
@@ -200,6 +243,7 @@ impl Kind {
         match self {
             Kind::Auth => "auth",
             Kind::Chat => "chat",
+            Kind::Cookbook => "cookbook",
         }
     }
 }
@@ -209,6 +253,18 @@ struct Slots {
     configured: bool,
     auth: Option<Router>,
     chat: Option<Router>,
+}
+
+struct BoundServers {
+    auth: Server,
+    chat: Server,
+}
+
+struct CookbookBound {
+    generation: u64,
+    context: CookbookContext,
+    http: Server,
+    tls: Server,
 }
 
 /// All forwarding-authority state under one lock, so every
@@ -227,6 +283,7 @@ struct Forwarding {
     revoked: bool,
     auth: (CoreState, u64),
     chat: (CoreState, u64),
+    cookbook: (CoreState, u64),
 }
 
 fn lock_forwarding(inner: &Inner) -> std::sync::MutexGuard<'_, Forwarding> {
@@ -236,14 +293,34 @@ fn lock_forwarding(inner: &Inner) -> std::sync::MutexGuard<'_, Forwarding> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn generation_gated_router(router: Router, generation: u64, current: Arc<AtomicU64>) -> Router {
+    router.layer(middleware::from_fn(move |request: Request, next: Next| {
+        let current = current.clone();
+        async move {
+            if current.load(Ordering::SeqCst) != generation {
+                return json_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &json!({"detail":"Cookbook folder changed"}),
+                );
+            }
+            next.run(request).await
+        }
+    }))
+}
+
 struct Inner {
     slots: Arc<Mutex<Slots>>,
     auth_outer: Router,
     chat_outer: Router,
-    servers: Mutex<Option<(Server, Server)>>,
+    servers: Mutex<Option<BoundServers>>,
+    cookbook_selection: Mutex<Option<(u64, CoreConfig)>>,
+    cookbook_generation: Arc<AtomicU64>,
+    cookbook_changed: tokio::sync::Notify,
+    cookbook_worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
     stop: AtomicBool,
     connector: Connector,
     verifier_factory: VerifierFactory,
+    cookbook_deps_factory: CookbookDepsFactory,
     connect_retry: Duration,
     bind_retry: Duration,
     init_cancel: Mutex<Option<InitCancel>>,
@@ -284,20 +361,24 @@ fn notify_ownership_inner(inner: &Inner) {
     // One coherent snapshot: owner, epoch, revoked and both ports'
     // state+observation are read together under the forwarding lock,
     // which is released before the sink is called.
-    let (auth_allowed, chat_allowed) = {
+    let ownership = {
         let fwd = lock_forwarding(inner);
         if fwd.revoked {
-            (false, false)
+            Ownership::default()
         } else {
             let effective = |(state, obs): (CoreState, u64)| match state {
                 CoreState::Listening => true,
                 CoreState::PortBusy { by_docker: true } => fwd.owner.is_none() && obs == fwd.epoch,
                 _ => false,
             };
-            (effective(fwd.auth), effective(fwd.chat))
+            Ownership {
+                auth: effective(fwd.auth),
+                chat: effective(fwd.chat),
+                cookbook: effective(fwd.cookbook),
+            }
         }
     };
-    sink.set_core_ownership(auth_allowed, chat_allowed);
+    sink.set_core_ownership(ownership);
 }
 
 /// Single-flight retirement ownership for Start services. Dropping
@@ -351,6 +432,7 @@ async fn dispatch(slots: &Arc<Mutex<Slots>>, kind: Kind, request: Request) -> Re
         match kind {
             Kind::Auth => guard.auth.clone(),
             Kind::Chat => guard.chat.clone(),
+            Kind::Cookbook => None,
         }
     };
     match snapshot {
@@ -363,7 +445,7 @@ async fn dispatch(slots: &Arc<Mutex<Slots>>, kind: Kind, request: Request) -> Re
             // else is refused before its body is read — the fail-closed
             // twin of the key layer with no key configured yet.
             if request.method() == Method::GET && request.uri().path() == "/api" {
-                json_response(StatusCode::OK, &json!({"message": kind.api_message()}))
+                json_response(StatusCode::OK, &kind.api_body())
             } else {
                 fail(Code::Forbidden, None, None)
             }
@@ -497,9 +579,14 @@ impl CoreHandle {
                 auth_outer,
                 chat_outer,
                 servers: Mutex::new(None),
+                cookbook_selection: Mutex::new(None),
+                cookbook_generation: Arc::new(AtomicU64::new(0)),
+                cookbook_changed: tokio::sync::Notify::new(),
+                cookbook_worker: Mutex::new(None),
                 stop: AtomicBool::new(false),
                 connector,
                 verifier_factory,
+                cookbook_deps_factory: Arc::new(production_cookbook_deps),
                 connect_retry,
                 bind_retry,
                 init_cancel: Mutex::new(None),
@@ -512,6 +599,7 @@ impl CoreHandle {
                     revoked: false,
                     auth: (CoreState::Starting, 0),
                     chat: (CoreState::Starting, 0),
+                    cookbook: (CoreState::Starting, 0),
                 }),
                 deliver: Mutex::new(()),
                 #[cfg(test)]
@@ -552,6 +640,10 @@ impl CoreHandle {
         lock_forwarding(&self.inner).chat.0
     }
 
+    pub fn cookbook_state(&self) -> CoreState {
+        lock_forwarding(&self.inner).cookbook.0
+    }
+
     /// The current legacy-observation epoch (bind cycles capture it
     /// before attempting binds/checks; acquire, release and stop bump
     /// it under the same lock, invalidating in-flight observations).
@@ -562,11 +654,21 @@ impl CoreHandle {
     /// Publishes both port states as one step (the bind loop's cycle
     /// outcome, stamped with the observation epoch captured before
     /// the cycle), then notifies the ownership sink once.
-    fn publish_states(&self, auth: CoreState, auth_obs: u64, chat: CoreState, chat_obs: u64) {
+    #[cfg(test)]
+    fn publish_states(
+        &self,
+        auth: CoreState,
+        auth_obs: u64,
+        chat: CoreState,
+        chat_obs: u64,
+        cookbook: CoreState,
+        cookbook_obs: u64,
+    ) {
         {
             let mut fwd = lock_forwarding(&self.inner);
             fwd.auth = (auth, auth_obs);
             fwd.chat = (chat, chat_obs);
+            fwd.cookbook = (cookbook, cookbook_obs);
         }
         self.notify_ownership();
     }
@@ -713,7 +815,27 @@ impl CoreHandle {
             slots.generation += 1;
             slots.generation
         };
+        self.inner
+            .cookbook_generation
+            .store(generation, Ordering::SeqCst);
         self.cancel_init();
+        let mut selection = self
+            .inner
+            .cookbook_selection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *selection = config
+            .cookbook
+            .as_ref()
+            .map(|_| (generation, config.clone()));
+        {
+            let mut forwarding = lock_forwarding(&self.inner);
+            let observation = forwarding.epoch;
+            forwarding.cookbook = (CoreState::Failed, observation);
+        }
+        drop(selection);
+        self.notify_ownership();
+        self.inner.cookbook_changed.notify_one();
         let verifier = (self.inner.verifier_factory)(&config);
         let (users, chat) = failing_stores();
         let (auth, chat_routers) = build_routers(&config, users, chat, verifier.clone());
@@ -750,11 +872,28 @@ impl CoreHandle {
     pub fn clear(&self) {
         let mut slots = self.lock_slots();
         slots.generation += 1;
+        self.inner
+            .cookbook_generation
+            .store(slots.generation, Ordering::SeqCst);
         slots.auth = None;
         slots.chat = None;
         slots.configured = false;
         drop(slots);
         self.cancel_init();
+        let mut selection = self
+            .inner
+            .cookbook_selection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *selection = None;
+        {
+            let mut forwarding = lock_forwarding(&self.inner);
+            let observation = forwarding.epoch;
+            forwarding.cookbook = (CoreState::Failed, observation);
+        }
+        drop(selection);
+        self.notify_ownership();
+        self.inner.cookbook_changed.notify_one();
     }
 
     /// Stops the bind-retry and init loops (called on exit), cancels
@@ -772,8 +911,12 @@ impl CoreHandle {
         {
             let mut slots = self.lock_slots();
             slots.generation += 1;
+            self.inner
+                .cookbook_generation
+                .store(slots.generation, Ordering::SeqCst);
         }
         self.cancel_init();
+        self.inner.cookbook_changed.notify_one();
         self.notify_ownership();
     }
 
@@ -795,7 +938,12 @@ impl CoreHandle {
                     }
                     let (auth, chat) =
                         build_routers(&config, connected.users, connected.chat, verifier);
-                    let _ = self.install_if_current(generation, Some(auth), Some(chat), true);
+                    let mut slots = self.lock_slots();
+                    if slots.generation == generation && !self.inner.stop.load(Ordering::SeqCst) {
+                        slots.auth = Some(auth);
+                        slots.chat = Some(chat);
+                        slots.configured = true;
+                    }
                     return;
                 }
                 Err(()) => {
@@ -810,7 +958,7 @@ impl CoreHandle {
         }
     }
 
-    /// Binds auth on `auth_port` and chat on `chat_port` — per port
+    /// Binds auth on `auth_port` and chat on `chat_port` - per port
     /// both loopbacks or neither, and across the pair all or nothing.
     /// Every cycle attempts BOTH ports (even when the first is held),
     /// so each port's ownership is validated every cycle; a port that
@@ -819,12 +967,259 @@ impl CoreHandle {
     /// held in the handle) or until `stop`. Publication rechecks stop
     /// under the servers lock: a bind that loses that race is disposed
     /// of bounded, never stored.
+    fn start_cookbook_worker(&self, ports: (u16, u16), checker: Arc<dyn PortHolderChecker>) {
+        let mut worker = self
+            .inner
+            .cookbook_worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if worker.is_some() || self.inner.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let handle = self.clone();
+        *worker = Some(tokio::spawn(async move {
+            handle.cookbook_worker(ports, checker).await;
+        }));
+    }
+
+    async fn stop_cookbook_bound(&self, bound: CookbookBound) -> bool {
+        let servers_stopped = tokio::time::timeout(ROLLBACK_TIMEOUT, async {
+            bound.http.shutdown().await;
+            bound.tls.shutdown().await;
+        })
+        .await
+        .is_ok();
+        let context_stopped = tokio::time::timeout(ROLLBACK_TIMEOUT, bound.context.shutdown())
+            .await
+            .is_ok_and(|stopped| stopped);
+        servers_stopped && context_stopped
+    }
+
+    fn publish_cookbook_for(&self, generation: u64, state: CoreState) {
+        self.publish_cookbook_observation(generation, state, self.current_observation());
+    }
+
+    fn publish_cookbook_observation(&self, generation: u64, state: CoreState, observation: u64) {
+        let slots = self.lock_slots();
+        if slots.generation != generation {
+            return;
+        }
+        let selection = self
+            .inner
+            .cookbook_selection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !selection
+            .as_ref()
+            .is_some_and(|(selected, _)| *selected == generation)
+        {
+            return;
+        }
+        let mut forwarding = lock_forwarding(&self.inner);
+        forwarding.cookbook = (state, observation);
+        drop(forwarding);
+        drop(selection);
+        drop(slots);
+        self.notify_ownership();
+    }
+
+    fn publish_auth_chat(&self, auth: CoreState, chat: CoreState, observation: u64) {
+        let mut forwarding = lock_forwarding(&self.inner);
+        forwarding.auth = (auth, observation);
+        forwarding.chat = (chat, observation);
+        drop(forwarding);
+        self.notify_ownership();
+    }
+
+    async fn cookbook_worker(self, ports: (u16, u16), checker: Arc<dyn PortHolderChecker>) {
+        let mut bound: Option<CookbookBound> = None;
+        let mut pending: Option<(u64, CookbookContext, super::cookbook::tls::TlsMaterial)> = None;
+        let mut attempted_generation = None;
+        loop {
+            if self.inner.stop.load(Ordering::SeqCst) {
+                if let Some(old) = bound.take() {
+                    if !self.stop_cookbook_bound(old).await {
+                        return;
+                    }
+                }
+                if let Some((_, context, _)) = pending.take() {
+                    if !tokio::time::timeout(ROLLBACK_TIMEOUT, context.shutdown())
+                        .await
+                        .is_ok_and(|stopped| stopped)
+                    {
+                        return;
+                    }
+                }
+                return;
+            }
+
+            let changed = self.inner.cookbook_changed.notified();
+            tokio::pin!(changed);
+            let selected = self
+                .inner
+                .cookbook_selection
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+
+            if let Some((generation, config)) = selected {
+                if pending
+                    .as_ref()
+                    .is_some_and(|(current, _, _)| *current != generation)
+                {
+                    let (_, context, _) = pending.take().expect("checked above");
+                    if !tokio::time::timeout(ROLLBACK_TIMEOUT, context.shutdown())
+                        .await
+                        .is_ok_and(|stopped| stopped)
+                    {
+                        self.publish_cookbook_for(generation, CoreState::Failed);
+                        return;
+                    }
+                }
+                if bound
+                    .as_ref()
+                    .is_some_and(|current| current.generation != generation)
+                {
+                    let old = bound.take().expect("checked above");
+                    if !self.stop_cookbook_bound(old).await {
+                        self.publish_cookbook_for(generation, CoreState::Failed);
+                        return;
+                    }
+                    attempted_generation = None;
+                    continue;
+                }
+                if attempted_generation != Some(generation) && bound.is_none() {
+                    let Some(cookbook) = config.cookbook.clone() else {
+                        self.publish_cookbook_for(generation, CoreState::Failed);
+                        attempted_generation = Some(generation);
+                        continue;
+                    };
+                    let tls_material = cookbook.tls.clone();
+                    let context = match pending.take() {
+                        Some((current, context, _)) if current == generation => context,
+                        _ => match build_cookbook_context((self.inner.cookbook_deps_factory)(
+                            cookbook.paths,
+                            config.hf_token.clone(),
+                        ))
+                        .await
+                        {
+                            Ok(context) => context,
+                            Err(_) => {
+                                self.publish_cookbook_for(generation, CoreState::Failed);
+                                attempted_generation = Some(generation);
+                                continue;
+                            }
+                        },
+                    };
+                    if self.generation() != generation || self.inner.stop.load(Ordering::SeqCst) {
+                        if !tokio::time::timeout(ROLLBACK_TIMEOUT, context.shutdown())
+                            .await
+                            .is_ok_and(|stopped| stopped)
+                        {
+                            self.publish_cookbook_for(generation, CoreState::Failed);
+                            return;
+                        }
+                        continue;
+                    }
+                    let router = generation_gated_router(
+                        cookbook_router(context.clone(), &config.service_key),
+                        generation,
+                        self.inner.cookbook_generation.clone(),
+                    );
+                    let observation = self.current_observation();
+                    let http_result = crate::server::serve_router(router.clone(), ports.0).await;
+                    let tls_router = super::cookbook::tls::read_only_router(router);
+                    let tls_result =
+                        crate::server::serve_tls_router(tls_router, ports.1, &tls_material).await;
+                    match (http_result, tls_result) {
+                        (Ok(http), Ok(tls)) => {
+                            if self.generation() == generation
+                                && !self.inner.stop.load(Ordering::SeqCst)
+                            {
+                                bound = Some(CookbookBound {
+                                    generation,
+                                    context,
+                                    http,
+                                    tls,
+                                });
+                                attempted_generation = Some(generation);
+                                self.publish_cookbook_for(generation, CoreState::Listening);
+                                continue;
+                            }
+                            shutdown_bounded(http).await;
+                            shutdown_bounded(tls).await;
+                            if !tokio::time::timeout(ROLLBACK_TIMEOUT, context.shutdown())
+                                .await
+                                .is_ok_and(|stopped| stopped)
+                            {
+                                self.publish_cookbook_for(generation, CoreState::Failed);
+                                return;
+                            }
+                            continue;
+                        }
+                        (http, tls) => {
+                            let state =
+                                if tls.as_ref().is_err_and(|error| {
+                                    error.kind() == std::io::ErrorKind::AddrInUse
+                                }) {
+                                    // 8006 is never a Docker-owned legacy port:
+                                    // its conflict always wins over any 8004 result.
+                                    CoreState::PortBusy { by_docker: false }
+                                } else if http.as_ref().is_err_and(|error| {
+                                    error.kind() == std::io::ErrorKind::AddrInUse
+                                }) {
+                                    let by_docker = ports.0 != 0
+                                        && checker
+                                            .docker_holds(Kind::Cookbook.service(), ports.0)
+                                            .await;
+                                    CoreState::PortBusy { by_docker }
+                                } else {
+                                    CoreState::Failed
+                                };
+                            if let Ok(http) = http {
+                                shutdown_bounded(http).await;
+                            }
+                            if let Ok(tls) = tls {
+                                shutdown_bounded(tls).await;
+                            }
+                            pending = Some((generation, context, tls_material));
+                            self.publish_cookbook_observation(generation, state, observation);
+                            attempted_generation = None;
+                        }
+                    }
+                }
+            } else if let Some(old) = bound.take() {
+                if !self.stop_cookbook_bound(old).await {
+                    return;
+                }
+                attempted_generation = None;
+                continue;
+            } else if let Some((_, context, _)) = pending.take() {
+                if !tokio::time::timeout(ROLLBACK_TIMEOUT, context.shutdown())
+                    .await
+                    .is_ok_and(|stopped| stopped)
+                {
+                    return;
+                }
+                attempted_generation = None;
+                continue;
+            }
+
+            tokio::select! {
+                _ = &mut changed => {},
+                _ = tokio::time::sleep(self.inner.bind_retry) => {},
+            }
+        }
+    }
+
     pub async fn run_bind_loop(
         self,
         auth_port: u16,
         chat_port: u16,
+        cookbook_ports: (u16, u16),
         checker: Arc<dyn PortHolderChecker>,
     ) {
+        self.start_cookbook_worker(cookbook_ports, checker.clone());
         while !self.inner.stop.load(Ordering::SeqCst) {
             // Stamp the whole cycle (binds + docker checks) with the
             // observation generation current at its start: a retirement
@@ -854,9 +1249,12 @@ impl CoreHandle {
                         shutdown_bounded(chat_server).await;
                         return;
                     }
-                    *slot = Some((auth_server, chat_server));
+                    *slot = Some(BoundServers {
+                        auth: auth_server,
+                        chat: chat_server,
+                    });
                     drop(slot);
-                    self.publish_states(CoreState::Listening, obs, CoreState::Listening, obs);
+                    self.publish_auth_chat(CoreState::Listening, CoreState::Listening, obs);
                     return;
                 }
                 (auth_res, chat_res) => {
@@ -887,7 +1285,7 @@ impl CoreHandle {
                     if let Ok(server) = chat_res {
                         shutdown_bounded(server).await;
                     }
-                    self.publish_states(auth_state, obs, chat_state, obs);
+                    self.publish_auth_chat(auth_state, chat_state, obs);
                 }
             }
             if self.sleep_sliced(None, None, self.inner.bind_retry).await {
@@ -899,18 +1297,35 @@ impl CoreHandle {
     /// Takes the bound servers (if any) down, bounded: a dying
     /// connection must not keep the process alive past exit.
     pub async fn shutdown_servers_bounded(&self, bound: Duration) {
+        let deadline = tokio::time::Instant::now() + bound;
         let servers = self
             .inner
             .servers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if let Some((auth, chat)) = servers {
-            let _ = tokio::time::timeout(bound, async move {
-                auth.shutdown().await;
-                chat.shutdown().await;
+        if let Some(servers) = servers {
+            let _ = tokio::time::timeout_at(deadline, async move {
+                servers.auth.shutdown().await;
+                servers.chat.shutdown().await;
             })
             .await;
+        }
+        let worker = self
+            .inner
+            .cookbook_worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(mut worker) = worker {
+            if tokio::time::timeout_at(deadline, &mut worker)
+                .await
+                .is_err()
+            {
+                // A worker that outlives the overall shutdown budget must
+                // not be able to publish a replacement listener later.
+                worker.abort();
+            }
         }
     }
 }
@@ -934,7 +1349,59 @@ fn loopback_redis(port: u16) -> RedisTarget {
 
 #[cfg(test)]
 mod tests {
+    include!("lifecycle/ownership_tests.rs");
     use super::*;
+    include!("lifecycle/task12_tests.rs");
+
+    #[test]
+    fn cookbook_state_details_name_service_and_port() {
+        let state = CoreState::PortBusy { by_docker: false };
+        assert_eq!(
+            state.unavailable_detail("Cookbook", 8004).as_deref(),
+            Some("Another program is using port 8004.")
+        );
+        assert_eq!(
+            Kind::Cookbook.api_body(),
+            serde_json::json!({"msg":"cookbook"})
+        );
+    }
+
+    #[test]
+    fn forwarding_snapshot_delivers_one_coherent_ownership_struct() {
+        let handle = CoreHandle::new();
+        let sink = Arc::new(RecordOwnershipSink::default());
+        handle.set_ownership_sink(sink.clone());
+        let obs = handle.current_observation();
+
+        handle.publish_states(
+            CoreState::Listening,
+            obs,
+            CoreState::PortBusy { by_docker: true },
+            obs,
+            CoreState::PortBusy { by_docker: false },
+            obs,
+        );
+
+        assert_eq!(
+            sink.events.lock().unwrap().last(),
+            Some(&Ownership {
+                auth: true,
+                chat: true,
+                cookbook: false,
+            })
+        );
+    }
+
+    #[derive(Default)]
+    struct RecordOwnershipSink {
+        events: Mutex<Vec<Ownership>>,
+    }
+
+    impl OwnershipSink for RecordOwnershipSink {
+        fn set_core_ownership(&self, ownership: Ownership) {
+            self.events.lock().unwrap().push(ownership);
+        }
+    }
     use crate::core::chat::FakeChatStore;
     use crate::core::conversations::ConversationRecord;
     use crate::core::firebase::{VerifiedToken, VerifyError};
@@ -1050,7 +1517,305 @@ mod tests {
             redis: loopback_redis(redis_port),
             service_key: Secret::new(service_key),
             project_id: "proj-test".to_string(),
+            cookbook: None,
+            hf_token: None,
         }
+    }
+
+    fn test_cookbook_config(config: &mut CoreConfig, root: &std::path::Path) {
+        let paths = super::super::cookbook::paths::CookbookPaths::new(root.to_path_buf())
+            .expect("temporary Cookbook paths");
+        let tls = super::super::cookbook::tls::ensure_material(&paths.tls_dir())
+            .expect("temporary Cookbook TLS material");
+        config.cookbook = Some(super::super::config::CookbookRuntimeConfig { paths, tls });
+    }
+
+    async fn cookbook_get(port: u16, path: &str, key: &str) -> Option<(u16, String)> {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .ok()?;
+        stream
+            .write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nx-nexus-service-key: {key}\r\nConnection: close\r\n\r\n").as_bytes(),
+            )
+            .await
+            .ok()?;
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).await.ok()?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let (head, body) = text.split_once("\r\n\r\n")?;
+        let status = head.split_whitespace().nth(1)?.parse().ok()?;
+        Some((status, body.to_string()))
+    }
+
+    async fn cookbook_tls_get(
+        port: u16,
+        path: &str,
+        key: &str,
+        pinned_cert: &str,
+    ) -> Result<(u16, String), String> {
+        let mut roots = rustls::RootCertStore::empty();
+        let certificate = rustls::pki_types::CertificateDer::from(
+            super::super::cookbook::tls::certificate_der(pinned_cert)
+                .map_err(|error| error.to_string())?,
+        );
+        roots.add(certificate).map_err(|error| error.to_string())?;
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|error| error.to_string())?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .map_err(|error| error.to_string())?;
+        let name = rustls::pki_types::ServerName::try_from("localhost")
+            .map_err(|error| error.to_string())?;
+        let mut stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(name, stream)
+            .await
+            .map_err(|error| error.to_string())?;
+        stream
+            .write_all(
+                format!(
+                    "GET {path} HTTP/1.1\r\nHost: localhost\r\nx-nexus-service-key: {key}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut bytes = Vec::new();
+        stream
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|error| error.to_string())?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let (head, body) = text
+            .split_once("\r\n\r\n")
+            .ok_or_else(|| "missing HTTP response separator".to_string())?;
+        let status = head
+            .split_whitespace()
+            .nth(1)
+            .ok_or_else(|| "missing HTTP status".to_string())?
+            .parse()
+            .map_err(|error: std::num::ParseIntError| error.to_string())?;
+        Ok((status, body.to_string()))
+    }
+
+    #[tokio::test]
+    async fn cookbook_binds_when_config_arrives_after_auth_bind_loop_returns() {
+        let auth_port = spare_port();
+        let chat_port = spare_port();
+        let cookbook_port = spare_port();
+        let handle = CoreHandle::with_seams(
+            Script::new(vec![]).connector(),
+            verifier_factory(),
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+        );
+        handle
+            .clone()
+            .run_bind_loop(
+                auth_port,
+                chat_port,
+                (cookbook_port, 0),
+                Arc::new(FakeChecker {
+                    auth: false,
+                    chat: false,
+                }),
+            )
+            .await;
+        assert_eq!(handle.auth_state(), CoreState::Listening);
+        assert_eq!(handle.cookbook_state(), CoreState::Starting);
+
+        let root =
+            std::env::temp_dir().join(format!("nexus-cookbook-late-config-{}", std::process::id()));
+        let mut config = test_config(spare_port(), "late-key");
+        test_cookbook_config(&mut config, &root);
+        handle.apply_config(config);
+
+        until("late Cookbook listener", || {
+            handle.cookbook_state() == CoreState::Listening
+        })
+        .await;
+        let (status, body) = cookbook_get(cookbook_port, "/api", "")
+            .await
+            .expect("Cookbook listener answers");
+        assert_eq!(status, 200);
+        assert!(body.contains("\"msg\":\"cookbook\""), "{body}");
+        handle.stop();
+        handle
+            .shutdown_servers_bounded(Duration::from_secs(3))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn cookbook_route_survives_auth_database_connection() {
+        let redis_port = start_stub_redis().await;
+        let auth_port = spare_port();
+        let chat_port = spare_port();
+        let cookbook_port = spare_port();
+        let handle = CoreHandle::with_seams(
+            Script::new(vec![Step::Ready(working_core("connected").await)]).connector(),
+            verifier_factory(),
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+        );
+        let root =
+            std::env::temp_dir().join(format!("nexus-cookbook-after-auth-{}", std::process::id()));
+        let mut config = test_config(redis_port, "route-key");
+        test_cookbook_config(&mut config, &root);
+        handle.apply_config(config);
+        handle
+            .clone()
+            .run_bind_loop(
+                auth_port,
+                chat_port,
+                (cookbook_port, 0),
+                Arc::new(FakeChecker {
+                    auth: false,
+                    chat: false,
+                }),
+            )
+            .await;
+        until("auth database connection", || {
+            // The test connector returns immediately; this is a liveness
+            // condition on the existing init task, not a network probe.
+            handle.is_configured()
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (status, body) = cookbook_get(cookbook_port, "/cached", "route-key")
+            .await
+            .expect("Cookbook route remains mounted");
+        assert_eq!(status, 200, "{body}");
+        handle.stop();
+        handle
+            .shutdown_servers_bounded(Duration::from_secs(3))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn cookbook_retries_after_its_http_port_is_released() {
+        let held = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cookbook_port = held.local_addr().unwrap().port();
+        let handle = CoreHandle::with_seams(
+            Arc::new(|_, _| Box::pin(async { Err(()) })),
+            verifier_factory(),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+        );
+        let root =
+            std::env::temp_dir().join(format!("nexus-cookbook-retry-{}", std::process::id()));
+        let mut config = test_config(spare_port(), "retry-key");
+        test_cookbook_config(&mut config, &root);
+        handle.apply_config(config);
+        handle
+            .clone()
+            .run_bind_loop(
+                spare_port(),
+                spare_port(),
+                (cookbook_port, 0),
+                Arc::new(FakeChecker {
+                    auth: false,
+                    chat: false,
+                }),
+            )
+            .await;
+
+        until("Cookbook port busy", || {
+            handle.cookbook_state() == CoreState::PortBusy { by_docker: false }
+        })
+        .await;
+        drop(held);
+        until("Cookbook retry bind", || {
+            handle.cookbook_state() == CoreState::Listening
+        })
+        .await;
+        let (status, body) = cookbook_get(cookbook_port, "/api", "")
+            .await
+            .expect("Cookbook listener answers after retry");
+        assert_eq!(status, 200, "{body}");
+        handle.stop();
+        handle
+            .shutdown_servers_bounded(Duration::from_secs(3))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn folder_switch_changes_tls_material_and_old_pin_fails_closed() {
+        let http_port = spare_port();
+        let tls_port = spare_port();
+        let root_a =
+            std::env::temp_dir().join(format!("nexus-cookbook-tls-a-{}", std::process::id()));
+        let root_b =
+            std::env::temp_dir().join(format!("nexus-cookbook-tls-b-{}", std::process::id()));
+        let mut config_a = test_config(spare_port(), "tls-key-a");
+        test_cookbook_config(&mut config_a, &root_a);
+        let old_cert = config_a.cookbook.as_ref().unwrap().tls.cert_pem.clone();
+        let mut config_b = test_config(spare_port(), "tls-key-b");
+        test_cookbook_config(&mut config_b, &root_b);
+        let new_cert = config_b.cookbook.as_ref().unwrap().tls.cert_pem.clone();
+        assert_ne!(old_cert, new_cert, "folder roots get distinct TLS pins");
+
+        let handle = CoreHandle::with_seams(
+            Arc::new(|_, _| Box::pin(async { Err(()) })),
+            verifier_factory(),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+        );
+        handle.apply_config(config_a);
+        handle
+            .clone()
+            .run_bind_loop(
+                spare_port(),
+                spare_port(),
+                (http_port, tls_port),
+                Arc::new(FakeChecker {
+                    auth: false,
+                    chat: false,
+                }),
+            )
+            .await;
+        until("first Cookbook TLS listener", || {
+            handle.cookbook_state() == CoreState::Listening
+        })
+        .await;
+        let (status, _) = cookbook_tls_get(tls_port, "/serve/active", "tls-key-a", &old_cert)
+            .await
+            .expect("the old folder pin connects");
+        assert_eq!(status, 200);
+
+        handle.apply_config(config_b);
+        // The old listener's router is revoked synchronously, before its
+        // store/download shutdown and replacement bind can complete.
+        if let Some((status, _)) = cookbook_get(http_port, "/api", "tls-key-a").await {
+            assert_eq!(status, 503, "old HTTP generation must fail closed");
+        }
+        until("replacement Cookbook TLS listener", || {
+            handle.cookbook_state() == CoreState::Listening
+        })
+        .await;
+        assert!(
+            cookbook_tls_get(tls_port, "/serve/active", "tls-key-b", &old_cert)
+                .await
+                .is_err(),
+            "the old pin must reject the replacement certificate"
+        );
+        let (status, _) = cookbook_tls_get(tls_port, "/serve/active", "tls-key-b", &new_cert)
+            .await
+            .expect("the new folder pin connects");
+        assert_eq!(status, 200);
+        let (status, _) = cookbook_tls_get(tls_port, "/system", "tls-key-b", &new_cert)
+            .await
+            .expect("TLS rejects the keyed system route");
+        assert_eq!(status, 404);
+
+        handle.stop();
+        handle
+            .shutdown_servers_bounded(Duration::from_secs(3))
+            .await;
     }
 
     // A stub RESP Redis (the pattern tests/auth.rs uses) so a recovered
@@ -1121,6 +1886,45 @@ mod tests {
         let status = response.status();
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn old_cookbook_router_is_revoked_before_worker_shutdown() {
+        let current = Arc::new(AtomicU64::new(7));
+        let router = generation_gated_router(
+            Router::new().route("/secret", axum::routing::get(|| async { "old-folder" })),
+            7,
+            current.clone(),
+        );
+        let (status, body) = call(&router, request(Method::GET, "/secret", &[], "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "old-folder");
+
+        current.store(8, Ordering::SeqCst);
+        let (status, _) = call(&router, request(Method::GET, "/secret", &[], "")).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn stale_cookbook_failure_cannot_overwrite_new_generation_listening() {
+        let handle = CoreHandle::new();
+        let mut first = test_config(spare_port(), "first");
+        first.cookbook = None;
+        handle.apply_config(first);
+        let old_generation = handle.generation();
+        let mut second = test_config(spare_port(), "second");
+        let root =
+            std::env::temp_dir().join(format!("nexus-cookbook-selection-{}", std::process::id()));
+        test_cookbook_config(&mut second, &root);
+        handle.apply_config(second);
+        let current_generation = handle.generation();
+        assert!(current_generation > old_generation);
+
+        handle.publish_cookbook_for(old_generation, CoreState::Failed);
+        handle.publish_cookbook_for(current_generation, CoreState::Listening);
+        handle.publish_cookbook_for(old_generation, CoreState::Failed);
+        assert_eq!(handle.cookbook_state(), CoreState::Listening);
+        handle.stop();
     }
 
     async fn auth_call(handle: &CoreHandle, request: Request<Body>) -> (StatusCode, String) {
@@ -1458,6 +2262,7 @@ mod tests {
                 .run_bind_loop(
                     auth_port,
                     chat_port,
+                    (0, 0),
                     Arc::new(FakeChecker {
                         auth: false,
                         chat: true,
@@ -1517,6 +2322,7 @@ mod tests {
                 .run_bind_loop(
                     auth_port,
                     spare_port(),
+                    (0, 0),
                     Arc::new(FakeChecker {
                         auth: false,
                         chat: false,
@@ -1659,6 +2465,7 @@ mod tests {
                 .run_bind_loop(
                     auth_port,
                     chat_port,
+                    (0, 0),
                     Arc::new(FakeChecker {
                         auth: false,
                         chat: false,
@@ -1698,11 +2505,11 @@ mod tests {
     }
 
     impl OwnershipSink for RecordSink {
-        fn set_core_ownership(&self, auth_allowed: bool, chat_allowed: bool) {
+        fn set_core_ownership(&self, ownership: Ownership) {
             self.events
                 .lock()
                 .unwrap()
-                .push((auth_allowed, chat_allowed));
+                .push((ownership.auth, ownership.chat));
             self.changed.notify_waiters();
         }
     }
@@ -1762,6 +2569,8 @@ mod tests {
             obs0,
             CoreState::Listening,
             obs0,
+            CoreState::Failed,
+            obs0,
         );
         assert_eq!(last_event(&sink), (true, true));
 
@@ -1782,6 +2591,8 @@ mod tests {
             CoreState::PortBusy { by_docker: true },
             obs1,
             CoreState::PortBusy { by_docker: true },
+            obs1,
+            CoreState::Failed,
             obs1,
         );
         assert_eq!(
@@ -1805,6 +2616,8 @@ mod tests {
             obs2,
             CoreState::PortBusy { by_docker: true },
             obs2,
+            CoreState::Failed,
+            obs2,
         );
         assert_eq!(
             last_event(&sink),
@@ -1817,7 +2630,14 @@ mod tests {
         handle.stop();
         assert_eq!(last_event(&sink), (false, false));
         let obs3 = handle.current_observation();
-        handle.publish_states(CoreState::Listening, obs3, CoreState::Listening, obs3);
+        handle.publish_states(
+            CoreState::Listening,
+            obs3,
+            CoreState::Listening,
+            obs3,
+            CoreState::Listening,
+            obs3,
+        );
         assert_eq!(
             last_event(&sink),
             (false, false),
@@ -1875,7 +2695,7 @@ mod tests {
         let loop_handle = handle.clone();
         let bind = tokio::spawn(async move {
             loop_handle
-                .run_bind_loop(auth_port, chat_port, checker)
+                .run_bind_loop(auth_port, chat_port, (0, 0), checker)
                 .await;
         });
         // The loop is paused inside its first cycle at the auth docker
@@ -1959,7 +2779,7 @@ mod tests {
         let loop_handle = handle.clone();
         let bind = tokio::spawn(async move {
             loop_handle
-                .run_bind_loop(auth_port, chat_port, checker)
+                .run_bind_loop(auth_port, chat_port, (0, 0), checker)
                 .await;
         });
         // The bind cycle is inside its docker check — an observation
@@ -2024,6 +2844,8 @@ mod tests {
             obs0,
             CoreState::PortBusy { by_docker: true },
             obs0,
+            CoreState::Failed,
+            obs0,
         );
         assert_eq!(last_event(&sink), (true, true));
 
@@ -2066,6 +2888,8 @@ mod tests {
             obs_after_handoff,
             CoreState::PortBusy { by_docker: true },
             obs_after_handoff,
+            CoreState::Failed,
+            obs_after_handoff,
         );
         assert_eq!(
             last_event(&sink),
@@ -2081,6 +2905,8 @@ mod tests {
             obs_after_handoff,
             CoreState::PortBusy { by_docker: true },
             obs_after_handoff,
+            CoreState::Failed,
+            obs_after_handoff,
         );
         assert_eq!(
             last_event(&sink),
@@ -2094,6 +2920,8 @@ mod tests {
             CoreState::PortBusy { by_docker: true },
             fresh,
             CoreState::PortBusy { by_docker: true },
+            fresh,
+            CoreState::Failed,
             fresh,
         );
         assert_eq!(

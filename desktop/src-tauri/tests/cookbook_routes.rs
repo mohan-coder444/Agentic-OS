@@ -2068,6 +2068,32 @@ async fn ollama_wire_delete_sends_the_api_delete_for_the_tag() {
 }
 
 #[tokio::test]
+async fn ollama_wire_preserves_colon_digest_and_reads_show_parameters() {
+    let (port, task) = serve_once_capturing(ok_reply(
+        r#"{"modelfile":"FROM /models/blobs/sha256-abcdef\n","parameters":"temperature 0.6\nnum_ctx 4096\n"}"#,
+    ))
+    .await;
+    let client = HttpOllama::loopback(port);
+    assert_eq!(
+        client.show_parameters("cb-model-q4-0").await,
+        Ok("temperature 0.6\nnum_ctx 4096\n".into())
+    );
+    let request = task.await.expect("server task");
+    let text = String::from_utf8_lossy(&request);
+    assert!(text.starts_with("POST /api/show HTTP/1.1\r\n"), "{text}");
+
+    let (port, task) = serve_once_capturing(ok_reply("{}")).await;
+    let client = HttpOllama::loopback(port);
+    assert_eq!(client.has_blob("sha256:abcdef").await, Ok(true));
+    let request = task.await.expect("server task");
+    let text = String::from_utf8_lossy(&request);
+    assert!(
+        text.starts_with("HEAD /api/blobs/sha256:abcdef HTTP/1.1\r\n"),
+        "wire path must retain the colon digest: {text}"
+    );
+}
+
+#[tokio::test]
 async fn ollama_wire_delete_treats_404_as_already_removed() {
     let (port, task) = serve_once_capturing(
         b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),

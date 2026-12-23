@@ -1364,6 +1364,36 @@ fn checked_file(path: &Path, write: bool) -> io::Result<File> {
     Ok(file)
 }
 
+/// Opens a completed file in Cookbook's managed tree while pinning each
+/// containing directory against replacement for the caller's operation.
+pub(crate) fn open_managed_file(root: &Path, path: &Path) -> io::Result<(Vec<File>, File)> {
+    let root_handle = pin_dir(root)?;
+    let relative = path.strip_prefix(root).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file is outside managed storage",
+        )
+    })?;
+    if relative
+        .components()
+        .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid managed file path",
+        ));
+    }
+    let mut parents = pin_parents(root, path).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file is outside managed storage",
+        )
+    })?;
+    let file = checked_file(path, false)?;
+    parents.push(root_handle);
+    Ok((parents, file))
+}
+
 #[cfg(windows)]
 fn single_link(file: &File) -> io::Result<bool> {
     use std::os::windows::io::AsRawHandle;

@@ -13,7 +13,6 @@
 // with `keep_alive` 0 (unload) or `"30m"` (load) — over the same loopback
 // client, with Python's 30 s / 120 s / 600 s bounds.
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -113,18 +112,17 @@ pub trait OllamaApi: Send + Sync {
         let _ = digest;
         Box::pin(async { Err(OllamaError::Unreachable) })
     }
-    /// Streams `path` to `POST /api/blobs/<digest>` in 4 MiB chunks, calling
-    /// `progress` with the bytes sent so far and stopping when `cancelled`
-    /// reports the job's flag. The file is read on the caller's task; the
-    /// caller bounds the whole upload (600 s, as RC3's httpx did).
+    /// Streams the already-verified file handle to `POST /api/blobs/<digest>`
+    /// in 4 MiB chunks, calling `progress` with bytes sent so far and stopping
+    /// when `cancelled` reports the job's flag. The caller bounds the upload.
     fn push_blob<'a>(
         &'a self,
         digest: &'a str,
-        path: &'a std::path::Path,
+        file: std::fs::File,
         progress: Arc<dyn Fn(u64) + Send + Sync>,
         cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> BoxFut<'a, Result<(), OllamaError>> {
-        let _ = (digest, path, progress, cancelled);
+        let _ = (digest, file, progress, cancelled);
         Box::pin(async { Err(OllamaError::Unreachable) })
     }
     /// `POST /api/create` with the file map and run parameters; succeeds only
@@ -144,6 +142,11 @@ pub trait OllamaApi: Send + Sync {
     fn show_modelfile(&self, name: &str) -> BoxFut<'_, Result<String, OllamaError>> {
         let _ = name;
         Box::pin(async { Err(OllamaError::Status(404)) })
+    }
+    /// The effective `parameters` table returned by `POST /api/show`.
+    fn show_parameters(&self, name: &str) -> BoxFut<'_, Result<String, OllamaError>> {
+        let _ = name;
+        Box::pin(async { Err(OllamaError::Invalid) })
     }
 }
 
@@ -341,7 +344,7 @@ impl HttpOllama {
     async fn push_blob_file(
         &self,
         digest: &str,
-        path: &Path,
+        file: std::fs::File,
         progress: Arc<dyn Fn(u64) + Send + Sync>,
         cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<(), OllamaError> {
@@ -354,9 +357,7 @@ impl HttpOllama {
             progress: Arc<dyn Fn(u64) + Send + Sync>,
             cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
         }
-        let file = tokio::fs::File::open(path)
-            .await
-            .map_err(|_| OllamaError::Invalid)?;
+        let file = tokio::fs::File::from_std(file);
         let state = Upload {
             file,
             buffer: vec![0u8; UPLOAD_CHUNK],
@@ -486,6 +487,10 @@ impl HttpOllama {
     }
 
     async fn show_modelfile_text(&self, name: &str) -> Result<String, OllamaError> {
+        Ok(self.show_model(name).await?.0)
+    }
+
+    async fn show_model(&self, name: &str) -> Result<(String, String), OllamaError> {
         let client: WriteClient = Client::builder(TokioExecutor::new()).build(HttpConnector::new());
         let payload =
             serde_json::to_vec(&json!({"model": name})).map_err(|_| OllamaError::Invalid)?;
@@ -519,11 +524,18 @@ impl HttpOllama {
             return Err(OllamaError::Status(status));
         }
         let value: Value = serde_json::from_slice(&bytes).map_err(|_| OllamaError::Invalid)?;
-        value
-            .get("modelfile")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .ok_or(OllamaError::Invalid)
+        Ok((
+            value
+                .get("modelfile")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or(OllamaError::Invalid)?,
+            value
+                .get("parameters")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or(OllamaError::Invalid)?,
+        ))
     }
 
     async fn read_tags(&self) -> Result<Vec<OllamaModel>, OllamaError> {
@@ -606,14 +618,13 @@ impl OllamaApi for HttpOllama {
     fn push_blob<'a>(
         &'a self,
         digest: &'a str,
-        path: &'a Path,
+        file: std::fs::File,
         progress: Arc<dyn Fn(u64) + Send + Sync>,
         cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> BoxFut<'a, Result<(), OllamaError>> {
         let digest = digest.to_string();
-        let path = path.to_path_buf();
         Box::pin(async move {
-            self.push_blob_file(&digest, &path, progress, cancelled)
+            self.push_blob_file(&digest, file, progress, cancelled)
                 .await
         })
     }
@@ -633,6 +644,15 @@ impl OllamaApi for HttpOllama {
     fn show_modelfile(&self, name: &str) -> BoxFut<'_, Result<String, OllamaError>> {
         let name = name.to_string();
         Box::pin(async move { self.show_modelfile_text(&name).await })
+    }
+
+    fn show_parameters(&self, name: &str) -> BoxFut<'_, Result<String, OllamaError>> {
+        let name = name.to_string();
+        Box::pin(async move {
+            self.show_model(&name)
+                .await
+                .map(|(_, parameters)| parameters)
+        })
     }
 }
 

@@ -4,7 +4,7 @@
 // the host would, so collision/reuse decisions are pinned deterministically.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -71,10 +71,12 @@ struct FakeState {
     blobs: HashSet<String>,
     // Bare model name (no `:latest`) → modelfile text.
     modelfiles: HashMap<String, String>,
+    parameters: HashMap<String, String>,
     created: Vec<CreateCall>,
     push_calls: usize,
     create_calls: usize,
     fail_push: bool,
+    appear_on_push: Option<(String, String)>,
     create_mode: CreateMode,
 }
 
@@ -105,6 +107,28 @@ fn modelfile_for(digest: &str, parameters: &Map<String, Value>) -> String {
     text
 }
 
+fn test_defaults() -> Map<String, Value> {
+    Map::from_iter([
+        ("temperature".into(), json!(0.6)),
+        ("top_p".into(), json!(0.95)),
+        ("top_k".into(), json!(20)),
+        ("min_p".into(), json!(0.05)),
+        ("repeat_penalty".into(), json!(1.05)),
+        ("presence_penalty".into(), json!(0.0)),
+        ("frequency_penalty".into(), json!(0.0)),
+        ("seed".into(), json!(-1)),
+        ("num_predict".into(), json!(-1)),
+        ("num_ctx".into(), json!(4096)),
+        ("num_batch".into(), json!(512)),
+        ("num_keep".into(), json!(4)),
+        ("use_mmap".into(), json!(true)),
+        ("num_gpu".into(), json!(999)),
+        ("num_thread".into(), json!(8)),
+        ("main_gpu".into(), json!(0)),
+        ("repeat_last_n".into(), json!(64)),
+    ])
+}
+
 impl FakeOllama {
     fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -113,10 +137,12 @@ impl FakeOllama {
                 tags: Vec::new(),
                 blobs: HashSet::new(),
                 modelfiles: HashMap::new(),
+                parameters: HashMap::new(),
                 created: Vec::new(),
                 push_calls: 0,
                 create_calls: 0,
                 fail_push: false,
+                appear_on_push: None,
                 create_mode: CreateMode::Ok,
             }),
             parked: AtomicBool::new(false),
@@ -130,6 +156,19 @@ impl FakeOllama {
 
     fn set_fail_push(&self, fail: bool) {
         self.state.lock().unwrap().fail_push = fail;
+    }
+
+    fn set_parameters_text(&self, name: &str, text: Option<&str>) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(text) = text {
+            state.parameters.insert(bare(name), text.to_string());
+        } else {
+            state.parameters.remove(&bare(name));
+        }
+    }
+
+    fn set_appear_on_push(&self, name: &str, digest: &str) {
+        self.state.lock().unwrap().appear_on_push = Some((name.to_string(), digest.to_string()));
     }
 
     fn set_create_mode(&self, mode: CreateMode) {
@@ -146,6 +185,15 @@ impl FakeOllama {
 
     /// A live model whose modelfile names `from_bytes` weights.
     fn seed_model(&self, name: &str, from_bytes: &[u8]) {
+        self.seed_model_with_parameters(name, from_bytes, &test_defaults());
+    }
+
+    fn seed_model_with_parameters(
+        &self,
+        name: &str,
+        from_bytes: &[u8],
+        parameters: &Map<String, Value>,
+    ) {
         let mut state = self.state.lock().unwrap();
         let tag = full_tag(name);
         if !state.tags.iter().any(|model| model.name == tag) {
@@ -155,9 +203,19 @@ impl FakeOllama {
                 digest: None,
             });
         }
+        let mut effective = test_defaults();
+        effective.extend(parameters.clone());
         state.modelfiles.insert(
             bare(name),
-            modelfile_for(&blob_digest(from_bytes), &Map::new()),
+            modelfile_for(&blob_digest(from_bytes), &effective),
+        );
+        state.parameters.insert(
+            bare(name),
+            effective
+                .iter()
+                .map(|(key, value)| format!("{key} {value}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
         );
         state.blobs.insert(blob_digest(from_bytes));
     }
@@ -248,7 +306,7 @@ impl OllamaApi for FakeOllama {
     fn push_blob<'a>(
         &'a self,
         digest: &'a str,
-        path: &'a Path,
+        mut file: std::fs::File,
         progress: Arc<dyn Fn(u64) + Send + Sync>,
         cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> BoxFut<'a, Result<(), OllamaError>> {
@@ -264,8 +322,9 @@ impl OllamaApi for FakeOllama {
             } else if cancelled() {
                 Err(OllamaError::Unreachable)
             } else {
-                match std::fs::read(path) {
-                    Ok(bytes) => {
+                let mut bytes = Vec::new();
+                match std::io::Read::read_to_end(&mut file, &mut bytes) {
+                    Ok(_) => {
                         let mut sent = 0u64;
                         for chunk in bytes.chunks(4 * 1024 * 1024) {
                             if cancelled() {
@@ -278,6 +337,21 @@ impl OllamaApi for FakeOllama {
                             Err(OllamaError::Unreachable)
                         } else {
                             state.blobs.insert(digest.to_string());
+                            if let Some((name, digest)) = state.appear_on_push.take() {
+                                let tag = full_tag(&name);
+                                state.tags.push(OllamaModel {
+                                    name: tag,
+                                    size: 1,
+                                    digest: None,
+                                });
+                                state.modelfiles.insert(
+                                    bare(&name),
+                                    format!("FROM /models/blobs/{}\n", digest.replace(':', "-")),
+                                );
+                                state
+                                    .parameters
+                                    .insert(bare(&name), "temperature 0.6".into());
+                            }
                             Ok(())
                         }
                     }
@@ -332,6 +406,14 @@ impl OllamaApi for FakeOllama {
                 state
                     .modelfiles
                     .insert(bare(&name), modelfile_for(&from, &parameters));
+                state.parameters.insert(
+                    bare(&name),
+                    parameters
+                        .iter()
+                        .map(|(key, value)| format!("{key} {value}"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
                 state.created.push(CreateCall {
                     name: name.clone(),
                     files,
@@ -356,6 +438,20 @@ impl OllamaApi for FakeOllama {
                 Box::pin(async move { Ok(text) })
             }
             None => Box::pin(async { Err(OllamaError::Status(404)) }),
+        }
+    }
+
+    fn show_parameters(&self, name: &str) -> BoxFut<'_, Result<String, OllamaError>> {
+        let state = self.state.lock().unwrap();
+        if !state.reachable {
+            return Box::pin(async { Err(OllamaError::Unreachable) });
+        }
+        match state.parameters.get(&bare(name)) {
+            Some(text) => {
+                let text = text.clone();
+                Box::pin(async move { Ok(text) })
+            }
+            None => Box::pin(async { Err(OllamaError::Invalid) }),
         }
     }
 }
@@ -764,7 +860,11 @@ async fn same_digest_reuses_registration_and_options() {
     let h = Harness::new("reuse");
     let content = b"the same verified bytes";
     let file = h.write_file("org/model", "model-q4_0.gguf", content);
-    h.fake.seed_model("cb-model-q4-0", content);
+    h.fake.seed_model_with_parameters(
+        "cb-model-q4-0",
+        content,
+        &Map::from_iter([("temperature".into(), json!(0.1))]),
+    );
     h.seed_registry(json!({
         "cb-model-q4-0": {
             "repo_id": "org/model",
@@ -791,6 +891,151 @@ async fn same_digest_reuses_registration_and_options() {
         json!(0.1),
         "stored options are kept verbatim"
     );
+}
+
+#[tokio::test]
+async fn same_bytes_with_different_live_options_are_a_collision() {
+    let h = Harness::new("same-bytes-options");
+    let content = b"same verified bytes, different options";
+    let file = h.write_file("org/model", "model-q4_0.gguf", content);
+    h.fake.seed_model_with_parameters(
+        "cb-model-q4-0",
+        content,
+        &Map::from_iter([("temperature".into(), json!(0.1))]),
+    );
+    h.seed_registry(json!({
+        "cb-model-q4-0": {
+            "repo_id": "org/model",
+            "gguf": "model-q4_0.gguf",
+            "local_sha256": blob_digest(content),
+            "config": {"options": {"temperature": 0.6}}
+        }
+    }))
+    .await;
+
+    let result = h
+        .registrar
+        .register(
+            "org/model",
+            &file,
+            RegisterMode::Auto,
+            &job_handle("org/model"),
+        )
+        .await;
+
+    assert_eq!(result, Err(RegisterError::Collision));
+    assert_eq!(h.fake.create_calls(), 0);
+    assert_eq!(
+        h.registry().await["cb-model-q4-0"]["config"]["options"]["temperature"],
+        json!(0.6)
+    );
+}
+
+#[tokio::test]
+async fn missing_live_option_evidence_is_a_collision() {
+    let h = Harness::new("missing-live-options");
+    let content = b"same bytes without option proof";
+    let file = h.write_file("org/model", "model-q4_0.gguf", content);
+    h.fake.seed_model("cb-model-q4-0", content);
+    h.fake.set_parameters_text("cb-model-q4-0", None);
+    let result = h
+        .registrar
+        .register(
+            "org/model",
+            &file,
+            RegisterMode::Auto,
+            &job_handle("org/model"),
+        )
+        .await;
+    assert_eq!(result, Err(RegisterError::Collision));
+    assert_eq!(h.fake.create_calls(), 0);
+}
+
+#[tokio::test]
+async fn unknown_live_option_is_a_collision() {
+    let h = Harness::new("unknown-live-option");
+    let content = b"unknown option evidence";
+    let file = h.write_file("org/model", "model-q4_0.gguf", content);
+    h.fake.seed_model("cb-model-q4-0", content);
+    h.fake
+        .set_parameters_text("cb-model-q4-0", Some("temperature 0.6\nfuture_option 1\n"));
+    let result = h
+        .registrar
+        .register(
+            "org/model",
+            &file,
+            RegisterMode::Auto,
+            &job_handle("org/model"),
+        )
+        .await;
+    assert_eq!(result, Err(RegisterError::Collision));
+    assert_eq!(h.fake.create_calls(), 0);
+}
+
+#[tokio::test]
+async fn registration_refuses_multi_link_weights_before_upload() {
+    let h = Harness::new("multi-link-file");
+    let content = b"weights must have one managed path";
+    let file = h.write_file("org/model", "model-q4_0.gguf", content);
+    let alias = file.with_file_name("outside-alias.gguf");
+    std::fs::hard_link(&file, &alias).expect("create synthetic hard link");
+
+    let result = h
+        .registrar
+        .register(
+            "org/model",
+            &file,
+            RegisterMode::Auto,
+            &job_handle("org/model"),
+        )
+        .await;
+
+    assert!(
+        matches!(result, Err(RegisterError::Failed(_))),
+        "{result:?}"
+    );
+    assert_eq!(h.fake.push_calls(), 0);
+    assert_eq!(h.fake.create_calls(), 0);
+}
+
+#[tokio::test]
+async fn late_target_appearance_after_upload_is_not_overwritten() {
+    let h = Harness::new("late-target");
+    let content = b"late target race";
+    let file = h.write_file("org/model", "model-q4_0.gguf", content);
+    h.fake
+        .set_appear_on_push("cb-model-q4-0", &blob_digest(b"other bytes"));
+    let result = h
+        .registrar
+        .register(
+            "org/model",
+            &file,
+            RegisterMode::Auto,
+            &job_handle("org/model"),
+        )
+        .await;
+    assert_eq!(result, Err(RegisterError::Collision));
+    assert_eq!(h.fake.create_calls(), 0);
+    assert!(h.registry().await.is_empty());
+}
+
+#[tokio::test]
+async fn late_sibling_appearance_after_upload_is_not_retargeted() {
+    let h = Harness::new("late-sibling");
+    let file = h.write_file("org/model", "model-q4_0.gguf", b"late sibling race");
+    h.fake
+        .set_appear_on_push("cb-model-q4-0:custom", &blob_digest(b"other"));
+    let result = h
+        .registrar
+        .register(
+            "org/model",
+            &file,
+            RegisterMode::Auto,
+            &job_handle("org/model"),
+        )
+        .await;
+    assert_eq!(result, Err(RegisterError::Collision));
+    assert_eq!(h.fake.create_calls(), 0);
 }
 
 /// The imported-Qwen shape from the controller notes: a live model and a
@@ -920,6 +1165,40 @@ async fn second_collision_is_refused() {
         .harness
         .registrar
         .register(q.repo_id(), &q.file, RegisterMode::Explicit, &job)
+        .await;
+    assert_eq!(result, Err(RegisterError::Collision));
+    assert_eq!(q.harness.fake.create_calls(), 0);
+    q.assert_original_preserved().await;
+}
+
+#[tokio::test]
+async fn explicit_suffix_with_inherited_option_conflict_is_refused() {
+    let q = ImportedQwen::new("suffix-options-collision").await;
+    let suffixed = suffixed_name(&q.base, &blob_digest(&q.fresh));
+    q.harness.fake.seed_model_with_parameters(
+        &suffixed,
+        &q.fresh,
+        &Map::from_iter([("temperature".into(), json!(0.9))]),
+    );
+    q.harness
+        .seed_registry(json!({
+            suffixed.clone(): {
+                "repo_id": q.repo_id(),
+                "gguf": "qwen2.5-0.5b-instruct-q4_0.gguf",
+                "local_sha256": blob_digest(&q.fresh),
+                "config": {"options": {"temperature": 0.2}}
+            }
+        }))
+        .await;
+    let result = q
+        .harness
+        .registrar
+        .register(
+            q.repo_id(),
+            &q.file,
+            RegisterMode::Explicit,
+            &job_handle(q.repo_id()),
+        )
         .await;
     assert_eq!(result, Err(RegisterError::Collision));
     assert_eq!(q.harness.fake.create_calls(), 0);

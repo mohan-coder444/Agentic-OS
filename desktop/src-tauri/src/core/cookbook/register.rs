@@ -25,7 +25,7 @@
 // again. A create whose answer is lost therefore repairs on the next run:
 // tags+show prove the model, and only the registry entry is written.
 
-use std::io::Read as _;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -158,10 +158,10 @@ enum Attempt {
 #[derive(Clone, Copy)]
 struct RegistrationFacts<'a> {
     repo_id: &'a str,
-    file: &'a Path,
     file_name: &'a str,
     size: u64,
     digest: &'a str,
+    file_handle: &'a std::fs::File,
 }
 
 impl Registrar {
@@ -181,19 +181,29 @@ impl Registrar {
         if job.is_cancelled() {
             return Err(RegisterError::Cancelled);
         }
-        let digest = hash_file(file, job).await?;
+        let root = self.store.paths().root();
+        let (_parents, file_handle) =
+            super::downloads::open_managed_file(root, file).map_err(|_| {
+                RegisterError::Failed("could not safely open the managed GGUF file".into())
+            })?;
+        let (digest, size) = hash_file(
+            file_handle.try_clone().map_err(|_| {
+                RegisterError::Failed("could not safely open the managed GGUF file".into())
+            })?,
+            job,
+        )
+        .await?;
         let file_name = file
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
         let base = ollama_name(repo_id, &file_name);
         let facts = RegistrationFacts {
             repo_id,
-            file,
             file_name: &file_name,
             size,
             digest: &digest,
+            file_handle: &file_handle,
         };
         match self.attempt(facts, &base, None, job).await? {
             Attempt::Registered(name) => Ok(name),
@@ -221,9 +231,9 @@ impl Registrar {
         job: &JobHandle,
     ) -> Result<Attempt, RegisterError> {
         let RegistrationFacts {
-            file,
             file_name,
             digest,
+            file_handle,
             ..
         } = facts;
         let _guard = self
@@ -253,10 +263,16 @@ impl Registrar {
         let stored_config = entry_config.clone().or_else(|| preserved.clone());
 
         if exact_live {
-            // Adopt or reuse only on the modelfile's proof of the weights.
-            let proven = match self.ollama.show_modelfile(name).await {
-                Ok(text) => from_digest(&text).as_deref() == Some(digest),
-                Err(_) => false,
+            // Both source weights and effective options are positive evidence.
+            let proven = match (
+                self.ollama.show_modelfile(name).await,
+                self.ollama.show_parameters(name).await,
+            ) {
+                (Ok(text), Ok(parameters)) => {
+                    from_digest(&text).as_deref() == Some(digest)
+                        && live_options_match(&parameters, stored_config.as_ref())
+                }
+                _ => false,
             };
             if !proven {
                 return Ok(Attempt::Collision(entry_config));
@@ -299,9 +315,15 @@ impl Registrar {
                 let job_clone = job.clone();
                 let cancelled: Arc<dyn Fn() -> bool + Send + Sync> =
                     Arc::new(move || job_clone.is_cancelled());
+                let mut upload_file = file_handle.try_clone().map_err(|_| {
+                    RegisterError::Failed("could not safely open the managed GGUF file".into())
+                })?;
+                upload_file.seek(SeekFrom::Start(0)).map_err(|_| {
+                    RegisterError::Failed("could not safely read the managed GGUF file".into())
+                })?;
                 if let Err(error) = self
                     .ollama
-                    .push_blob(digest, file, Arc::new(|_| {}), cancelled)
+                    .push_blob(digest, upload_file, Arc::new(|_| {}), cancelled)
                     .await
                 {
                     if job.is_cancelled() {
@@ -322,6 +344,37 @@ impl Registrar {
         }
         if job.is_cancelled() {
             return Err(RegisterError::Cancelled);
+        }
+        // The process-local lock cannot stop another Ollama client changing
+        // tags while the blob upload is in flight.
+        let late_tags = match self.ollama.tags().await {
+            Ok(tags) => tags,
+            Err(OllamaError::Unreachable) => return Err(RegisterError::OllamaUnavailable),
+            Err(error) => return Err(RegisterError::Failed(format!("{error}"))),
+        };
+        let late_latest = late_tags.iter().any(|tag| tag.name == latest);
+        let late_sibling = late_tags
+            .iter()
+            .any(|tag| tag.name != latest && tag_base(&tag.name) == name);
+        if late_sibling && !late_latest {
+            return Ok(Attempt::Collision(entry_config));
+        }
+        if late_latest {
+            let proven = match (
+                self.ollama.show_modelfile(name).await,
+                self.ollama.show_parameters(name).await,
+            ) {
+                (Ok(text), Ok(parameters)) => {
+                    from_digest(&text).as_deref() == Some(digest)
+                        && live_options_match(&parameters, stored_config.as_ref())
+                }
+                _ => false,
+            };
+            if !proven {
+                return Ok(Attempt::Collision(entry_config));
+            }
+            self.write_entry(name, facts, true, None).await?;
+            return Ok(Attempt::Registered(name.to_string()));
         }
         let parameters = merged_parameters(stored_config.as_ref());
         let files = [(file_name.to_string(), digest.to_string())];
@@ -434,12 +487,43 @@ fn merged_parameters(stored_config: Option<&Value>) -> Map<String, Value> {
         .and_then(Value::as_object)
     {
         for (key, value) in options {
-            if !value.is_null() {
+            if !value.is_null() && parameters.contains_key(key) {
                 parameters.insert(key.clone(), value.clone());
             }
         }
     }
     parameters
+}
+
+/// `/api/show`'s `parameters` table must identify every option we send to
+/// create. Missing, malformed or unknown keys are uncertainty, not a match.
+fn live_options_match(text: &str, stored_config: Option<&Value>) -> bool {
+    let mut live = Map::new();
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let Some((key, value)) = line.trim().split_once(char::is_whitespace) else {
+            return false;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        if key.is_empty() || value.is_empty() || live.contains_key(key) {
+            return false;
+        }
+        let parsed = serde_json::from_str(value).unwrap_or_else(|_| {
+            if let Ok(number) = value.parse::<i64>() {
+                json!(number)
+            } else if let Ok(number) = value.parse::<f64>() {
+                json!(number)
+            } else {
+                Value::String(value.trim_matches('"').to_string())
+            }
+        });
+        live.insert(key.to_string(), parsed);
+    }
+    let intended = merged_parameters(stored_config);
+    live.len() == intended.len()
+        && intended
+            .iter()
+            .all(|(key, value)| live.get(key).is_some_and(|found| found == value))
 }
 
 /// The name before its `:tag` — the base a short name resolves against.
@@ -473,11 +557,11 @@ fn from_digest(modelfile: &str) -> Option<String> {
 
 /// Hashes the managed file off the async runtime (8 MiB chunks, RC3's
 /// `_sha256_file` walk), stopping between chunks when the job is cancelled.
-async fn hash_file(path: &Path, job: &JobHandle) -> Result<String, RegisterError> {
-    let path = path.to_path_buf();
+async fn hash_file(file: std::fs::File, job: &JobHandle) -> Result<(String, u64), RegisterError> {
     let job_for_hash = job.clone();
-    let hashed = tokio::task::spawn_blocking(move || -> Result<String, bool> {
-        let mut file = std::fs::File::open(&path).map_err(|_| false)?;
+    let hashed = tokio::task::spawn_blocking(move || -> Result<(String, u64), bool> {
+        let mut file = file;
+        let size = file.metadata().map_err(|_| false)?.len();
         let mut hasher = Sha256::new();
         let mut buffer = vec![0u8; 8 * 1024 * 1024];
         loop {
@@ -490,18 +574,21 @@ async fn hash_file(path: &Path, job: &JobHandle) -> Result<String, RegisterError
             }
             hasher.update(&buffer[..read]);
         }
-        Ok(format!(
-            "sha256:{}",
-            hasher
-                .finalize()
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
+        Ok((
+            format!(
+                "sha256:{}",
+                hasher
+                    .finalize()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            ),
+            size,
         ))
     })
     .await;
     match hashed {
-        Ok(Ok(digest)) if !job.is_cancelled() => Ok(digest),
+        Ok(Ok(result)) if !job.is_cancelled() => Ok(result),
         Ok(Ok(_)) => Err(RegisterError::Cancelled),
         Ok(Err(cancelled)) => {
             if cancelled || job.is_cancelled() {

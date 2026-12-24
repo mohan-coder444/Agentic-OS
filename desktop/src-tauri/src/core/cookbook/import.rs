@@ -465,6 +465,8 @@ fn filter_jobs(input: &Value) -> Result<Value, ImportError> {
             job.insert("error".into(), Value::String(ORPHAN_ERROR.into()));
         } else if let Some(Value::String(error)) = job.get("error") {
             job.insert("error".into(), Value::String(sanitize(error)));
+        } else if job.contains_key("error") {
+            job.insert("error".into(), Value::Null);
         }
         if source.contains_key("path") {
             job.insert("path".into(), Value::Null);
@@ -753,25 +755,23 @@ fn hash_reader(reader: &mut impl Read) -> io::Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 fn sanitize(message: &str) -> String {
-    let normalized = message.replace('\\', "/");
-    normalized
+    // Unquoted paths can span multiple words. Redacting single tokens leaks
+    // pieces of usernames and filenames, so omit the whole diagnostic.
+    let clean = message
         .split_whitespace()
-        .map(|word| {
-            let token = word.trim_matches(|c: char| ",;()[]{}".contains(c));
-            if is_foreign_path(token) || token.contains('/') {
-                "[path]"
-            } else {
-                word
-            }
-        })
         .collect::<Vec<_>>()
         .join(" ")
         .chars()
         .filter(|c| !c.is_control())
-        .collect::<String>()
-        .chars()
-        .take(500)
-        .collect()
+        .collect::<String>();
+    if clean.contains(['/', '\\'])
+        || clean.split_whitespace().any(|word| {
+            is_foreign_path(word.trim_matches(|c: char| ",;()[]{}\"'".contains(c)))
+        })
+    {
+        return "[path omitted]".to_owned();
+    }
+    clean.chars().take(500).collect()
 }
 fn verify_blob(path: &Path, length: u64, digest: &str) -> Result<(), ImportError> {
     refuse_links(path)?;
@@ -931,7 +931,7 @@ mod tests {
         assert_eq!(plan.jobs[0]["status"], "done");
         assert_eq!(plan.jobs[0]["path"], Value::Null);
         assert_eq!(plan.jobs[0].as_object().unwrap().len(), 9);
-        assert_eq!(plan.jobs[0]["error"], "failed at [path] noisy");
+        assert_eq!(plan.jobs[0]["error"], "[path omitted]");
         assert_eq!(plan.jobs[1]["status"], "error");
         assert_eq!(plan.jobs[1]["error"], ORPHAN_ERROR);
         assert_eq!(plan.jobs[1]["path"], Value::Null);
@@ -966,13 +966,30 @@ mod tests {
     }
 
     #[test]
-    fn sanitizes_relative_and_home_paths_without_removing_unrelated_words() {
-        assert_eq!(
-            sanitize(
-                "failed at models/private/file.gguf, ~/cache/file ~alice/work/file; keep this note"
-            ),
-            "failed at [path] [path] [path] keep this note"
-        );
+    fn sanitizes_path_containing_messages_and_keeps_plain_messages() {
+        for message in [
+            "failed at models/private/file.gguf, ~/cache/file ~alice/work/file; keep this note",
+            r"failed at C:\Users\First Last\secret.gguf",
+            r"failed at C:\Program Files\User Data\private file.gguf",
+            r#"could not read "/home/First Last/private file.gguf" please retry"#,
+            "failed at /home/First Last/private file.gguf: permission denied",
+            "failed at C:private-file.gguf",
+        ] {
+            assert_eq!(sanitize(message), "[path omitted]");
+        }
+        assert_eq!(sanitize("access\n denied"), "access denied");
+        assert_eq!(sanitize(&"a".repeat(501)).len(), 500);
+    }
+
+    #[test]
+    fn nulls_nonstring_terminal_job_errors() {
+        let jobs = filter_jobs(&json!([
+            {"status":"done","error":{"path":"/private/model.gguf"}},
+            {"status":"done"}
+        ]))
+        .unwrap();
+        assert_eq!(jobs[0]["error"], Value::Null);
+        assert!(jobs[1].get("error").is_none());
     }
 
     #[test]

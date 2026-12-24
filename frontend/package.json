@@ -9,6 +9,7 @@
     "preview": "vite preview",
     "smoke": "node scripts/smoke.mjs",
     "smoke:electron": "node scripts/smoke.mjs --electron",
+    "test:cookbook": "node --test scripts/cookbook-ui.test.mjs",
     "test:errors": "node --test scripts/agent-error.test.mjs",
     "test:gate": "node scripts/services-gate.test.mjs",
     "test:session": "node --test scripts/session-interceptor.test.mjs",

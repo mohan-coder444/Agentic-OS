@@ -9,6 +9,7 @@ import {
 } from "react-icons/hi2";
 import { Badge, Button, EmptyState, Skeleton, cx } from "../ui/primitives";
 import { useConfirm } from "../ui/confirm";
+import { modelLabel, removeModelBody } from "../ui/cookbookModels";
 
 export default function RunningTab({
   served,
@@ -27,7 +28,7 @@ export default function RunningTab({
   const handleRemove = async (name) => {
     const ok = await confirm({
       title: "Remove this model?",
-      body: `${name} will be unregistered from Ollama. Downloaded weights stay in the cache.`,
+      body: removeModelBody(name),
       confirmLabel: "Remove",
       tone: "danger",
     });
@@ -75,7 +76,9 @@ export default function RunningTab({
                   title={loaded ? "Loaded on GPU" : "Registered, not loaded"}
                   aria-hidden="true"
                 />
-                <span className="mono min-w-0 truncate text-[13px] font-medium text-ink">{m.name}</span>
+                <span className="mono min-w-0 truncate text-[13px] font-medium text-ink" title={modelLabel(m.name)}>
+                  {modelLabel(m.name)}
+                </span>
                 {isDefault && (
                   <Badge tone="brass" className="gap-0.5">
                     <HiOutlineStar className="h-2.5 w-2.5" aria-hidden="true" />

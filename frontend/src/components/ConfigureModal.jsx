@@ -2,6 +2,8 @@ import { HiOutlineClipboardDocument, HiOutlineSparkles } from "react-icons/hi2";
 import Modal from "../ui/Modal";
 import { Badge, Button, Input, Select, cx } from "../ui/primitives";
 import { useToast } from "../ui/toast";
+import { isDesktop } from "../ui/desktopBridge";
+import { visibleBackends } from "../ui/cookbookModels";
 
 const GROUPS = ["Context & Memory", "GPU & Compute", "Sampling"];
 
@@ -17,6 +19,14 @@ export default function ConfigureModal({
 }) {
   const toast = useToast();
   if (!cfgForm) return null;
+
+  const desktop = isDesktop();
+  const backends = visibleBackends(
+    schema?.backends || [{ id: "ollama", label: "Ollama" }],
+    desktop,
+    cfgForm.savedBackend ?? cfgForm.backend
+  );
+  const showPort = !desktop || backends.some((b) => b.id !== "ollama");
 
   const set = (patch) => setCfgForm({ ...cfgForm, ...patch });
   const applyRecommended = () => {
@@ -50,7 +60,7 @@ export default function ConfigureModal({
         <div className="flex flex-col gap-1.5">
           <span className="text-[9.5px] uppercase tracking-[0.12em] text-subtle">Backend</span>
           <div className="flex flex-wrap items-center gap-2">
-            {(schema?.backends || [{ id: "ollama", label: "Ollama" }]).map((b) => {
+            {backends.map((b) => {
               const active = cfgForm.backend === b.id;
               return (
                 <button
@@ -60,7 +70,7 @@ export default function ConfigureModal({
                     set({ backend: b.id });
                     onPreview("");
                   }}
-                  title={b.note || b.label}
+                  title={b.legacy ? `${b.note || b.label} (saved preview selection)` : b.note || b.label}
                   className={cx(
                     "h-7 rounded-[7px] border px-3 text-[11.5px] font-medium transition-colors",
                     active
@@ -69,22 +79,28 @@ export default function ConfigureModal({
                   )}
                 >
                   {b.label}
+                  {b.legacy ? " (legacy)" : ""}
                 </button>
               );
             })}
-            <Select
-              value={cfgForm.port}
-              onChange={(e) => set({ port: Number(e.target.value) })}
-              title="Port preset (used by vLLM / SGLang commands; Ollama serves on 11434)"
-              aria-label="Port"
-              className="w-[92px]"
-            >
-              {(schema?.port_presets || [8000]).map((p) => (
-                <option key={p} value={p}>
-                  :{p}
-                </option>
-              ))}
-            </Select>
+            {showPort && (
+              <Select
+                value={cfgForm.port}
+                onChange={(e) => {
+                  set({ port: Number(e.target.value) });
+                  onPreview("");
+                }}
+                title="Port preset (used by vLLM / SGLang commands; Ollama serves on 11434)"
+                aria-label="Port"
+                className="w-[92px]"
+              >
+                {(schema?.port_presets || [8000]).map((p) => (
+                  <option key={p} value={p}>
+                    :{p}
+                  </option>
+                ))}
+              </Select>
+            )}
           </div>
         </div>
 

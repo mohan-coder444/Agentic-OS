@@ -7,6 +7,7 @@ import {
 } from "react-icons/hi2";
 import { Badge, Button, EmptyState, Input, Skeleton, cx } from "../ui/primitives";
 import { useConfirm } from "../ui/confirm";
+import { deleteDownloadBody, downloadRowState } from "../ui/cookbookModels";
 
 function fmtBytes(b) {
   if (!b || b <= 0) return "—";
@@ -27,17 +28,6 @@ function fmtEta(s) {
   if (m < 60) return `${m}m ${Math.round(s % 60)}s left`;
   return `${Math.floor(m / 60)}h ${m % 60}m left`;
 }
-
-const ACTIVE = new Set([
-  "queued",
-  "listing",
-  "sizing",
-  "downloading",
-  "preparing",
-  "hashing",
-  "uploading",
-  "registering",
-]);
 
 function Status({ status }) {
   const tone =
@@ -103,7 +93,7 @@ export default function DownloadsTab({
   const handleDelete = async (j) => {
     const ok = await confirm({
       title: "Delete downloaded files?",
-      body: `${j.repo_id} will be removed from the local HuggingFace cache.`,
+      body: deleteDownloadBody(j.repo_id),
       confirmLabel: "Delete",
       tone: "danger",
     });
@@ -170,7 +160,8 @@ export default function DownloadsTab({
       ) : (
         <div className="flex flex-col gap-2">
           {downloads.map((j) => {
-            const active = ACTIVE.has(j.status);
+            const row = downloadRowState(j);
+            const active = row.badge === "running";
             const p = pct(j);
             const sizeLine =
               j.bytes_total > 0
@@ -191,6 +182,7 @@ export default function DownloadsTab({
                     {j.repo_id}
                   </span>
                   {sizeLine && <span className="mono text-[11px] text-muted">{sizeLine}</span>}
+                  {row.badge === "no-local-copy" && <Badge tone="neutral">no local copy</Badge>}
                   <Status status={j.status} />
                   {active ? (
                     <Button size="xs" variant="danger" icon={HiOutlineXCircle} onClick={() => onStop(j.job_id)}>
@@ -201,6 +193,7 @@ export default function DownloadsTab({
                       size="xs"
                       variant="ghost"
                       icon={HiOutlineTrash}
+                      disabled={!row.canDelete}
                       onClick={() => handleDelete(j)}
                     >
                       Delete
@@ -208,7 +201,9 @@ export default function DownloadsTab({
                   )}
                 </div>
 
-                {(active || j.status === "done" || (j.status === "cancelled" && j.bytes_done > 0)) && (
+                {row.note && <div className="mt-2 text-[11px] text-subtle">{row.note}</div>}
+
+                {row.showProgress && (
                   <div className="mt-2.5 flex flex-col gap-1.5">
                     <div className="h-1.5 overflow-hidden rounded-full bg-surface2">
                       <div

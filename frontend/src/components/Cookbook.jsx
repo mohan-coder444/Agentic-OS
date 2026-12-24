@@ -26,6 +26,12 @@ import {
   Skeleton,
   cx,
 } from "../ui/primitives";
+import {
+  createLatestGuard,
+  downloadJobPath,
+  downloadedPath,
+  servePath,
+} from "../ui/cookbookModels";
 
 const USE_CASES = ["", "general", "coding", "chat", "reasoning", "multimodal", "embedding"];
 const QUANTS = ["", "Q4_K_M", "Q8_0", "Q6_K", "Q5_K_M", "BF16", "FP8", "AWQ-4bit", "GPTQ-Int4"];
@@ -97,6 +103,9 @@ export default function Cookbook() {
   const [cfgCmd, setCfgCmd] = useState("");
   const pollRef = useRef(null);
   const dlWatchRef = useRef(null);
+  const previewGuardRef = useRef(null);
+  if (!previewGuardRef.current) previewGuardRef.current = createLatestGuard();
+  const previewGuard = previewGuardRef.current;
 
   const fetchModels = useCallback(
     async (fresh = false) => {
@@ -135,7 +144,7 @@ export default function Cookbook() {
     clearInterval(pollRef.current);
     pollRef.current = setInterval(async () => {
       try {
-        const r = await api.get(`/cookbook/download/${jobId}`);
+        const r = await api.get(downloadJobPath(jobId));
         setJob(r.data);
         if (r.data.status === "done" || r.data.status === "error") {
           clearInterval(pollRef.current);
@@ -225,17 +234,26 @@ export default function Cookbook() {
   };
 
   const openConfigure = async (name) => {
+    previewGuard.invalidate();
     try {
       const [sRes, cRes] = await Promise.all([
         api.get("/cookbook/serve/options/schema").catch(() => ({ data: null })),
-        api.get(`/cookbook/serve/${name}/config`),
+        api.get(servePath(name, "/config")),
       ]);
       if (sRes.data) setSchema(sRes.data);
       const cfg = cRes.data;
       const saved = cfg.options || {};
       const enabled = {};
       for (const k of Object.keys(saved)) enabled[k] = true;
-      setCfgForm({ backend: cfg.backend || "ollama", port: cfg.port || 8000, enabled, values: { ...saved } });
+      const backend = cfg.backend || "ollama";
+      setCfgForm({
+        backend,
+        savedBackend: backend,
+        port: cfg.port || 8000,
+        enabled,
+        values: { ...saved },
+      });
+      previewGuard.invalidate();
       setCfgCmd("");
       setConfiguring(name);
     } catch (e) {
@@ -245,12 +263,13 @@ export default function Cookbook() {
 
   const saveConfigure = async () => {
     if (!configuring || !cfgForm) return;
+    previewGuard.invalidate();
     const options = {};
     for (const [k, on] of Object.entries(cfgForm.enabled)) {
       if (on) options[k] = cfgForm.values[k];
     }
     try {
-      const r = await api.post(`/cookbook/serve/${configuring}/config`, {
+      const r = await api.post(servePath(configuring, "/config"), {
         backend: cfgForm.backend,
         port: cfgForm.port,
         options,
@@ -263,19 +282,27 @@ export default function Cookbook() {
     }
   };
 
+  const closeConfigure = () => {
+    previewGuard.invalidate();
+    setConfiguring(null);
+  };
+
+  // A response only applies while no backend or port change, close or newer request came after it.
   const previewCommand = async (clear) => {
-    if (!configuring || !cfgForm) return;
     if (clear === "") {
+      previewGuard.invalidate();
       setCfgCmd("");
       return;
     }
+    if (!configuring || !cfgForm) return;
+    const ticket = previewGuard.begin();
     try {
-      const r = await api.get(`/cookbook/serve/${configuring}/command`, {
+      const r = await api.get(servePath(configuring, "/command"), {
         params: { backend: cfgForm.backend, port: cfgForm.port },
       });
-      setCfgCmd(r.data.command);
+      if (previewGuard.isCurrent(ticket)) setCfgCmd(r.data.command);
     } catch (e) {
-      setError(e.response?.data?.detail || e.message);
+      if (previewGuard.isCurrent(ticket)) setError(e.response?.data?.detail || e.message);
     }
   };
 
@@ -290,7 +317,7 @@ export default function Cookbook() {
 
   const stopDownload = async (jobId) => {
     try {
-      await api.post(`/cookbook/download/${jobId}/cancel`);
+      await api.post(downloadJobPath(jobId, "/cancel"));
       fetchDownloads();
     } catch (e) {
       setError(e.response?.data?.detail || e.message);
@@ -299,7 +326,7 @@ export default function Cookbook() {
 
   const deleteDownloaded = async (repoId) => {
     try {
-      await api.delete(`/cookbook/downloaded/${repoId}`);
+      await api.delete(downloadedPath(repoId));
       fetchDownloads();
       const c = await api.get("/cookbook/cached").catch(() => null);
       if (c) setCached(new Set((c.data.models || []).map((m) => m.repo_id)));
@@ -310,7 +337,7 @@ export default function Cookbook() {
 
   const stopServed = async (name) => {
     try {
-      await api.post(`/cookbook/serve/${name}/stop`);
+      await api.post(servePath(name, "/stop"));
       fetchServe();
     } catch (e) {
       setError(e.response?.data?.detail || e.message);
@@ -319,7 +346,7 @@ export default function Cookbook() {
 
   const startServed = async (name) => {
     try {
-      await api.post(`/cookbook/serve/${name}/start`);
+      await api.post(servePath(name, "/start"));
       fetchServe();
     } catch (e) {
       setError(e.response?.data?.detail || e.message);
@@ -328,7 +355,7 @@ export default function Cookbook() {
 
   const removeServed = async (name) => {
     try {
-      await api.delete(`/cookbook/serve/${name}`);
+      await api.delete(servePath(name));
       if (activeModel === name) setActiveModel("");
       fetchServe();
     } catch (e) {
@@ -660,7 +687,7 @@ export default function Cookbook() {
           cfgForm={cfgForm}
           setCfgForm={setCfgForm}
           cfgCmd={cfgCmd}
-          onClose={() => setConfiguring(null)}
+          onClose={closeConfigure}
           onSave={saveConfigure}
           onPreview={previewCommand}
         />

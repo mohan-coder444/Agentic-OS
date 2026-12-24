@@ -1,10 +1,20 @@
 // Real, revocable sessions for test scripts (spec §4.7). Writes session:<sid>
-// straight to Redis over the wire protocol, so the frontend gains no Redis
-// dependency. LOCAL ONLY: reads secrets from the backend .env files.
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+// into an isolated SessionStore file. LOCAL ONLY: the optional token signer
+// reads the JWT secret from the backend .env files when the script is run.
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { isAbsolute, parse, relative, resolve, sep } from "node:path";
 import { createRequire } from "node:module";
 import { randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import net from "node:net";
 
 export function readEnvValue(file, name) {
@@ -47,25 +57,166 @@ export function redisCommands(password, commands, { host = "127.0.0.1", port = 6
   });
 }
 
-export async function createTestSession({ root, userId, name, email, ttlSeconds = 3600 }) {
-  const secret = readEnvValue(resolve(root, "backend", "services", "auth", ".env"), "JWT_SECRET");
-  const password = readEnvValue(resolve(root, ".env"), "REDIS_PASSWORD");
-  const require = createRequire(import.meta.url);
-  const jwt = require(resolve(root, "backend", "services", "auth", "node_modules", "jsonwebtoken"));
+const isWithin = (parent, child) => {
+  const rel = relative(parent, child);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+};
 
-  const sid = randomUUID();
+function refuseProfile() {
+  throw new Error("Refusing to use this profile: it is not an isolated profile folder");
+}
+
+export function assertIsolatedProfile(localAppData, realLocalAppData = process.env.LOCALAPPDATA) {
+  if (typeof localAppData !== "string" || !localAppData || !isAbsolute(localAppData)) refuseProfile();
+  if (typeof realLocalAppData !== "string" || !realLocalAppData || !isAbsolute(realLocalAppData)) refuseProfile();
+
+  const target = resolve(localAppData);
+  if (parse(target).root.toLowerCase() === target.toLowerCase()) refuseProfile();
+
+  let realTarget;
+  let realProfile;
+  try {
+    if (!lstatSync(target).isDirectory() || lstatSync(target).isSymbolicLink()) refuseProfile();
+    realTarget = realpathSync.native(target);
+    realProfile = realpathSync.native(realLocalAppData);
+  } catch {
+    refuseProfile();
+  }
+
+  const lowerTarget = resolve(realTarget).toLowerCase();
+  const lowerProfile = resolve(realProfile).toLowerCase();
+  const lowerNexus = resolve(realProfile, "Nexus AI").toLowerCase();
+  if (
+    lowerTarget === lowerProfile ||
+    isWithin(lowerProfile, lowerTarget) ||
+    isWithin(lowerTarget, lowerProfile) ||
+    isWithin(lowerNexus, lowerTarget) ||
+    isWithin(lowerTarget, lowerNexus)
+  ) {
+    refuseProfile();
+  }
+
+  return realTarget;
+}
+
+function sessionFileFor(localAppData, realLocalAppData) {
+  const profile = assertIsolatedProfile(localAppData, realLocalAppData);
+  const nexusDir = resolve(profile, "Nexus AI");
+  const sessionsDir = resolve(nexusDir, "Sessions");
+  if (!isWithin(profile, sessionsDir)) refuseProfile();
+
+  for (const dir of [nexusDir, sessionsDir]) {
+    try {
+      const stat = lstatSync(dir);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) refuseProfile();
+      if (!isWithin(profile, realpathSync.native(dir))) refuseProfile();
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+  }
+
+  const file = resolve(sessionsDir, "sessions.json");
+  try {
+    const stat = lstatSync(file);
+    if (!stat.isFile() || stat.isSymbolicLink() || !isWithin(profile, realpathSync.native(file))) {
+      refuseProfile();
+    }
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  return file;
+}
+
+function readSessionEntries(file) {
+  if (!existsSync(file)) return { version: 1, entries: {} };
+  const parsed = JSON.parse(readFileSync(file, "utf8"));
+  if (
+    !parsed ||
+    parsed.version !== 1 ||
+    !parsed.entries ||
+    typeof parsed.entries !== "object" ||
+    Array.isArray(parsed.entries)
+  ) {
+    throw new Error("Refusing to update an invalid session file");
+  }
+  return parsed;
+}
+
+function writeSessionFile(file, contents) {
+  mkdirSync(resolve(file, ".."), { recursive: true });
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  writeFileSync(temporary, JSON.stringify(contents), { flag: "wx" });
+  try {
+    renameSync(temporary, file);
+  } catch (error) {
+    // Do not leave a partially-written credential file behind.
+    try { unlinkSync(temporary); } catch { /* best effort */ }
+    throw error;
+  }
+}
+
+export function writeTestSessionEntry({
+  localAppData,
+  realLocalAppData = process.env.LOCALAPPDATA,
+  sid,
+  userId,
+  ttlSeconds = 3600,
+}) {
+  if (!/^[0-9a-f-]{36}$/i.test(sid) || typeof userId !== "string" || !userId || !Number.isInteger(ttlSeconds) || ttlSeconds <= 0) {
+    throw new Error("Refusing to write an invalid test session");
+  }
+  const file = sessionFileFor(localAppData, realLocalAppData);
+  const contents = readSessionEntries(file);
   const key = `session:${sid}`;
-  const record = JSON.stringify({ userId, createdAt: new Date().toISOString() });
-  const replies = await redisCommands(password, [["SET", key, record, "EX", String(ttlSeconds)]]);
-  const refused = replies.find((r) => r.startsWith("-"));
-  if (refused) throw new Error(`Redis refused the test session: ${refused.slice(1)}`);
+  if (Object.hasOwn(contents.entries, key)) throw new Error("Refusing to replace an existing test session");
+  const value = JSON.stringify({ userId, createdAt: new Date().toISOString() });
+  contents.entries[key] = {
+    value,
+    expires_at: Math.floor(Date.now() / 1000) + ttlSeconds,
+  };
+  writeSessionFile(file, contents);
+  return { file, key, value };
+}
 
-  const token = jwt.sign({ userId, name, email, avatar: "", sid }, secret, { expiresIn: ttlSeconds });
+function removeTestSessionEntry({ file, key, value }) {
+  const contents = readSessionEntries(file);
+  if (contents.entries[key]?.value !== value) return;
+  delete contents.entries[key];
+  writeSessionFile(file, contents);
+}
+
+export async function createTestSession({
+  root = resolve(fileURLToPath(new URL("../..", import.meta.url))),
+  localAppData,
+  realLocalAppData = process.env.LOCALAPPDATA,
+  userId,
+  name,
+  email,
+  ttlSeconds = 3600,
+  signToken,
+}) {
+  const sid = randomUUID();
+  const entry = writeTestSessionEntry({ localAppData, realLocalAppData, sid, userId, ttlSeconds });
+  let token;
+  try {
+    if (signToken) {
+      token = signToken({ userId, name, email, avatar: "", sid }, ttlSeconds);
+    } else {
+      const secret = readEnvValue(resolve(root, "backend", "services", "auth", ".env"), "JWT_SECRET");
+      const require = createRequire(import.meta.url);
+      const jwt = require(resolve(root, "backend", "services", "auth", "node_modules", "jsonwebtoken"));
+      token = jwt.sign({ userId, name, email, avatar: "", sid }, secret, { expiresIn: ttlSeconds });
+    }
+  } catch (error) {
+    removeTestSessionEntry(entry);
+    throw error;
+  }
+
   return {
     token,
     sid,
-    async close() {
-      await redisCommands(password, [["DEL", key]]).catch(() => {});
+    close() {
+      removeTestSessionEntry(entry);
     },
   };
 }

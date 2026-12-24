@@ -56,6 +56,21 @@ pub struct CoreArgs {
     /// The recorded hardware profile `--replay` scores against. Refused
     /// outside replay, because the real probe must read this machine.
     pub hardware_profile: Option<PathBuf>,
+    /// The vector listener's port (`--vectors-port`, default 8007).
+    pub vectors_port: u16,
+    /// Where the vector store keeps its file (`--vectors-dir`); `None`
+    /// means `default_vectors_dir`.
+    pub vectors_dir: Option<PathBuf>,
+}
+
+/// The vector listener's default port.
+pub const DEFAULT_VECTORS_PORT: u16 = 8007;
+
+/// `%LOCALAPPDATA%\Nexus AI\Vectors`, derived from the given value of
+/// `LOCALAPPDATA` (never hard-coded); `None` when it is unset or empty.
+pub fn default_vectors_dir(local_app_data: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let base = local_app_data.filter(|value| !value.is_empty())?;
+    Some(PathBuf::from(base).join("Nexus AI").join("Vectors"))
 }
 
 /// What `nexus-core` was asked to do. `--init-tls` is an early mode: it
@@ -163,6 +178,8 @@ pub fn parse_core_args(raw: &[String]) -> Result<CoreArgs, String> {
     let mut cookbook_state_dir: Option<PathBuf> = None;
     let mut ollama_port: Option<u16> = None;
     let mut hardware_profile: Option<PathBuf> = None;
+    let mut vectors_port: Option<u16> = None;
+    let mut vectors_dir: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < raw.len() {
@@ -190,6 +207,8 @@ pub fn parse_core_args(raw: &[String]) -> Result<CoreArgs, String> {
                 | "--cookbook-state-dir"
                 | "--ollama-port"
                 | "--hardware-profile"
+                | "--vectors-port"
+                | "--vectors-dir"
         );
         if !known {
             // Deliberately no echo of the offending token.
@@ -271,6 +290,21 @@ pub fn parse_core_args(raw: &[String]) -> Result<CoreArgs, String> {
                 }
                 hardware_profile = Some(PathBuf::from(value));
             }
+            "--vectors-port" => {
+                if vectors_port.is_some() {
+                    return Err(format!("duplicate value for {flag}"));
+                }
+                vectors_port = Some(value.parse().map_err(|_| flag_error(flag))?);
+            }
+            "--vectors-dir" => {
+                if vectors_dir.is_some() {
+                    return Err(format!("duplicate value for {flag}"));
+                }
+                if value.is_empty() || value.starts_with("--") {
+                    return Err(flag_error(flag));
+                }
+                vectors_dir = Some(PathBuf::from(value));
+            }
             _ => unreachable!("checked against the known list above"),
         }
         i += 2;
@@ -316,7 +350,12 @@ pub fn parse_core_args(raw: &[String]) -> Result<CoreArgs, String> {
         return Err("--hardware-profile needs --replay".to_string());
     }
 
-    let mut ports = vec![("--port-auth", port_auth), ("--port-chat", port_chat)];
+    let vectors_port = vectors_port.unwrap_or(DEFAULT_VECTORS_PORT);
+    let mut ports = vec![
+        ("--port-auth", port_auth),
+        ("--port-chat", port_chat),
+        ("--vectors-port", vectors_port),
+    ];
     if let Some(cookbook) = &cookbook {
         ports.push(("--port-cookbook", cookbook.port));
         ports.push(("--port-cookbook-tls", cookbook.port_tls));
@@ -341,6 +380,8 @@ pub fn parse_core_args(raw: &[String]) -> Result<CoreArgs, String> {
         project_id,
         cookbook,
         hardware_profile,
+        vectors_port,
+        vectors_dir,
     })
 }
 
@@ -601,6 +642,12 @@ impl CoreServers {
             cookbook_tls.shutdown().await;
         }
     }
+}
+
+/// Serves the keyed vector routes on both loopbacks of `port`. The caller
+/// shuts the returned server down with the others.
+pub async fn serve_vectors(router: Router, port: u16) -> Result<Server, crate::server::Error> {
+    crate::server::serve_router(router, port).await
 }
 
 /// The Cookbook pair: the full keyed router on HTTP for the gateway, the

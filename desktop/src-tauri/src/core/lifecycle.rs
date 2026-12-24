@@ -45,11 +45,14 @@ use super::db::Db;
 use super::errors::{Code, fail};
 use super::firebase::{GoogleVerifier, IdTokenVerifier};
 use super::http::json_response;
+use super::vectors::VectorStore;
+use super::vectors::routes::router as vectors_router;
+use crate::gateway::config::Secret;
 use crate::gateway::session::RedisClient;
 use crate::server::Server;
 
 #[cfg(test)]
-use crate::gateway::config::{RedisTarget, Secret};
+use crate::gateway::config::RedisTarget;
 
 /// How often the bind loop retries a failed pair bind.
 const BIND_RETRY: Duration = Duration::from_secs(2);
@@ -228,6 +231,7 @@ enum Kind {
     Auth,
     Chat,
     Cookbook,
+    Vectors,
 }
 
 impl Kind {
@@ -236,6 +240,7 @@ impl Kind {
             Kind::Auth => json!({"message":"Hello from Auth"}),
             Kind::Chat => json!({"message":"Hello from Chat"}),
             Kind::Cookbook => json!({"msg":"cookbook"}),
+            Kind::Vectors => json!({"msg":"vectors"}),
         }
     }
 
@@ -244,6 +249,7 @@ impl Kind {
             Kind::Auth => "auth",
             Kind::Chat => "chat",
             Kind::Cookbook => "cookbook",
+            Kind::Vectors => "vectors",
         }
     }
 }
@@ -253,6 +259,10 @@ struct Slots {
     configured: bool,
     auth: Option<Router>,
     chat: Option<Router>,
+    /// The vector routes: built from the applied configuration's service key
+    /// and the store `start_vectors` was given, whichever arrives last.
+    vectors: Option<Router>,
+    vectors_key: Option<Secret>,
 }
 
 struct BoundServers {
@@ -312,6 +322,11 @@ struct Inner {
     slots: Arc<Mutex<Slots>>,
     auth_outer: Router,
     chat_outer: Router,
+    vectors_outer: Router,
+    vectors_store: Mutex<Option<Arc<VectorStore>>>,
+    vectors_state: Mutex<CoreState>,
+    vectors_server: Mutex<Option<Server>>,
+    vectors_worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
     servers: Mutex<Option<BoundServers>>,
     cookbook_selection: Mutex<Option<(u64, CoreConfig)>>,
     cookbook_generation: Arc<AtomicU64>,
@@ -433,6 +448,7 @@ async fn dispatch(slots: &Arc<Mutex<Slots>>, kind: Kind, request: Request) -> Re
             Kind::Auth => guard.auth.clone(),
             Kind::Chat => guard.chat.clone(),
             Kind::Cookbook => None,
+            Kind::Vectors => guard.vectors.clone(),
         }
     };
     match snapshot {
@@ -459,6 +475,10 @@ async fn auth_dispatch(State(slots): State<Arc<Mutex<Slots>>>, request: Request)
 
 async fn chat_dispatch(State(slots): State<Arc<Mutex<Slots>>>, request: Request) -> Response {
     dispatch(&slots, Kind::Chat, request).await
+}
+
+async fn vectors_dispatch(State(slots): State<Arc<Mutex<Slots>>>, request: Request) -> Response {
+    dispatch(&slots, Kind::Vectors, request).await
 }
 
 fn default_connector(
@@ -566,6 +586,8 @@ impl CoreHandle {
             configured: false,
             auth: None,
             chat: None,
+            vectors: None,
+            vectors_key: None,
         }));
         let auth_outer = Router::new()
             .fallback(auth_dispatch)
@@ -573,11 +595,19 @@ impl CoreHandle {
         let chat_outer = Router::new()
             .fallback(chat_dispatch)
             .with_state(slots.clone());
+        let vectors_outer = Router::new()
+            .fallback(vectors_dispatch)
+            .with_state(slots.clone());
         Self {
             inner: Arc::new(Inner {
                 slots,
                 auth_outer,
                 chat_outer,
+                vectors_outer,
+                vectors_store: Mutex::new(None),
+                vectors_state: Mutex::new(CoreState::Starting),
+                vectors_server: Mutex::new(None),
+                vectors_worker: Mutex::new(None),
                 servers: Mutex::new(None),
                 cookbook_selection: Mutex::new(None),
                 cookbook_generation: Arc::new(AtomicU64::new(0)),
@@ -745,6 +775,116 @@ impl CoreHandle {
         true
     }
 
+    /// Rebuilds the vector routes from the held key and store. The store
+    /// lock is taken inside the slots lock (never the reverse), so a
+    /// `start_vectors` racing an `apply_config` cannot lose either half.
+    fn rebuild_vectors(&self, slots: &mut Slots) {
+        let store = self
+            .inner
+            .vectors_store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        slots.vectors = match (store, slots.vectors_key.clone()) {
+            (Some(store), Some(key)) => Some(vectors_router(store, key)),
+            _ => None,
+        };
+    }
+
+    fn install_vectors_if_current(&self, generation: u64, key: Secret) {
+        let mut slots = self.lock_slots();
+        if slots.generation != generation {
+            return;
+        }
+        slots.vectors_key = Some(key);
+        self.rebuild_vectors(&mut slots);
+    }
+
+    /// Serves the keyed vector routes on both loopbacks of `port`. The
+    /// routes answer 403 until a folder's configuration supplies the
+    /// service key, and again after `clear`. Call once at startup from
+    /// inside the runtime; a second call only swaps the store.
+    pub fn start_vectors(&self, port: u16, store: Arc<VectorStore>) {
+        {
+            let mut slots = self.lock_slots();
+            *self
+                .inner
+                .vectors_store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(store);
+            self.rebuild_vectors(&mut slots);
+        }
+        let mut worker = self
+            .inner
+            .vectors_worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if worker.is_some() {
+            return;
+        }
+        let handle = self.clone();
+        *worker = Some(tokio::spawn(async move {
+            handle.vectors_bind_loop(port).await;
+        }));
+    }
+
+    pub fn vectors_state(&self) -> CoreState {
+        *self
+            .inner
+            .vectors_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn set_vectors_state(&self, state: CoreState) {
+        *self
+            .inner
+            .vectors_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
+    }
+
+    /// Binds both loopbacks of the vector port, retrying while it is
+    /// taken. No Docker check: nothing legacy served this port.
+    async fn vectors_bind_loop(self, port: u16) {
+        while !self.inner.stop.load(Ordering::SeqCst) {
+            match crate::server::bind_router_listeners(port) {
+                Ok((listeners, bound)) => {
+                    let server = crate::server::serve_router_on(
+                        listeners,
+                        bound,
+                        self.inner.vectors_outer.clone(),
+                    );
+                    let mut slot = self
+                        .inner
+                        .vectors_server
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if self.inner.stop.load(Ordering::SeqCst) {
+                        drop(slot);
+                        shutdown_bounded(server).await;
+                        return;
+                    }
+                    *slot = Some(server);
+                    drop(slot);
+                    self.set_vectors_state(CoreState::Listening);
+                    return;
+                }
+                Err(error) => {
+                    let state = if error.kind() == std::io::ErrorKind::AddrInUse {
+                        CoreState::PortBusy { by_docker: false }
+                    } else {
+                        CoreState::Failed
+                    };
+                    self.set_vectors_state(state);
+                }
+            }
+            if self.sleep_sliced(None, None, self.inner.bind_retry).await {
+                return;
+            }
+        }
+    }
+
     fn generation(&self) -> u64 {
         self.lock_slots().generation
     }
@@ -845,6 +985,7 @@ impl CoreHandle {
         if !self.install_if_current(generation, Some(auth), Some(chat_routers), true) {
             return;
         }
+        self.install_vectors_if_current(generation, config.service_key.clone());
         let token = InitCancel::new();
         *self
             .inner
@@ -880,6 +1021,8 @@ impl CoreHandle {
             .store(slots.generation, Ordering::SeqCst);
         slots.auth = None;
         slots.chat = None;
+        slots.vectors = None;
+        slots.vectors_key = None;
         slots.configured = false;
         drop(slots);
         self.cancel_init();
@@ -1354,18 +1497,43 @@ impl CoreHandle {
         // On deadline the drain future drops, dropping both Servers
         // (their Drop re-sends stop); the stop-signalled listener
         // tasks then close their sockets.
+        let vectors_server = self
+            .inner
+            .vectors_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let mut vectors_worker = self
+            .inner
+            .vectors_worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         let drain = async move {
-            if let Some(servers) = servers {
-                tokio::join!(servers.auth.shutdown(), servers.chat.shutdown());
-            }
+            let vectors = async {
+                if let Some(server) = vectors_server {
+                    server.shutdown().await;
+                }
+            };
+            let core = async {
+                if let Some(servers) = servers {
+                    tokio::join!(servers.auth.shutdown(), servers.chat.shutdown());
+                }
+            };
+            tokio::join!(vectors, core);
         };
         let worker_join = async {
             if let Some(worker) = worker.as_mut() {
                 let _ = worker.await;
             }
         };
+        let vectors_join = async {
+            if let Some(worker) = vectors_worker.as_mut() {
+                let _ = worker.await;
+            }
+        };
         if tokio::time::timeout_at(deadline, async {
-            tokio::join!(drain, worker_join);
+            tokio::join!(drain, worker_join, vectors_join);
         })
         .await
         .is_err()
@@ -1373,6 +1541,11 @@ impl CoreHandle {
             // A worker that outlives the overall shutdown budget must
             // not be able to publish a replacement listener later.
             if let Some(worker) = worker.as_mut() {
+                if !worker.is_finished() {
+                    worker.abort();
+                }
+            }
+            if let Some(worker) = vectors_worker.as_mut() {
                 if !worker.is_finished() {
                     worker.abort();
                 }
@@ -1403,6 +1576,7 @@ mod tests {
     include!("lifecycle/ownership_tests.rs");
     use super::*;
     include!("lifecycle/task12_tests.rs");
+    include!("lifecycle/vectors_tests.rs");
 
     #[test]
     fn cookbook_state_details_name_service_and_port() {

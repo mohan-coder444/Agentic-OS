@@ -26,10 +26,12 @@ use nexus_desktop::core::cookbook::tls::{
 use nexus_desktop::core::cookbook::{CookbookDeps, build_cookbook_context, cookbook_router};
 use nexus_desktop::core::firebase::{GoogleVerifier, IdTokenVerifier, UnavailableCertSource};
 use nexus_desktop::core::standalone::{
-    CookbookServe, CoreCommand, check_replay_database, cookbook_probe, load_core_config,
-    mongo_uri_from_env, parse_core_args, parse_core_command, resolve_project_id, serve_core,
-    serve_core_with_cookbook,
+    CookbookServe, CoreCommand, check_replay_database, cookbook_probe, default_vectors_dir,
+    load_core_config, mongo_uri_from_env, parse_core_args, parse_core_command, resolve_project_id,
+    serve_core, serve_core_with_cookbook, serve_vectors,
 };
+use nexus_desktop::core::vectors::VectorStore;
+use nexus_desktop::core::vectors::routes::{COLLECTION, router as vectors_router};
 use nexus_desktop::gateway::config::{RedisTarget, Secret};
 use nexus_desktop::gateway::session::RedisClient;
 
@@ -119,6 +121,93 @@ fn replay_and_project_id_are_optional() {
     let parsed = parse_core_args(&valid_args()).expect("minimal flag set parses");
     assert!(!parsed.replay);
     assert_eq!(parsed.project_id, None);
+}
+
+#[test]
+fn vector_flags_default_to_8007_and_the_profile_folder() {
+    let parsed = parse_core_args(&valid_args()).expect("minimal flag set parses");
+    assert_eq!(parsed.vectors_port, 8007);
+    assert_eq!(parsed.vectors_dir, None);
+
+    let mut args = valid_args();
+    args.extend(args_of(&[
+        "--vectors-port",
+        "18107",
+        "--vectors-dir",
+        "some dir",
+    ]));
+    let parsed = parse_core_args(&args).expect("vector flags parse");
+    assert_eq!(parsed.vectors_port, 18107);
+    assert_eq!(parsed.vectors_dir, Some(PathBuf::from("some dir")));
+
+    let local = std::ffi::OsString::from("C:\\Users\\x\\AppData\\Local");
+    assert_eq!(
+        default_vectors_dir(Some(local.as_os_str())),
+        Some(
+            PathBuf::from("C:\\Users\\x\\AppData\\Local")
+                .join("Nexus AI")
+                .join("Vectors")
+        )
+    );
+    assert_eq!(default_vectors_dir(None), None);
+    assert_eq!(default_vectors_dir(Some(std::ffi::OsStr::new(""))), None);
+}
+
+#[test]
+fn bad_vector_flags_are_refused() {
+    for (flag, value) in [
+        ("--vectors-port", "nope"),
+        ("--vectors-port", "70000"),
+        ("--vectors-dir", "--replay"),
+    ] {
+        let mut args = valid_args();
+        args.extend(args_of(&[flag, value]));
+        let error = parse_core_args(&args).expect_err("bad value must fail");
+        assert!(error.contains(flag), "{error}");
+        assert!(!error.contains(value), "the value is never echoed: {error}");
+    }
+    let mut args = valid_args();
+    args.extend(args_of(&[
+        "--vectors-port",
+        "18107",
+        "--vectors-port",
+        "18108",
+    ]));
+    assert!(parse_core_args(&args).is_err());
+    let mut args = valid_args();
+    args.extend(args_of(&["--vectors-port", "18101"]));
+    let error = parse_core_args(&args).expect_err("the same port twice must fail");
+    assert!(
+        error.contains("--vectors-port") && error.contains("--port-auth"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn serve_vectors_answers_with_the_key_on_both_loopbacks() {
+    let dir = temp_root("vectors");
+    let store = Arc::new(VectorStore::open(&dir, COLLECTION).expect("open store"));
+    let port = {
+        let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let server = serve_vectors(vectors_router(store, Secret::new(SERVICE_KEY)), port)
+        .await
+        .expect("serve vectors");
+    for host in ["127.0.0.1", "::1"] {
+        let mut stream = TcpStream::connect((host, port)).await.expect("connect");
+        let request = format!(
+            "GET /vectors/cortex_docs/count?userId=u1 HTTP/1.1\r\nHost: x\r\nx-nexus-service-key: {SERVICE_KEY}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.starts_with("HTTP/1.1 200"), "{host}: {text}");
+        assert!(text.ends_with(r#"{"count":0}"#), "{host}: {text}");
+    }
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

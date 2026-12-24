@@ -15,6 +15,9 @@
 // nothing): the keyed router on HTTP for the gateway and the read-only
 // gate around it on TLS (with the certificate `--init-tls` wrote) for the
 // Docker agent. `--hardware-profile` pins the scoring profile in replay.
+//
+// Stage 5 adds the keyed vector routes on `--vectors-port` (default 8007),
+// storing in `--vectors-dir` (default `%LOCALAPPDATA%\Nexus AI\Vectors`).
 // `--init-tls` is an early mode that only writes `<state-dir>\tls` and
 // exits 0 printing nothing, so the replay starter can run it before
 // Compose mounts `cert.pem`.
@@ -34,9 +37,11 @@ use nexus_desktop::core::db::Db;
 use nexus_desktop::core::firebase::{GoogleVerifier, IdTokenVerifier, UnavailableCertSource};
 use nexus_desktop::core::standalone::{
     CookbookServe, CoreArgs, CoreCommand, CoreConfig, check_replay_database, cookbook_probe,
-    init_tls_material, load_core_config, mongo_uri_from_env, parse_core_command,
-    serve_core_with_cookbook,
+    default_vectors_dir, init_tls_material, load_core_config, mongo_uri_from_env,
+    parse_core_command, serve_core_with_cookbook, serve_vectors,
 };
+use nexus_desktop::core::vectors::VectorStore;
+use nexus_desktop::core::vectors::routes::{COLLECTION, router as vectors_router};
 use nexus_desktop::gateway::session::RedisClient;
 
 /// Builds the Cookbook pair when the quartet was given. The hardware probe
@@ -146,6 +151,27 @@ async fn main() -> ExitCode {
         }
     };
 
+    // The vector store is a local file too: opened before the database is
+    // reached, from `--vectors-dir` or `%LOCALAPPDATA%\Nexus AI\Vectors`.
+    let vectors_dir = match args
+        .vectors_dir
+        .clone()
+        .or_else(|| default_vectors_dir(std::env::var_os("LOCALAPPDATA").as_deref()))
+    {
+        Some(dir) => dir,
+        None => {
+            eprintln!("nexus-core: --vectors-dir is required when LOCALAPPDATA is not set");
+            return ExitCode::from(2);
+        }
+    };
+    let vector_store = match VectorStore::open(&vectors_dir, COLLECTION) {
+        Ok(store) => Arc::new(store),
+        Err(_) => {
+            eprintln!("nexus-core: --vectors-dir: the vector store could not be opened");
+            return ExitCode::from(2);
+        }
+    };
+
     let db = match Db::connect(&mongo_uri, args.replay).await {
         Ok(db) => db,
         Err(error) => {
@@ -201,6 +227,22 @@ async fn main() -> ExitCode {
             return ExitCode::from(3);
         }
     };
+    let vectors_server = match serve_vectors(
+        vectors_router(vector_store, config.service_key.clone()),
+        args.vectors_port,
+    )
+    .await
+    {
+        Ok(server) => server,
+        Err(error) => {
+            eprintln!("nexus-core: {error}");
+            if let Some(context) = cookbook_context {
+                context.shutdown().await;
+            }
+            servers.shutdown().await;
+            return ExitCode::from(3);
+        }
+    };
 
     println!("ready");
     let _ = std::io::stdout().flush();
@@ -226,6 +268,7 @@ async fn main() -> ExitCode {
     } else {
         true
     };
+    vectors_server.shutdown().await;
     servers.shutdown().await;
     if downloads_stopped {
         ExitCode::SUCCESS

@@ -4,6 +4,7 @@
 // file atomically (see `file`). The owner of a record is `metadata["userId"]`.
 
 mod file;
+pub mod routes;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;

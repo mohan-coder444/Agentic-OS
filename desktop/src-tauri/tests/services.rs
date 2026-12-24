@@ -308,12 +308,11 @@ async fn success_runs_the_fixed_commands_in_the_folder() {
     );
     let canonical = std::fs::canonicalize(&project).unwrap();
     let log = calls(&f.log);
-    assert_eq!(log.len(), 3, "{log:?}");
-    for (line, args) in log.iter().zip([
-        "compose|rm|-sf|gateway|auth|chat|cookbook",
-        "compose|up|-d",
-        "compose|stop",
-    ]) {
+    assert_eq!(log.len(), 2, "{log:?}");
+    for (line, args) in log
+        .iter()
+        .zip(["compose|rm|-sf|gateway|auth|chat|cookbook", "compose|stop"])
+    {
         let (cwd, got) = line.split_once('\t').unwrap();
         assert_eq!(got, args);
         assert_eq!(
@@ -646,12 +645,11 @@ async fn start_retires_gateway_auth_chat_and_cookbook() {
     assert!(gateway.is_configured());
     assert!(core.is_configured());
     let log = calls(&f.log);
-    assert_eq!(log.len(), 2, "{log:?}");
+    assert_eq!(log.len(), 1, "{log:?}");
     assert!(
         log[0].ends_with("compose|rm|-sf|gateway|auth|chat|cookbook"),
         "{log:?}"
     );
-    assert!(log[1].ends_with("compose|up|-d"), "{log:?}");
 
     let after_first = std::fs::read(project.join(".env")).unwrap();
     let text = String::from_utf8_lossy(&after_first).into_owned();
@@ -705,12 +703,43 @@ async fn start_services_ignores_a_missing_gateway_service() {
         Outcome::succeeded("started", "Nexus AI services are starting.")
     );
     let log = calls(&f.log);
-    assert_eq!(log.len(), 2, "{log:?}");
+    assert_eq!(log.len(), 1, "{log:?}");
     assert!(
         log[0].ends_with("compose|rm|-sf|gateway|auth|chat|cookbook"),
         "{log:?}"
     );
-    assert!(log[1].ends_with("compose|up|-d"), "{log:?}");
+}
+
+#[tokio::test]
+async fn services_no_longer_start_agent_redis_chroma() {
+    let f = fake("no-agent-up", "ok", LONG);
+    let project = temp_dir("no-agent-up-project");
+    write_full_project(&project);
+    let gateway = Gateway::new();
+    let core = CoreHandle::new();
+    let configs = test_configs();
+    assert_eq!(
+        start_services(
+            &f.compose,
+            Some(&project),
+            &gateway,
+            &core,
+            &configs,
+            configs.generation()
+        )
+        .await,
+        Outcome::succeeded("started", "Nexus AI services are starting.")
+    );
+    let up: &[&str] = &nexus_desktop::services::COMPOSE_UP_SERVICES;
+    assert!(up.is_empty());
+    for line in calls(&f.log) {
+        let (_, args) = line.split_once('\t').unwrap();
+        let args: Vec<&str> = args.split('|').collect();
+        assert!(!args.contains(&"up"), "no compose up: {line}");
+        for service in ["agent", "redis", "chromadb"] {
+            assert!(!args.contains(&service), "{service} never started: {line}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -2411,8 +2440,8 @@ async fn overlapping_start_fails_cleanly_without_a_second_rm() {
         .filter(|line| line.contains("compose|up"))
         .count();
     assert_eq!(
-        up_lines, 1,
-        "the accepted Start alone ran up: {first_calls:?}"
+        up_lines, 0,
+        "no Compose service is brought up any more: {first_calls:?}"
     );
     assert_eq!(
         calls(&second_fake.log),

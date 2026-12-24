@@ -25,6 +25,9 @@ use nexus_desktop::attendance::worker::{BoxFut, PinnedWorker};
 use nexus_desktop::core::lifecycle::OwnershipSink;
 use nexus_desktop::core::lifecycle::{CoreHandle, Ownership, PortHolderChecker};
 use nexus_desktop::core::session_store::{PRUNE_INTERVAL, prune_loop};
+use nexus_desktop::core::standalone::{DEFAULT_VECTORS_PORT, default_vectors_dir};
+use nexus_desktop::core::vectors::VectorStore;
+use nexus_desktop::core::vectors::routes::COLLECTION;
 use nexus_desktop::gateway::{Gateway, serve_gateway};
 use nexus_desktop::policy::{
     APP_DOCUMENT, APP_ORIGIN, Leases, MAIN, WindowLease, WindowOpen, is_allowed_navigation,
@@ -35,6 +38,7 @@ use nexus_desktop::services::{
     AUTH_PORT, CHAT_PORT, COOKBOOK_PORT, COOKBOOK_TLS_PORT, Compose, DesktopConfigs, GATEWAY_PORT,
     GatewayState, Health, Outcome, Settings, start_services, stop_services,
 };
+use nexus_desktop::sidecar::{STOP_BOUND, Sidecar, SidecarError};
 use nexus_desktop::signin::SignIn;
 
 const DENIED: &str = "The desktop bridge is not available in this window.";
@@ -56,6 +60,29 @@ pub struct Shell {
     sign_in: SignIn,
     attendance_store: Store,
     attendance_in_flight: Arc<Mutex<HashSet<String>>>,
+    sidecar: Arc<Sidecar>,
+}
+
+const AGENT_NOT_RUNNING: &str = "The agent service is not running.";
+
+// The app's own folder, where the bundled sidecar lives.
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(PathBuf::from))
+}
+
+fn local_app_data() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+async fn start_sidecar(shell: &Shell, folder: &std::path::Path) -> Result<(), SidecarError> {
+    let (Some(exe_dir), Some(local_app_data)) = (exe_dir(), local_app_data()) else {
+        return Err(SidecarError::Missing);
+    };
+    shell.sidecar.start(&exe_dir, folder, &local_app_data).await
 }
 
 /// The bind loop's forwarding-ownership sink: the lifecycle computes
@@ -132,9 +159,28 @@ async fn nexus_status(
             .status_with_states(state, auth, chat, cookbook, config_detail)
             .await;
         if shell.desktop_configs.generation() == generation {
+            let mut reachable = health.reachable;
+            let mut detail = health.detail;
+            // The sidecar's fixed label explains why 8003 is not answering.
+            if !reachable
+                && detail == AGENT_NOT_RUNNING
+                && let Some(error) = shell.sidecar.failure()
+            {
+                detail = error.label().to_string();
+            }
+            // The agent's memory needs the core's vector service on 8007.
+            if reachable
+                && let Some(vectors) = shell.core.vectors_state().unavailable_detail(
+                    "vector",
+                    nexus_desktop::core::standalone::DEFAULT_VECTORS_PORT,
+                )
+            {
+                reachable = false;
+                detail = vectors;
+            }
             return Ok(json!({
-                "reachable": health.reachable,
-                "detail": health.detail,
+                "reachable": reachable,
+                "detail": detail,
                 "projectFolder": folder.map(|f| f.to_string_lossy().into_owned()),
             }));
         }
@@ -181,9 +227,18 @@ async fn nexus_start_services(
         generation,
     )
     .await;
-    if outcome.ok {
-        shell.health.invalidate();
-    }
+    // The agent is the app's sidecar, started once the folder's services
+    // are up and only for the folder this attempt selected.
+    let outcome = match folder.as_deref() {
+        Some(folder) if outcome.ok && shell.desktop_configs.generation() == generation => {
+            match start_sidecar(&shell, folder).await {
+                Ok(()) => outcome,
+                Err(error) => Outcome::failed(error.code(), error.label()),
+            }
+        }
+        _ => outcome,
+    };
+    shell.health.invalidate();
     Ok(outcome)
 }
 
@@ -195,6 +250,7 @@ async fn nexus_stop_services(
 ) -> Result<Outcome, String> {
     check(&webview, &shell, &lease)?;
     let folder = shell.settings.project_folder();
+    shell.sidecar.stop(STOP_BOUND).await;
     let outcome = stop_services(&shell.compose, folder.as_deref()).await;
     if outcome.ok {
         shell.health.invalidate();
@@ -456,6 +512,22 @@ pub fn run(
             // and the gateway), so it prunes it hourly.
             let desktop_configs = DesktopConfigs::new();
             tauri::async_runtime::spawn(prune_loop(desktop_configs.sessions(), PRUNE_INTERVAL));
+            // The vector service starts once, inside the runtime, on the
+            // store under %LOCALAPPDATA%\Nexus AI\Vectors. Without
+            // LOCALAPPDATA (or if the store cannot open) it stays off and
+            // status reports it; there is no fallback folder.
+            let vectors_core = core.clone();
+            tauri::async_runtime::spawn(async move {
+                let Some(dir) = default_vectors_dir(std::env::var_os("LOCALAPPDATA").as_deref())
+                else {
+                    return;
+                };
+                let opened =
+                    tokio::task::spawn_blocking(move || VectorStore::open(&dir, COLLECTION)).await;
+                if let Ok(Ok(store)) = opened {
+                    vectors_core.start_vectors(DEFAULT_VECTORS_PORT, Arc::new(store));
+                }
+            });
             app.manage(Shell {
                 leases: leases.clone(),
                 settings: Settings::new(&profile.settings),
@@ -470,6 +542,7 @@ pub fn run(
                 sign_in: sign_in.clone(),
                 attendance_store: Store::new(attendance_root_path),
                 attendance_in_flight: Arc::new(Mutex::new(HashSet::new())),
+                sidecar: Arc::new(Sidecar::new()),
             });
             create_main(app, leases, profile.webview, sign_in)?;
             Ok(())
@@ -505,8 +578,15 @@ pub fn run(
                     stop(gateway_server);
                 }
                 let core = shell.core.clone();
+                let sidecar = shell.sidecar.clone();
+                // The sidecar stops alongside the core servers, so exit
+                // takes at most the longer bound. Its Job Object ends the
+                // agent's process tree even if this is cut short.
                 tauri::async_runtime::block_on(async {
-                    core.shutdown_servers_bounded(SHUTDOWN_BOUND).await;
+                    tokio::join!(
+                        core.shutdown_servers_bounded(SHUTDOWN_BOUND),
+                        sidecar.stop(STOP_BOUND),
+                    );
                 });
             }
         }

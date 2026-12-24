@@ -41,9 +41,15 @@ const HEALTH_TTL: Duration = Duration::from_secs(5);
 /// daemon to answer, short enough to never stall the bind-retry loop.
 const GATEWAY_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The four services the gate waits for, in the order it names a failure.
+/// The services the gate probes, in the order it names a failure. The
+/// agent is the app's own sidecar on 8003 (no longer a container).
 pub const SERVICE_NAMES: [&str; 1] = ["agent"];
-const SERVICE_PORTS: [u16; 1] = [8003];
+const SERVICE_PORTS: [u16; 1] = [crate::sidecar::AGENT_PORT];
+/// The Compose services Start brings up. None remain: the agent is the
+/// sidecar, and Redis and ChromaDB are replaced by the core's sessions and
+/// vectors. Start never runs `compose up` while this is empty, since a bare
+/// `up` starts every default service in the file.
+pub const COMPOSE_UP_SERVICES: [&str; 0] = [];
 
 /// The result of a service action, as RC3 returned it to the renderer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1375,6 +1381,17 @@ pub fn ensure_service_key(root_env: &Path) -> io::Result<KeyOutcome> {
 // `compose rm -sf gateway auth chat cookbook` may fail simply because no such
 // service or container exists (nothing to retire); only that failure
 // is ignored.
+// `compose up -d <services>`, or nothing when no service is listed: a bare
+// `up` would start every default service in the file.
+async fn compose_up(compose: &Compose, folder: &Path, services: &[&str]) -> Option<Outcome> {
+    if services.is_empty() {
+        return None;
+    }
+    let mut args = vec!["compose", "up", "-d"];
+    args.extend_from_slice(services);
+    classify(compose.run(folder, &args).await)
+}
+
 fn is_no_such_service(run: &Run) -> bool {
     let Run::Finished {
         success: false,
@@ -1525,8 +1542,7 @@ pub async fn start_services_with_local_app_data(
             // Selection changed during `rm`: do not initiate `up` (or
             // any further Compose effect) for the old folder.
             stale_start_outcome()
-        } else if let Some(outcome) = classify(compose.run(folder, &["compose", "up", "-d"]).await)
-        {
+        } else if let Some(outcome) = compose_up(&compose, folder, &COMPOSE_UP_SERVICES).await {
             outcome
         } else {
             // Folder configuration is a unit, published through the

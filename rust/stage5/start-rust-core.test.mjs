@@ -7,7 +7,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import * as starter from "./start-rust-core.mjs";
 import { sessionCommands, EXPIRES_AT } from "../stage0/sessions.mjs";
@@ -39,6 +39,8 @@ const {
   removeRunDir,
   runPaths,
   assertCallerProfile,
+  defaultPreflight,
+  AGENT_DIR,
   startReplayStack,
   COOKBOOK_TLS_CHECK,
   assertCookbookCa,
@@ -223,10 +225,57 @@ test("agent_env_has_no_redis_or_chroma: loopback replay URLs, blank paid keys, n
 
 test("the agent starts from the repository's own agent folder with this node", () => {
   const paths = runPaths(join("C:", "Temp", `${RUN_DIR_PREFIX}1`));
-  const spec = agentSpawn(ROOT, paths);
+  const spec = agentSpawn(REPO_DIR, paths);
   assert.equal(spec.command, process.execPath);
-  assert.deepEqual(spec.args, [join(ROOT, "backend", "services", "agent", "index.js")]);
-  assert.equal(spec.cwd, join(ROOT, "backend", "services", "agent"));
+  assert.deepEqual(spec.args, [join(REPO_DIR, "backend", "services", "agent", "index.js")]);
+  assert.equal(spec.cwd, join(REPO_DIR, "backend", "services", "agent"));
+  assert.equal(spec.cwd, AGENT_DIR);
+});
+
+// Regression: the env root (the original checkout, for .env files) is not the
+// code root. The agent code and its node_modules always come from this
+// repository (the Stage 5 checkout), in the preflight and in the start alike.
+const ENV_ROOT = join("C:", "original-checkout");
+const REPO_DIR = resolve(HERE, "..", "..");
+
+test("agent code and dependencies come from this repository, never from the env root", async () => {
+  const checked = [];
+  const exists = (p) => (checked.push(resolve(p)), !p.endsWith(".env"));
+  const pre = defaultPreflight(ENV_ROOT, { exists });
+  assert.equal(pre.spec.cwd, join(REPO_DIR, "backend", "services", "agent"));
+  assert.deepEqual(pre.spec.args, [join(REPO_DIR, "backend", "services", "agent", "index.js")]);
+  assert.ok(checked.some((p) => p.endsWith(join("agent", "index.js"))));
+  assert.ok(checked.some((p) => p.endsWith(join("agent", "node_modules"))));
+  for (const p of checked.filter((p) => p.includes(`${sep}agent${sep}`) || p.endsWith(`${sep}agent`))) {
+    assert.ok(!p.toLowerCase().startsWith(resolve(ENV_ROOT).toLowerCase()), `${p} is under the env root`);
+  }
+
+  // The start path (preflight returning nothing) uses the repository too, while
+  // the env still comes from the env root.
+  const events = [];
+  let spec;
+  let recordRoot;
+  const deps = fakeDeps(events, {
+    preflight: () => undefined,
+    recordEnv: (r) => ((recordRoot = r), FAKE_VALUES),
+    startAgent: (s) => {
+      spec = s;
+      return { child: { kill() {}, on() {} }, exited: () => false, closed: Promise.resolve() };
+    },
+  });
+  const stack = await startReplayStack({ root: ENV_ROOT, ...quiet, deps });
+  try {
+    assert.equal(recordRoot, ENV_ROOT, "secrets and env files still come from the env root");
+    assert.equal(spec.cwd, join(REPO_DIR, "backend", "services", "agent"));
+    assert.equal(events.lastCore.args[events.lastCore.args.indexOf("--root-env") + 1], join(ENV_ROOT, ".env"));
+  } finally {
+    await stack.stop();
+  }
+});
+
+test("the agent folder must hold no .env: dotenv would fill unset keys from it", () => {
+  assert.doesNotThrow(() => defaultPreflight(ENV_ROOT, { exists: (p) => !p.endsWith(".env") }));
+  assert.throws(() => defaultPreflight(ENV_ROOT, { exists: () => true }), /\.env/);
 });
 
 // ---- nexus-core -------------------------------------------------------------------------

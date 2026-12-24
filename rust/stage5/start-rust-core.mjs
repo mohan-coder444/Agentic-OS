@@ -301,8 +301,13 @@ export function agentEnv(composeEnvValues, paths, baseEnv = process.env) {
   return env;
 }
 
-export function agentSpawn(root, paths, env = process.env) {
-  const cwd = join(root, "backend", "services", "agent");
+// The agent folder of THIS repository (the Stage 5 checkout; in a throwaway root
+// `backend` is a junction to it). The env root (`testRoot()`, the original
+// checkout) supplies only .env files and secrets, never code or node_modules.
+export const AGENT_DIR = join(REPO, "backend", "services", "agent");
+
+export function agentSpawn(codeRoot, paths, env = process.env) {
+  const cwd = join(codeRoot, "backend", "services", "agent");
   return { command: process.execPath, args: [join(cwd, "index.js")], cwd, paths, env };
 }
 
@@ -769,14 +774,21 @@ function startProxy() {
 }
 
 // What can be missing before anything starts: the nexus-core binary and the
-// agent's files. Returns what the start needs.
-function defaultPreflight(root) {
+// agent's files. The agent is always this repository's (`AGENT_DIR`), whatever
+// the env root is. Its own `.env` must not exist: dotenv would fill every key
+// the starter leaves unset (model names, regions) from it. Returns what the
+// start needs.
+export function defaultPreflight(_envRoot, options = {}) {
+  const { exists = existsSync, repo = REPO } = options;
   const coreExe = binaryPath("nexus-core");
-  const missing = missingBinaries([coreExe]);
+  const missing = missingBinaries([coreExe], exists);
   if (missing.length) throw new Error(missing.map((p) => missingBinaryMessage(p)).join("\n"));
-  const spec = agentSpawn(root, null);
-  if (!existsSync(spec.args[0]) || !existsSync(join(spec.cwd, "node_modules"))) {
+  const spec = agentSpawn(repo, null);
+  if (!exists(spec.args[0]) || !exists(join(spec.cwd, "node_modules"))) {
     throw new Error(`the agent is not ready at ${spec.cwd} (index.js and node_modules must exist; run npm ci there first)`);
+  }
+  if (exists(join(spec.cwd, ".env"))) {
+    throw new Error(`the agent folder holds a .env (${spec.cwd}); a replay must not read one: move it away`);
   }
   return { coreExe, spec };
 }
@@ -898,7 +910,7 @@ export async function startReplayStack(options = {}) {
       ownedDir = profile;
     }
     const paths = runPaths(profile);
-    const spec = pre.spec ?? agentSpawn(root, paths);
+    const spec = pre.spec ?? agentSpawn(REPO, paths);
     for (const dir of [paths.tmpDir, paths.uploadsDir, paths.cookbookStateDir]) mkdirSync(dir, { recursive: true });
     writeSessionsFile(paths, realLocalAppData, tmpdir(), { callerOwned: callerProfile !== undefined });
     say(`isolated profile ready: ${paths.profile}`);

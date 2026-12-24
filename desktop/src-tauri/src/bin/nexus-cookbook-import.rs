@@ -47,21 +47,17 @@ fn run(
         return Err((2, "select an export directory and one destination option"));
     }
     let export = export.ok_or((2, "missing export directory"))?;
-    let (destination, local_app_data) = if let Some(state) = state {
-        (Destination::Test(state), None)
-    } else {
-        let local = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .ok_or((2, "LOCALAPPDATA is unavailable"))?;
-        (
-            Destination::Project(runtime.ok_or((2, "missing runtime folder"))?),
-            Some(local),
-        )
-    };
+    #[cfg(debug_assertions)]
+    if let Some(state) = state {
+        return run_import(Path::new(&export), Destination::Test(state), None, floor);
+    }
+    let local = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .ok_or((2, "LOCALAPPDATA is unavailable"))?;
     run_import(
         Path::new(&export),
-        destination,
-        local_app_data.as_deref(),
+        Destination::Project(runtime.ok_or((2, "missing runtime folder"))?),
+        Some(&local),
         floor,
     )
 }

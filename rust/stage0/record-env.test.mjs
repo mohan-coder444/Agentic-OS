@@ -1,9 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { testMongoUri, assertTestDb, recordEnv, composeEnv, PAID_KEYS } from "./record-env.mjs";
+import { join, isAbsolute } from "node:path";
+import { fileURLToPath } from "node:url";
+import { testMongoUri, assertTestDb, recordEnv, composeEnv, PAID_KEYS, RECORD_CA_PLACEHOLDER } from "./record-env.mjs";
 
 test("the database name is replaced, options kept", () => {
   assert.equal(testMongoUri("mongodb+srv://u:p@c.x.net/prod?retryWrites=true"),
@@ -112,4 +113,26 @@ test("composeEnv pins CORS origins and cookie mode over the caller's env", (t) =
   assert.equal(env.FRONTEND_URLS, "http://localhost:5173,http://localhost:4321");
   assert.equal(env.CROSS_SITE_COOKIES, "false");
   assert.equal(env.KEEP_ME, "1");
+});
+
+test("composeEnv sets a non-secret placeholder CA path over an inherited one", (t) => {
+  const root = tempRoot(t, `REDIS_PASSWORD=dummy-redis-pw\nNEXUS_SERVICE_KEY=${SERVICE_KEY}\n`);
+  const env = composeEnv(root, { NEXUS_COOKBOOK_CA_FILE: "C:/inherited/real-ca.pem" });
+  assert.equal(env.NEXUS_COOKBOOK_CA_FILE, RECORD_CA_PLACEHOLDER);
+  assert.equal(RECORD_CA_PLACEHOLDER, fileURLToPath(new URL("./record-env.mjs", import.meta.url)).replace(/\\/g, "/"));
+  assert.ok(isAbsolute(RECORD_CA_PLACEHOLDER), "the placeholder must be an absolute path");
+  assert.ok(existsSync(RECORD_CA_PLACEHOLDER), "the placeholder must name an existing file");
+  assert.ok(!RECORD_CA_PLACEHOLDER.includes("\\"), "forward slashes keep it usable as a Compose path");
+});
+
+test("composeEnv sets the placeholder when the caller has no CA variable, and recordEnv alone does not", (t) => {
+  const root = tempRoot(t, `REDIS_PASSWORD=dummy-redis-pw\nNEXUS_SERVICE_KEY=${SERVICE_KEY}\n`);
+  assert.equal(composeEnv(root, {}).NEXUS_COOKBOOK_CA_FILE, RECORD_CA_PLACEHOLDER);
+  assert.equal(recordEnv(root).NEXUS_COOKBOOK_CA_FILE, undefined);
+});
+
+test("a caller that adds the real CA after composeEnv wins over the placeholder", (t) => {
+  const root = tempRoot(t, `REDIS_PASSWORD=dummy-redis-pw\nNEXUS_SERVICE_KEY=${SERVICE_KEY}\n`);
+  const merged = { ...composeEnv(root, {}), NEXUS_COOKBOOK_CA_FILE: "C:/tmp/state/tls/cert.pem" };
+  assert.equal(merged.NEXUS_COOKBOOK_CA_FILE, "C:/tmp/state/tls/cert.pem");
 });

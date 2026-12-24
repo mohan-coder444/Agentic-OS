@@ -1,6 +1,7 @@
 // Variables for the isolated recording stack (compose project nexus-record).
 // Secrets are read at runtime from the original checkout and never written out.
 import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { readEnvValue } from "../../frontend/scripts/test-session.mjs";
 
 export const TEST_DB = "nexus_rust_record";
@@ -86,6 +87,20 @@ export const PINNED_ENV = {
   CROSS_SITE_COOKIES: "false",
 };
 
+// docker-compose.yml mounts ${NEXUS_COOKBOOK_CA_FILE:?...} into the agent, and
+// Compose interpolates every file before it merges, `down` included. A record
+// child therefore needs some value for it. This is an existing, non-secret file
+// (this script) and is never mounted: docker-compose.record.yml clears the
+// agent volumes, and the Stage 4 starter replaces the value with the generated
+// certificate before it adds docker-compose.record-cookbook-tls.yml.
+export const RECORD_CA_PLACEHOLDER = fileURLToPath(import.meta.url).replace(/\\/g, "/");
+
 export function composeEnv(root, env = process.env) {
-  return { ...env, NEXUS_ENV_ROOT: root.replace(/\\/g, "/"), ...recordEnv(root), ...PINNED_ENV };
+  return {
+    ...env,
+    NEXUS_ENV_ROOT: root.replace(/\\/g, "/"),
+    ...recordEnv(root),
+    ...PINNED_ENV,
+    NEXUS_COOKBOOK_CA_FILE: RECORD_CA_PLACEHOLDER,
+  };
 }

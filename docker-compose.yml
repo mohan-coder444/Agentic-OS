@@ -116,9 +116,15 @@ services:
       # Chat runs in the Rust core on the host (127.0.0.1:8002); the legacy
       # chat container publishes the same loopback port in rollback mode.
       - CHAT_SERVICE_URL=http://host.docker.internal:8002
-      - COOKBOOK_SERVICE_URL=http://cookbook:8004
+      # The Cookbook runs in the Rust core on the host. The agent reaches its
+      # read-only TLS listener (8006) and verifies it against the certificate
+      # the app generates; the key is never sent to an unverified server.
+      - COOKBOOK_SERVICE_URL=https://host.docker.internal:8006
+      - NODE_EXTRA_CA_CERTS=/run/nexus/cookbook-ca.pem
       - LOCAL_LLM_URL=http://host.docker.internal:11434/v1
       - CHROMA_URL=http://chromadb:8000
+    volumes:
+      - ${NEXUS_COOKBOOK_CA_FILE:?Start services in the Nexus app first}:/run/nexus/cookbook-ca.pem:ro
     depends_on:
       - redis
       - chromadb
@@ -134,6 +140,11 @@ services:
     restart: unless-stopped
 
   cookbook:
+    # Legacy Python Cookbook, kept as the way back (Stage 4 serves the
+    # Cookbook from the Rust core on 8004 and 8006). Starts only under the
+    # legacy-gateway profile, or when named explicitly. Its host Ollama store
+    # mount and GPU reservation below belong to this service only.
+    profiles: ["legacy-gateway"]
     build:
       context: ./backend
       dockerfile: ./services/cookbook/Dockerfile

@@ -54,6 +54,13 @@ services:
       - MONGO_URI=${MONGO_URI_RECORD:?Set MONGO_URI_RECORD}
       # Chat is the Rust `nexus-core` on the host: 18102 in the record stack.
       - CHAT_SERVICE_URL=http://host.docker.internal:18102
+      # Stage 3 and Stage 0 replays still use the Python Cookbook container.
+      # The base file points the agent at the Rust TLS listener and mounts the
+      # CA; this undoes all three. The base CA variable is only interpolated
+      # (rust/stage0/record-env.mjs sets a placeholder) and never mounted here.
+      # docker-compose.record-cookbook-tls.yml restores both for Stage 4.
+      - COOKBOOK_SERVICE_URL=http://cookbook:8004
+      - NODE_EXTRA_CA_CERTS=
       - LOCAL_LLM_URL=http://host.docker.internal:18434/v1
       - OLLAMA_EMBED_URL=http://host.docker.internal:18434
       - AWS_BEARER_TOKEN_BEDROCK=
@@ -65,6 +72,7 @@ services:
       - AWS_ACCESS_KEY_ID=
       - AWS_SECRET_ACCESS_KEY=
       - HF_TOKEN=
+    volumes: !override []
 
   chromadb:
     ports: !override

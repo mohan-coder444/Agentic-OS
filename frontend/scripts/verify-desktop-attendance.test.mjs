@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
+  closeSessionQuietly,
   createProofProfiles,
   resolveProofProfileRoot,
   seedProofSessions,
@@ -202,4 +203,32 @@ test("sessions in Tauri mode: a failure creating B closes A and rethrows", async
     );
     assert.deepEqual(closed, ["owner-a"]);
   });
+});
+
+test("closeSessionQuietly: tolerates a missing session", async () => {
+  await closeSessionQuietly(null);
+  await closeSessionQuietly(undefined);
+});
+
+test("closeSessionQuietly: a sync close with no return value does not throw", async () => {
+  let closed = 0;
+  await closeSessionQuietly({ close: () => { closed += 1; } });
+  assert.equal(closed, 1);
+});
+
+test("closeSessionQuietly: a synchronously throwing close is swallowed", async () => {
+  await closeSessionQuietly({ close: () => { throw new Error("sync boom"); } });
+});
+
+test("closeSessionQuietly: an async rejecting close is swallowed", async () => {
+  await closeSessionQuietly({ close: async () => { throw new Error("async boom"); } });
+});
+
+test("closeSessionQuietly: B is still closed when A's close fails", async () => {
+  const closed = [];
+  const sessionA = { close: () => { closed.push("a"); throw new Error("a failed"); } };
+  const sessionB = { close: async () => { closed.push("b"); } };
+  await closeSessionQuietly(sessionA);
+  await closeSessionQuietly(sessionB);
+  assert.deepEqual(closed, ["a", "b"]);
 });

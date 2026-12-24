@@ -234,6 +234,14 @@ export function resolveProofProfileRoot(env = process.env, realLocalAppData = en
   return { ok: true, root: raw };
 }
 
+// File-mode close() is synchronous and returns undefined; Redis-mode close()
+// is async. Neither may throw out of the cleanup block.
+export async function closeSessionQuietly(session) {
+  try {
+    await session?.close();
+  } catch {}
+}
+
 export async function createProofProfiles(profileRoot) {
   const base = profileRoot || tmpdir();
   const profileA = await mkdtemp(join(base, "nexus-attendance-a-"));
@@ -272,7 +280,7 @@ export async function seedProofSessions({
   try {
     sessionB = await create(profileB, ownerB, "B");
   } catch (error) {
-    await sessionA.close?.();
+    await closeSessionQuietly(sessionA);
     throw error;
   }
   return {
@@ -637,16 +645,6 @@ async function main() {
   if (profileRoot.ok) {
     ({ profileA, profileB } = await createProofProfiles(profileRoot.root));
   }
-  if (tauriMode && profileRoot.ok) {
-    // A fresh profile has no project folder, so the in-app gateway would
-    // never be configured. Seed settings.json once per profile, right
-    // after the profile dirs exist and before any launch; the helper
-    // leaves an already-correct file untouched on relaunches. The folder
-    // is a path, not a secret.
-    const projectFolder = resolveProjectFolder(process.env, testRoot);
-    await seedProfileSettings(profileA, projectFolder);
-    await seedProfileSettings(profileB, projectFolder);
-  }
   let sessionA = null;
   let sessionB = null;
   let ownerA = "";
@@ -676,6 +674,18 @@ async function main() {
     if (!profileRoot.ok) {
       block("proof profile root", profileRoot.detail);
       throw new Error("blocked-environment");
+    }
+
+    if (tauriMode) {
+      // A fresh profile has no project folder, so the in-app gateway would
+      // never be configured. Seed settings.json once per profile, right
+      // after the profile dirs exist and before any launch; the helper
+      // leaves an already-correct file untouched on relaunches. The folder
+      // is a path, not a secret. Inside the try, so a failure still reaches
+      // the profile cleanup in finally.
+      const projectFolder = resolveProjectFolder(process.env, testRoot);
+      await seedProfileSettings(profileA, projectFolder);
+      await seedProfileSettings(profileB, projectFolder);
     }
 
     const envRootOk =
@@ -1086,8 +1096,8 @@ async function main() {
   } finally {
     await closeApp(appA).catch(() => {});
     await closeApp(appB).catch(() => {});
-    if (sessionA) await sessionA.close().catch(() => {});
-    if (sessionB) await sessionB.close().catch(() => {});
+    await closeSessionQuietly(sessionA);
+    await closeSessionQuietly(sessionB);
     if (profileA && !(await removeProfileWithRetries(profileA))) {
       note(`profile folder survives cleanup: ${profileA}`);
     }

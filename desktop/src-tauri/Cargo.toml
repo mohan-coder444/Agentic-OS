@@ -18,6 +18,10 @@ path = "src/bin/nexus-gateway.rs"
 name = "nexus-core"
 path = "src/bin/nexus-core.rs"
 
+[[bin]]
+name = "nexus-cookbook-import"
+path = "src/bin/nexus-cookbook-import.rs"
+
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 base64 = "0.22"

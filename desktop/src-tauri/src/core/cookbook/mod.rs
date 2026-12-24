@@ -15,6 +15,7 @@ pub mod fit;
 pub mod hardware;
 pub mod hub;
 pub mod identity;
+pub mod import;
 pub mod models;
 pub mod ollama;
 pub mod paths;

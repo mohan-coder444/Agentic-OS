@@ -126,12 +126,7 @@ impl CookbookPaths {
     /// whatever wrote that root. Only an empty root — or one holding just the
     /// empty `downloads`/`tls` folders of a partial start — is adopted.
     pub fn for_project(local_app_data: &Path, runtime_folder: &Path) -> io::Result<Self> {
-        let id = project_id(runtime_folder)?;
-        let root = local_app_data
-            .join(LOCAL_FOLDER)
-            .join(PROJECT_FOLDER)
-            .join(id);
-        let canonical = canonical_text(runtime_folder)?;
+        let (root, canonical) = project_root_and_marker(local_app_data, runtime_folder)?;
         // Checked before any directory is created or listed, so a linked root
         // is never written through and a foreign root is left exactly as found.
         refuse_state_link(&root)?;
@@ -251,6 +246,20 @@ impl CookbookPaths {
         }
         Ok(path)
     }
+}
+
+/// Shared, non-writing derivation used by the app and the one-time importer.
+pub fn project_root_and_marker(
+    local_app_data: &Path,
+    runtime_folder: &Path,
+) -> io::Result<(PathBuf, String)> {
+    let id = project_id(runtime_folder)?;
+    let root = local_app_data
+        .join(LOCAL_FOLDER)
+        .join(PROJECT_FOLDER)
+        .join(id);
+    let canonical = canonical_text(runtime_folder)?;
+    Ok((root, canonical))
 }
 
 /// The stable, opaque id of one runtime folder: the first 16 hex characters of

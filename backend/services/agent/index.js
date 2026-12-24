@@ -10,10 +10,11 @@ import { fileURLToPath } from "url";
 dotenv.config({ path: fileURLToPath(new URL(".env", import.meta.url)) });
 
 const port = process.env.PORT || 8003;
-const hosts = (process.env.HOST?.trim() || "127.0.0.1,::1")
+const configuredHosts = (process.env.HOST || "")
   .split(",")
   .map((host) => host.trim())
   .filter(Boolean);
+const hosts = [...new Set(configuredHosts.length ? configuredHosts : ["127.0.0.1", "::1"])];
 
 const app = express();
 app.use(requireServiceKey());
@@ -53,5 +54,5 @@ async function listenOnHosts() {
 
 listenOnHosts().catch(() => {
   console.error("agent failed to listen on configured hosts");
-  process.exitCode = 1;
+  process.exit(1);
 });

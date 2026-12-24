@@ -6,7 +6,7 @@ import { summary as ledgerSummary } from "../config/ledger.js";
 import { extractPdfText, extractPptxText } from "../utils/extractText.js";
 import upload from "../config/multer.js";
 import path from "path";
-import { uploadDir } from "../config/multer.js";
+import { getUploadDir } from "../config/multer.js";
 import { validate } from "../../../shared/http/validate.mjs";
 import { fail } from "../../../shared/http/errors.mjs";
 import { runBodySchema, vectorIngestSchema, vectorSearchSchema } from "../schemas.js";
@@ -64,7 +64,7 @@ router.post("/upload", upload.single("file"), async (req, res) => {
   if (!req.file) return fail(res, "INVALID_INPUT", "file required (PDF, PPTX, or image)",
     { issues: [{ path: "file", message: "A PDF, PPTX, or image is required" }] });
   const storedName = req.file.filename;
-  const filePath = path.join(uploadDir, storedName);
+  const filePath = path.join(getUploadDir(), storedName);
   const mime = req.file.mimetype;
 
   // fileType categorizes the upload for downstream agents. `reference`

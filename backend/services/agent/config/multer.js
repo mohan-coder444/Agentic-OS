@@ -4,16 +4,22 @@ import fs from "fs";
 import { fileURLToPath } from "url";
 
 const configDir = path.dirname(fileURLToPath(import.meta.url));
-const uploadDir = process.env.AGENT_UPLOAD_DIR
-  ? path.resolve(process.env.AGENT_UPLOAD_DIR)
-  : path.join(configDir, "temp");
+const defaultUploadDir = path.join(configDir, "temp");
 
-if (!fs.existsSync(uploadDir)) {
-  fs.mkdirSync(uploadDir, { recursive: true });
+function getUploadDir() {
+  const configured = process.env.AGENT_UPLOAD_DIR?.trim();
+  return configured ? path.resolve(configured) : defaultUploadDir;
+}
+
+function ensureUploadDir(callback) {
+  const directory = getUploadDir();
+  fs.mkdir(directory, { recursive: true }, (error) => {
+    callback(error, error ? undefined : directory);
+  });
 }
 
 const storage = multer.diskStorage({
-  destination: (req, file, cb) => cb(null, uploadDir),
+  destination: (req, file, cb) => ensureUploadDir(cb),
   filename: (req, file, cb) => cb(null, `${Date.now()}-${file.originalname}`),
 });
 
@@ -39,4 +45,4 @@ const fileFilter = (req, file, cb) => {
 };
 
 export default multer({ storage, fileFilter, limits: { fileSize: 10 * 1024 * 1024 } });
-export { uploadDir };
+export { ensureUploadDir, getUploadDir };

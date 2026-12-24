@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -21,8 +22,11 @@ async function freePort() {
   return port;
 }
 
-function startAgent(t, host, port) {
-  const child = spawn(process.execPath, [servicePath], {
+function startAgent(t, host, port, keepAlive = false) {
+  const args = keepAlive
+    ? ["--import", "data:text/javascript,setInterval(()=%3E%7B%7D,1000)", servicePath]
+    : [servicePath];
+  const child = spawn(process.execPath, args, {
     env: {
       ...process.env,
       ...(host === undefined ? {} : { HOST: host }),
@@ -35,8 +39,12 @@ function startAgent(t, host, port) {
   let stderr = "";
   child.stderr.setEncoding("utf8");
   child.stderr.on("data", (chunk) => { stderr += chunk; });
-  t.after(() => {
-    if (child.exitCode === null) child.kill();
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      const closed = once(child, "close");
+      child.kill();
+      await closed;
+    }
   });
   return { child, get stderr() { return stderr; } };
 }
@@ -59,6 +67,22 @@ async function waitForConnect(child, port, host) {
   throw new Error(`agent did not listen on ${host}:${port}: ${child.stderr}`);
 }
 
+async function waitForExit(child, label, timeoutMs = 10000) {
+  let timeout;
+  try {
+    const [code, signal] = await Promise.race([
+      once(child, "close"),
+      new Promise((_, reject) => {
+        timeout = setTimeout(() => reject(new Error(`agent did not exit after ${label}`)), timeoutMs);
+      }),
+    ]);
+    assert.equal(signal, null, `agent should exit normally after ${label}`);
+    return code;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 test("listens_on_each_host_in_HOST", async (t) => {
   const port = await freePort();
   const agent = startAgent(t, "127.0.0.1,::1", port);
@@ -73,6 +97,21 @@ test("defaults_to_loopback_hosts_when_HOST_is_empty", async (t) => {
 
   await waitForConnect(agent, port, "127.0.0.1");
   await waitForConnect(agent, port, "::1");
+});
+
+test("defaults_to_loopback_hosts_when_HOST_contains_only_empty_entries", async (t) => {
+  const port = await freePort();
+  const agent = startAgent(t, ",,,", port);
+
+  await waitForConnect(agent, port, "127.0.0.1");
+  await waitForConnect(agent, port, "::1");
+});
+
+test("deduplicates_hosts_before_binding", async (t) => {
+  const port = await freePort();
+  const agent = startAgent(t, "127.0.0.1, 127.0.0.1", port);
+
+  await waitForConnect(agent, port, "127.0.0.1");
 });
 
 test("does_not_listen_on_lan_address", async (t) => {
@@ -104,12 +143,21 @@ test("closes_the_first_listener_if_a_later_host_cannot_bind", async (t) => {
   });
   t.after(() => new Promise((resolve) => blocker.close(() => resolve())));
 
-  const agent = startAgent(t, "127.0.0.1,::1", port);
-  const deadline = Date.now() + 10000;
-  while (agent.child.exitCode === null && Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  assert.notEqual(agent.child.exitCode, null, "agent should fail when one configured host is unavailable");
+  const agent = startAgent(t, "127.0.0.1,::1", port, true);
+  const code = await waitForExit(agent.child, "bind failure despite a keepalive handle", 5000);
+  assert.equal(code, 1, "agent should exit nonzero when one configured host is unavailable");
+  await assert.rejects(new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host: "127.0.0.1", port });
+    socket.once("connect", () => { socket.destroy(); resolve(); });
+    socket.once("error", reject);
+  }));
+});
+
+test("malformed_hosts_fail_nonzero_without_leaving_a_listener", async (t) => {
+  const port = await freePort();
+  const agent = startAgent(t, `127.0.0.1,not-an-ip-${process.pid}`, port);
+  const code = await waitForExit(agent.child, "malformed host");
+  assert.equal(code, 1, "agent should exit nonzero for a malformed host");
   await assert.rejects(new Promise((resolve, reject) => {
     const socket = net.createConnection({ host: "127.0.0.1", port });
     socket.once("connect", () => { socket.destroy(); resolve(); });

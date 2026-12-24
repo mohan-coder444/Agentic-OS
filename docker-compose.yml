@@ -111,6 +111,7 @@ services:
       - "127.0.0.1:8003:8003"
     env_file: ./backend/services/agent/.env
     environment:
+      - HOST=0.0.0.0
       - NEXUS_SERVICE_KEY=${NEXUS_SERVICE_KEY:?Set NEXUS_SERVICE_KEY in the root .env (node scripts/ensure-service-key.mjs .env)}
       - REDIS_URL=redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in the root .env}@redis:6379
       # Chat runs in the Rust core on the host (127.0.0.1:8002); the legacy

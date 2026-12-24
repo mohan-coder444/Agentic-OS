@@ -1,7 +1,7 @@
 import fs from "fs";
 import path from "path";
 import { getMistral } from "../config/llm.js";
-import { uploadDir } from "../config/multer.js";
+import { getUploadDir } from "../config/multer.js";
 import { AgentError } from "../utils/agentError.js";
 
 // Image Analyzer agent — image-to-text (distinct from vision/image-generate)
@@ -9,6 +9,7 @@ export const imageAnalyzerAgent = async (state) => {
   const prompt = state.prompt || "";
   const fileName = state.fileName || "";
   if (!fileName) throw new AgentError("INVALID_INPUT", "No image file was provided.");
+  const uploadDir = getUploadDir();
   const filePath = path.join(uploadDir, fileName);
   // Second layer behind the request schema: the resolved path must stay
   // inside the upload folder. The schema already refuses separators, but a

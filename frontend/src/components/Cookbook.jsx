@@ -27,9 +27,12 @@ import {
   cx,
 } from "../ui/primitives";
 import {
+  apiErrorText as apiError,
   createLatestGuard,
   downloadJobPath,
   downloadedPath,
+  errorText,
+  isActiveModel,
   servePath,
 } from "../ui/cookbookModels";
 

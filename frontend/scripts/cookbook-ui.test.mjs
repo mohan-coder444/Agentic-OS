@@ -466,3 +466,40 @@ test("cookbook_ui_has_no_raw_detail_or_job_error_rendering", () => {
   assert.match(read("DownloadsTab"), /errorText\(j\.error\)/);
   assert.match(read("RunningTab"), /isActiveModel\(activeModel, m\.name, served\)/);
 });
+
+
+// The vm harnesses inject helpers, so this checks the components' real import bindings.
+test("components_bind_every_cookbook_helper_they_use_including_the_apiError_alias", async () => {
+  const exported = Object.keys(await import("../src/ui/cookbookModels.js"));
+  const read = (n) => readFileSync(new URL(`../src/components/${n}.jsx`, import.meta.url), "utf8");
+  const bindingsOf = (src) => {
+    const match = src.match(/import\s*\{([^}]*)\}\s*from\s*"\.\.\/ui\/cookbookModels"/);
+    assert.ok(match, "imports cookbookModels");
+    const local = new Map();
+    for (const part of match[1].split(",").map((s) => s.trim()).filter(Boolean)) {
+      const [imported, alias] = part.split(/\s+as\s+/);
+      assert.ok(exported.includes(imported), `${imported} is exported by cookbookModels`);
+      local.set(alias || imported, imported);
+    }
+    return local;
+  };
+  for (const name of ["Cookbook", "ConfigureModal", "DownloadsTab", "RunningTab"]) {
+    const src = read(name);
+    const local = bindingsOf(src);
+    const body = src.replace(/import[\s\S]*?from\s*"[^"]+";/g, "");
+    for (const helper of exported) {
+      const alias = [...local].find(([, imported]) => imported === helper)?.[0] ?? helper;
+      if (new RegExp(`(?<![\\w.])${alias}\\(`).test(body)) {
+        assert.equal(local.get(alias), helper, `${name} uses ${alias}( without importing ${helper}`);
+      }
+    }
+  }
+  const cookbook = bindingsOf(read("Cookbook"));
+  assert.equal(cookbook.get("apiError"), "apiErrorText");
+  assert.equal(cookbook.get("errorText"), "errorText");
+  assert.equal(cookbook.get("isActiveModel"), "isActiveModel");
+  assert.equal(bindingsOf(read("RunningTab")).get("isActiveModel"), "isActiveModel");
+  assert.equal(bindingsOf(read("DownloadsTab")).get("errorText"), "errorText");
+  // Every identifier the components call that cookbookModels also defines is bound.
+  assert.ok(!/(?<![\w.])apiErrorText\(/.test(read("Cookbook").replace(/import[\s\S]*?from\s*"[^"]+";/g, "")));
+});

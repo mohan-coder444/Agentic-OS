@@ -12,7 +12,7 @@ that stage recorded and measured.
 | 1. Tauri shell (Stage C) | `2026-12-13-stage-1-tauri-shell.md` (detailed) | Tauri desktop app with the same nine bridge actions | yes | 29-step desktop proof and 12 verifier checks pass on the Tauri build; RAM and start remeasured |
 | 2. Gateway in the core | `2026-12-15-stage-2-gateway.md` (detailed) | Rust core serving gateway routes, forwarding to containers | yes | gateway recording replays at 100% through the Rust core |
 | 3. Auth, then chat | written after Stage 2 | Auth and chat in the core; sessions in memory | yes (Redis for agent) | auth and chat recordings replay at 100%; access checks pass |
-| 4. Cookbook | written after Stage 3 | Scoring pilot, then the Cookbook HTTP layer in the core | yes | Cookbook recording replays at 100% with pinned hardware profiles |
+| 4. Cookbook | `2026-12-19-stage-4-cookbook.md` (detailed) | Native scoring, downloads and Ollama registration in the core | yes (agent, Redis, ChromaDB) | Exact replay with pinned hardware, verified import, desktop acceptance and rollback |
 | 5. Agent sidecar | written after Stage 4 | Agent as a bundled Node sidecar; embedded vectors; Redis gone | **no** (attendance only) | agent recording replays at 100%; Chroma export imported; access checks 5a–6b pass |
 | 6. Key server | written after Stage 5 | Owner-hosted key server; per-user key choice in the app | no | no key or Atlas credential reachable on a friend's machine; invite and limit checks pass |
 | 7. Single installer | written after Stage 6 | One Windows installer | no | clean-machine install, full replay, desktop proof, final measurements |

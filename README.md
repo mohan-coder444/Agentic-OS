@@ -6,6 +6,12 @@ Nexus AI is a multi-agent workspace for chatting with AI models and generating w
 - **Build:** Generate HTML web prototypes, preview them, and reopen saved builds.
 - **Cookbook:** Browse compatible local models and manage downloads.
 
+### Stage 4 development branch (Windows)
+
+Use **Start services** in Nexus AI to prepare the local certificate and start the agent, Redis and ChromaDB. The desktop app serves Cookbook on loopback port 8004. The agent uses a read-only HTTPS connection on port 8006. Ollama stays separately installed.
+
+Deleting a download removes its local files and history. Removing a running model unregisters it from Ollama and leaves downloaded files on disk. For migration status and rollback instructions, see [Stage 4 results](rust/stage4/RESULTS.md).
+
 ## Windows desktop prerelease
 
 [Download the Windows x64 installer](https://github.com/mohan-coder444/Agentic-OS/releases/download/v1.0.0-rc.2/Nexus.AI.Setup.1.0.0.exe) or read the [release notes](https://github.com/mohan-coder444/Agentic-OS/releases/tag/v1.0.0-rc.2).

@@ -515,9 +515,16 @@ fn stage_matches(stage: &Path, owner: &str, manifest: &Value) -> Result<bool, Im
     for (relative, expected) in files {
         let path = safe_child(stage, relative)?;
         let expected = expected.as_str().ok_or(ImportError::Invalid)?;
-        let found = match fs::read(&path) {
-            Ok(bytes) => sha256(&bytes),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        refuse_links(&path)?;
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(_) => return Ok(false),
+        };
+        if !metadata.file_type().is_file() {
+            return Ok(false);
+        }
+        let found = match File::open(&path).and_then(|mut file| hash_reader(&mut file)) {
+            Ok(digest) => digest,
             Err(_) => return Ok(false),
         };
         if found != expected {
@@ -736,6 +743,18 @@ fn refuse_links(path: &Path) -> Result<(), ImportError> {
 fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
+fn hash_reader(reader: &mut impl Read) -> io::Result<String> {
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
 fn sanitize(message: &str) -> String {
     let normalized = message.replace('\\', "/");
     normalized
@@ -763,16 +782,7 @@ fn verify_blob(path: &Path, length: u64, digest: &str) -> Result<(), ImportError
         return Err(ImportError::Invalid);
     }
     let mut file = File::open(path).map_err(|_| ImportError::Invalid)?;
-    let mut hash = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf).map_err(|_| ImportError::Invalid)?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buf[..n]);
-    }
-    if format!("{:x}", hash.finalize()) != digest {
+    if hash_reader(&mut file).map_err(|_| ImportError::Invalid)? != digest {
         return Err(ImportError::Invalid);
     }
     Ok(())
@@ -864,6 +874,52 @@ mod tests {
             qwen_len: bytes.len() as u64,
             qwen_sha256: Box::leak(digest.into_boxed_str()),
         }
+    }
+
+    struct RecordingReader {
+        inner: std::io::Cursor<Vec<u8>>,
+        largest_request: usize,
+        reads: usize,
+    }
+
+    impl Read for RecordingReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.largest_request = self.largest_request.max(buffer.len());
+            self.reads += 1;
+            self.inner.read(buffer)
+        }
+    }
+
+    #[test]
+    fn stage_hash_reads_in_bounded_chunks_and_detects_corruption() {
+        let bytes = vec![0x5a; 3 * 64 * 1024 + 17];
+        let mut reader = RecordingReader {
+            inner: std::io::Cursor::new(bytes.clone()),
+            largest_request: 0,
+            reads: 0,
+        };
+
+        assert_eq!(hash_reader(&mut reader).unwrap(), sha256(&bytes));
+        assert!(reader.reads > 1);
+        assert!(reader.largest_request <= 64 * 1024);
+
+        let temp = TempDir::new();
+        let stage = temp.path().join("stage");
+        fs::create_dir(&stage).unwrap();
+        let owner = "test-owner";
+        fs::write(stage.join(".nexus-import-owner"), owner).unwrap();
+        let blob = stage.join("blob.bin");
+        fs::write(&blob, &bytes).unwrap();
+        let manifest = json!({"files":{"blob.bin":sha256(&bytes)}});
+        fs::write(
+            stage.join("import-manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(stage_matches(&stage, owner, &manifest).unwrap());
+
+        fs::write(&blob, vec![0x5b; bytes.len()]).unwrap();
+        assert!(!stage_matches(&stage, owner, &manifest).unwrap());
     }
 
     #[test]

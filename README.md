@@ -8,6 +8,8 @@ Nexus AI is a multi-agent workspace for chatting with AI models and generating w
 
 ### Stage 4 development branch (Windows)
 
+**Upgrading from Stage 3? Export and verify your Cookbook data before the first Stage 4 Start.** Keep the Stage 3 Compose files and the Python Cookbook container in place until the export and native import have succeeded. Stage 4 Start removes the old container. Its volumes survive, but the export tool needs the container to verify their identity and copy the data. If you already clicked Start, stop the migration and follow the [Stage 3 rollback instructions](rust/stage4/transition/rollback-to-stage3.md) before retrying the export.
+
 Use **Start services** in Nexus AI to prepare the local certificate and start the agent, Redis and ChromaDB. The desktop app serves Cookbook on loopback port 8004. The agent uses a read-only HTTPS connection on port 8006. Ollama stays separately installed.
 
 Deleting a download removes its local files and history. Removing a running model unregisters it from Ollama and leaves downloaded files on disk. For migration status and rollback instructions, see [Stage 4 results](rust/stage4/RESULTS.md).

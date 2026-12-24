@@ -466,10 +466,8 @@ fn filter_jobs(input: &Value) -> Result<Value, ImportError> {
         } else if let Some(Value::String(error)) = job.get("error") {
             job.insert("error".into(), Value::String(sanitize(error)));
         }
-        if let Some(Value::String(path)) = job.get("path") {
-            if is_foreign_path(path) {
-                job.insert("path".into(), Value::Null);
-            }
+        if source.contains_key("path") {
+            job.insert("path".into(), Value::Null);
         }
         output.push(Value::Object(job));
         if output.len() == 50 {
@@ -482,8 +480,7 @@ fn filter_jobs(input: &Value) -> Result<Value, ImportError> {
 fn is_foreign_path(value: &str) -> bool {
     value.starts_with('/')
         || value.starts_with('\\')
-        || value.starts_with("~/")
-        || value.starts_with("~\\")
+        || value.starts_with('~')
         || value.as_bytes().get(1).is_some_and(|colon| *colon == b':')
             && value.as_bytes()[0].is_ascii_alphabetic()
 }
@@ -760,7 +757,8 @@ fn sanitize(message: &str) -> String {
     normalized
         .split_whitespace()
         .map(|word| {
-            if is_foreign_path(word.trim_matches(|c: char| ",;()[]{}".contains(c))) {
+            let token = word.trim_matches(|c: char| ",;()[]{}".contains(c));
+            if is_foreign_path(token) || token.contains('/') {
                 "[path]"
             } else {
                 word
@@ -953,6 +951,28 @@ mod tests {
         assert!(is_foreign_path(r"\\server\share\model.gguf"));
         assert!(is_foreign_path(r"\Users\someone\model.gguf"));
         assert!(is_foreign_path("~/model.gguf"));
+    }
+
+    #[test]
+    fn clears_every_legacy_job_path_but_preserves_missing_path() {
+        let jobs = filter_jobs(&json!([
+            {"status":"done","path":"models/cache/model.gguf"},
+            {"status":"done"}
+        ]))
+        .unwrap();
+
+        assert_eq!(jobs[0]["path"], Value::Null);
+        assert!(jobs[1].get("path").is_none());
+    }
+
+    #[test]
+    fn sanitizes_relative_and_home_paths_without_removing_unrelated_words() {
+        assert_eq!(
+            sanitize(
+                "failed at models/private/file.gguf, ~/cache/file ~alice/work/file; keep this note"
+            ),
+            "failed at [path] [path] [path] keep this note"
+        );
     }
 
     #[test]

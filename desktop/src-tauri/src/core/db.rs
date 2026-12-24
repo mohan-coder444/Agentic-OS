@@ -290,6 +290,31 @@ where
     Ok(report)
 }
 
+/// Runs `ping` until it succeeds, sleeping `interval` between
+/// attempts, for at most `bound` in total (an attempt in flight when
+/// the bound passes is dropped). Exhausting the bound is `Unavailable`.
+pub async fn wait_for_ping<P, PF>(
+    mut ping: P,
+    interval: Duration,
+    bound: Duration,
+) -> Result<(), DbError>
+where
+    P: FnMut() -> PF,
+    PF: Future<Output = Result<(), DbError>>,
+{
+    let attempts = async {
+        loop {
+            if ping().await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(interval).await;
+        }
+    };
+    tokio::time::timeout(bound, attempts)
+        .await
+        .map_err(|_| DbError::Unavailable)
+}
+
 impl Db {
     /// Parses `uri` and builds the client. For `mongodb+srv` URIs the
     /// SRV/TXT lookups are part of parsing. No server selection happens
@@ -325,6 +350,19 @@ impl Db {
             }
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
+    }
+
+    /// `connect`, then wait up to `bound` for a successful ping, trying
+    /// every 3 s. A server that never answers yields `Unavailable`;
+    /// configuration refusals return at once, before any waiting.
+    pub async fn connect_with_retry_for(
+        uri: &Secret,
+        replay: bool,
+        bound: Duration,
+    ) -> Result<Db, DbError> {
+        let db = Self::connect(uri, replay).await?;
+        wait_for_ping(|| db.ping(), Duration::from_secs(3), bound).await?;
+        Ok(db)
     }
 
     /// The first successful server selection: `ping` against the

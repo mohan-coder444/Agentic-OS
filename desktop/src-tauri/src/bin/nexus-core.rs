@@ -28,6 +28,7 @@
 use std::io::{Read, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use nexus_desktop::core::auth::{AuthState, auth_router};
 use nexus_desktop::core::chat::{ChatState, MongoChatStore, chat_router};
@@ -48,6 +49,9 @@ use nexus_desktop::core::standalone::{
 };
 use nexus_desktop::core::vectors::VectorStore;
 use nexus_desktop::core::vectors::routes::{COLLECTION, router as vectors_router};
+
+/// How long startup waits for the database before exiting 2.
+const DB_WAIT: Duration = Duration::from_secs(60);
 
 /// Builds the Cookbook pair when the quartet was given. The hardware probe
 /// is chosen first, so a replay without its profile fails before anything
@@ -193,7 +197,9 @@ async fn main() -> ExitCode {
     let sessions = Arc::new(SessionStore::open(sessions_file));
     let pruner = spawn_pruner(sessions.clone(), PRUNE_INTERVAL);
 
-    let db = match Db::connect(&mongo_uri, args.replay).await {
+    // Wait for the database to answer before creating indexes: on a slow
+    // link the first server selection can outlast the driver's 3 s timeout.
+    let db = match Db::connect_with_retry_for(&mongo_uri, args.replay, DB_WAIT).await {
         Ok(db) => db,
         Err(error) => {
             eprintln!("nexus-core: {error}");

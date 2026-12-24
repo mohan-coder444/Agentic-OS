@@ -26,6 +26,7 @@ pub use lifecycle::{CoreHandle, CoreState, InitCancel, OwnershipSink, PortHolder
 pub use db::{
     Db, DbError, DesiredIndex, ExistingIndex, IndexDecision, IndexError, IndexReport,
     database_name, decide_indexes, desired_indexes, ensure_indexes_with, mismatch_warning,
+    wait_for_ping,
 };
 pub use standalone::{
     CookbookArgs, CookbookServe, CoreArgs, CoreCommand, CoreConfig, CoreConfigError, CoreServers,

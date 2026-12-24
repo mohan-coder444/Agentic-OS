@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use bson::doc;
 use nexus_desktop::core::{
     Db, DbError, DesiredIndex, ExistingIndex, IndexError, IndexReport, database_name,
-    decide_indexes, desired_indexes, ensure_indexes_with, mismatch_warning,
+    decide_indexes, desired_indexes, ensure_indexes_with, mismatch_warning, wait_for_ping,
 };
 use nexus_desktop::gateway::config::Secret;
 
@@ -117,6 +117,69 @@ async fn replay_accepts_the_test_database_name() {
         .await
         .expect("nexus_rust_record is the replay database");
     assert_eq!(db.database_name(), "nexus_rust_record");
+}
+
+#[tokio::test]
+async fn ping_wait_returns_once_a_ping_succeeds() {
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let result = wait_for_ping(
+        || async {
+            let n = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n < 2 {
+                Err(DbError::Unavailable)
+            } else {
+                Ok(())
+            }
+        },
+        Duration::from_millis(5),
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(result, Ok(()));
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn ping_wait_gives_up_as_unavailable_after_the_bound() {
+    let started = Instant::now();
+    let result = wait_for_ping(
+        || async { Err(DbError::Unavailable) },
+        Duration::from_millis(5),
+        Duration::from_millis(100),
+    )
+    .await;
+    assert_eq!(result, Err(DbError::Unavailable));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "wait overran its bound: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn bounded_connect_refuses_configuration_at_once() {
+    let uri = Secret::new("mongodb+srv://u:TOPSECRET@nonexistent.invalid/test?x=1");
+    let started = Instant::now();
+    let error = Db::connect_with_retry_for(&uri, true, Duration::from_secs(60))
+        .await
+        .expect_err("replay against a non-test database must be refused");
+    assert_eq!(error, DbError::InvalidConfiguration);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    let empty = Db::connect_with_retry_for(&Secret::new(""), false, Duration::from_secs(60))
+        .await
+        .expect_err("an empty URI is refused");
+    assert_eq!(empty, DbError::InvalidConfiguration);
+}
+
+#[tokio::test]
+async fn bounded_connect_gives_up_when_no_server_answers() {
+    // Nothing listens on port 1; every ping fails fast with a refused
+    // connection or the 3 s selection timeout, then the bound ends it.
+    let uri = Secret::new("mongodb://u:p@127.0.0.1:1/nexus_rust_record");
+    let error = Db::connect_with_retry_for(&uri, false, Duration::from_millis(500))
+        .await
+        .expect_err("no server answers");
+    assert_eq!(error, DbError::Unavailable);
 }
 
 #[test]

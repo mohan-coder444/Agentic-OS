@@ -765,9 +765,9 @@ fn sanitize(message: &str) -> String {
         .filter(|c| !c.is_control())
         .collect::<String>();
     if clean.contains(['/', '\\'])
-        || clean.split_whitespace().any(|word| {
-            is_foreign_path(word.trim_matches(|c: char| ",;()[]{}\"'".contains(c)))
-        })
+        || clean
+            .split_whitespace()
+            .any(|word| is_foreign_path(word.trim_matches(|c: char| ",;()[]{}\"'".contains(c))))
     {
         return "[path omitted]".to_owned();
     }

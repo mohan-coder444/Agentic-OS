@@ -3,7 +3,7 @@
 // They reproduce RC3's desktop/settings.js, health.js and docker.js,
 // including every code and message the services gate shows.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -383,8 +383,60 @@ pub struct Compose {
     cookbook_local_app_data: Option<PathBuf>,
 }
 
+/// Finds Docker Desktop when `docker.exe` is not on the process PATH (Windows
+/// drops an over-long user PATH from Explorer's session). Returns `None` when
+/// PATH already has it or no known install holds it; otherwise the absolute
+/// binary and a child PATH with its directory first, so Docker's helpers
+/// resolve too.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn resolve_docker(
+    path: Option<&OsStr>,
+    program_files: Option<&OsStr>,
+    local_app_data: Option<&OsStr>,
+) -> Option<(PathBuf, OsString)> {
+    let is_file = |p: &Path| std::fs::metadata(p).map(|m| m.is_file()).unwrap_or(false);
+    if let Some(path) = path {
+        if std::env::split_paths(path)
+            .any(|dir| !dir.as_os_str().is_empty() && is_file(&dir.join("docker.exe")))
+        {
+            return None;
+        }
+    }
+    let candidates = [
+        program_files.map(|base| Path::new(base).join(r"Docker\Docker\resources\bin")),
+        local_app_data.map(|base| Path::new(base).join(r"Programs\DockerDesktop\resources\bin")),
+    ];
+    for dir in candidates.into_iter().flatten() {
+        if Path::new(&dir).as_os_str().is_empty() {
+            continue;
+        }
+        let binary = dir.join("docker.exe");
+        if is_file(&binary) {
+            let mut dirs = vec![dir];
+            if let Some(path) = path {
+                dirs.extend(std::env::split_paths(path));
+            }
+            let joined = std::env::join_paths(dirs).ok()?;
+            return Some((binary, joined));
+        }
+    }
+    None
+}
+
 impl Compose {
     pub fn docker() -> Self {
+        #[cfg(windows)]
+        {
+            let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+            let found = resolve_docker(
+                var("PATH").as_deref(),
+                var("ProgramFiles").as_deref(),
+                var("LOCALAPPDATA").as_deref(),
+            );
+            if let Some((binary, path)) = found {
+                return Self::with_binary(binary, COMPOSE_TIMEOUT).env("PATH", path);
+            }
+        }
         Self::with_binary("docker", COMPOSE_TIMEOUT)
     }
 
@@ -1535,6 +1587,81 @@ mod tests {
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .filter(|name| name.contains(".tmp-"))
             .collect()
+    }
+
+    fn fake_docker(base: &Path, rel: &str) -> PathBuf {
+        let dir = base.join(rel);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("docker.exe"), b"").unwrap();
+        dir
+    }
+
+    #[test]
+    fn resolve_docker_keeps_the_bare_name_when_path_has_docker() {
+        let dir = scratch_dir("rd-on-path");
+        let bin = fake_docker(&dir, "onpath");
+        let pf = dir.join("pf");
+        fake_docker(&pf, r"Docker\Docker\resources\bin");
+        let path = std::env::join_paths([bin]).unwrap();
+        assert_eq!(
+            resolve_docker(Some(&path), Some(pf.as_os_str()), None),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_docker_uses_program_files_and_prefixes_path() {
+        let dir = scratch_dir("rd-pf");
+        let pf = dir.join("pf");
+        let bin = fake_docker(&pf, r"Docker\Docker\resources\bin");
+        let la = dir.join("la");
+        fake_docker(&la, r"Programs\DockerDesktop\resources\bin");
+        let other = dir.join("other");
+        let path = std::env::join_paths([other.clone()]).unwrap();
+        let (binary, new_path) =
+            resolve_docker(Some(&path), Some(pf.as_os_str()), Some(la.as_os_str())).unwrap();
+        assert_eq!(binary, bin.join("docker.exe"));
+        let parts: Vec<PathBuf> = std::env::split_paths(&new_path).collect();
+        assert_eq!(parts, vec![bin, other]);
+    }
+
+    #[test]
+    fn resolve_docker_falls_back_to_local_app_data() {
+        let dir = scratch_dir("rd-la");
+        let pf = dir.join("pf");
+        std::fs::create_dir_all(&pf).unwrap();
+        let la = dir.join("la");
+        let bin = fake_docker(&la, r"Programs\DockerDesktop\resources\bin");
+        let (binary, new_path) =
+            resolve_docker(None, Some(pf.as_os_str()), Some(la.as_os_str())).unwrap();
+        assert_eq!(binary, bin.join("docker.exe"));
+        assert_eq!(
+            std::env::split_paths(&new_path).collect::<Vec<_>>(),
+            vec![bin]
+        );
+    }
+
+    #[test]
+    fn resolve_docker_returns_none_when_nothing_is_found() {
+        let dir = scratch_dir("rd-none");
+        assert_eq!(
+            resolve_docker(None, Some(dir.as_os_str()), Some(dir.as_os_str())),
+            None
+        );
+        assert_eq!(resolve_docker(None, None, None), None);
+    }
+
+    #[test]
+    fn resolve_docker_skips_a_candidate_that_is_a_directory() {
+        let dir = scratch_dir("rd-dir");
+        let pf = dir.join("pf");
+        let bin = pf.join(r"Docker\Docker\resources\bin");
+        std::fs::create_dir_all(bin.join("docker.exe")).unwrap();
+        let la = dir.join("la");
+        let la_bin = fake_docker(&la, r"Programs\DockerDesktop\resources\bin");
+        let (binary, _) = resolve_docker(None, Some(pf.as_os_str()), Some(la.as_os_str())).unwrap();
+        assert_eq!(binary, la_bin.join("docker.exe"));
+        assert_eq!(resolve_docker(None, Some(pf.as_os_str()), None), None);
     }
 
     #[test]

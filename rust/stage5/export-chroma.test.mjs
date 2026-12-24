@@ -83,13 +83,16 @@ async function requestBody(req) {
 test('export_pages_until_done and writes ImportFile records without changing values', async (t) => {
   const calls = [];
   const f = await fixture(t, (req, res, body) => {
-    if (req.method === 'GET' && req.url.endsWith('/collections')) {
+    if (req.method === 'GET' && req.url.includes('/collections?')) {
       return json(res, [
         { id: 'cortex-id', name: 'cortex_docs' },
         { id: 'mem-id', name: 'odysseus_memories' },
         { id: 'rag-id', name: 'odysseus_rag' },
         { id: 'tool-id', name: 'odysseus_tool_index' },
       ]);
+    }
+    if (req.method === 'GET' && req.url.includes('/count')) {
+      return json(res, req.url.includes('/cortex-id/') ? 100 : 0);
     }
     if (req.method === 'POST') {
       const payload = JSON.parse(body);
@@ -105,7 +108,7 @@ test('export_pages_until_done and writes ImportFile records without changing val
           }
           : { ids: [], documents: [], metadatas: [], embeddings: [] });
       }
-      return json(res, { ids: [], documents: [], metadatas: [], embeddings: [] });
+      return json(res, { ids: [], documents: [], metadatas: [], embeddings: [], uris: [] });
     }
     res.writeHead(405).end();
   });
@@ -124,42 +127,55 @@ test('export_pages_until_done and writes ImportFile records without changing val
   assert.equal(calls[1].payload.offset, 100);
 });
 
-test('export_is_read_only: only Chroma GET collection-list and POST get requests are sent', async (t) => {
-  const f = await fixture(t, (req, res) => req.method === 'GET'
-    ? json(res, [
-      { id: 'c', name: 'cortex_docs' },
-      { id: 'm', name: 'odysseus_memories' },
-      { id: 'r', name: 'odysseus_rag' },
-      { id: 't', name: 'odysseus_tool_index' },
-    ])
-    : json(res, { ids: [], documents: [], metadatas: [], embeddings: [] }));
+test('export_is_read_only: only GET collection/count and POST get requests are sent', async (t) => {
+  const f = await fixture(t, (req, res) => {
+    if (req.method === 'GET' && req.url.includes('/collections?')) {
+      return json(res, [
+        { id: 'c', name: 'cortex_docs' },
+        { id: 'm', name: 'odysseus_memories' },
+        { id: 'r', name: 'odysseus_rag' },
+        { id: 't', name: 'odysseus_tool_index' },
+      ]);
+    }
+    if (req.method === 'GET' && req.url.includes('/count')) return json(res, 0);
+    return json(res, { ids: [], documents: [], metadatas: [], embeddings: [], uris: [] });
+  });
   assert.equal((await run(f.url, f.dir)).code, 0);
   assert.ok(f.methods.every((entry) => entry.startsWith('GET ') || entry.startsWith('POST ')));
   assert.equal(f.methods.filter((entry) => entry.startsWith('POST ')).length, 4);
-  assert.equal(f.methods.filter((entry) => entry.startsWith('GET ')).length, 1);
+  assert.equal(f.methods.filter((entry) => entry.startsWith('GET ')).length, 9);
 });
 
 test('manifest_hash_matches exact export bytes and odysseus_backup_written for empty collections', async (t) => {
-  const f = await fixture(t, (req, res) => req.method === 'GET'
+  const f = await fixture(t, (req, res, body) => req.method === 'GET' && req.url.includes('/collections?')
     ? json(res, [
-      { id: 'c', name: 'cortex_docs' },
-      { id: 'm', name: 'odysseus_memories' },
+      { id: 'c', name: 'cortex_docs', dimension: 768 },
+      { id: 'm', name: 'odysseus_memories', metadata: { purpose: 'backup' }, dimension: 2 },
       { id: 'r', name: 'odysseus_rag' },
       { id: 't', name: 'odysseus_tool_index' },
     ])
-    : json(res, { ids: [], documents: [], metadatas: [], embeddings: [] }));
+    : req.method === 'GET' ? json(res, req.url.includes('/m/count') ? 1 : 0)
+      : req.url.endsWith('/m/get')
+        ? json(res, { ids: ['memory-id'], documents: [null], metadatas: [null], embeddings: [[0, 1]], uris: ['memory://synthetic'], data: ['opaque-page-field'] })
+        : json(res, { ids: [], documents: [], metadatas: [], embeddings: [], uris: [] }));
   assert.equal((await run(f.url, f.dir)).code, 0);
   const bytes = await readFile(path.join(f.dir, 'cortex_docs.export.json'));
   const manifest = JSON.parse(await readFile(path.join(f.dir, 'manifest.json'), 'utf8'));
   assert.equal(manifest.sha256, createHash('sha256').update(bytes).digest('hex'));
   assert.deepEqual(manifest, {
-    count: 0, dimension: 0, embedder: 'mistral', sha256: manifest.sha256,
+    count: 0, dimension: 768, embedder: 'mistral', sha256: manifest.sha256,
   });
   const backup = JSON.parse(await readFile(path.join(f.dir, 'odysseus-backup.json'), 'utf8'));
   assert.deepEqual(backup.map((collection) => collection.name), [
     'odysseus_memories', 'odysseus_rag', 'odysseus_tool_index',
   ]);
-  assert.ok(backup.every((collection) => collection.records.length === 0));
+  assert.equal(backup[0].metadata.purpose, 'backup');
+  assert.equal(backup[0].dimension, 2);
+  assert.deepEqual(backup[0].pages[0].data, ['opaque-page-field']);
+  assert.equal(backup[0].pages[0].uris[0], 'memory://synthetic');
+  assert.equal(backup[0].pages[0].documents[0], null);
+  assert.equal(backup[0].pages[0].metadatas[0], null);
+  assert.deepEqual(backup[1].pages[0].ids, []);
 });
 
 test('rejects non-loopback URLs and does not clobber existing output', async (t) => {
@@ -170,28 +186,97 @@ test('rejects non-loopback URLs and does not clobber existing output', async (t)
   assert.notEqual(clobber.code, 0);
 });
 
+test('count changes during export fail before publishing files', async (t) => {
+  const counts = new Map();
+  const f = await fixture(t, (req, res) => {
+    if (req.method === 'GET' && req.url.includes('/collections?')) {
+      return json(res, [
+        { id: 'c', name: 'cortex_docs', dimension: 2 },
+        { id: 'm', name: 'odysseus_memories' },
+        { id: 'r', name: 'odysseus_rag' },
+        { id: 't', name: 'odysseus_tool_index' },
+      ]);
+    }
+    if (req.method === 'GET' && req.url.includes('/count')) {
+      const id = req.url.split('/collections/')[1].split('/count')[0];
+      const call = (counts.get(id) ?? 0) + 1;
+      counts.set(id, call);
+      return json(res, id === 'c' && call > 1 ? 1 : 0);
+    }
+    return json(res, { ids: [], documents: [], metadatas: [], embeddings: [], uris: [] });
+  });
+  const result = await run(f.url, f.dir);
+  assert.notEqual(result.code, 0);
+  assert.deepEqual(await readFileNames(f.dir), []);
+});
+
+test('paginates collection lookup and rejects an invalid embedding dimension', async (t) => {
+  const offsets = [];
+  const f = await fixture(t, (req, res) => {
+    if (req.method === 'GET' && req.url.includes('/collections?')) {
+      const offset = new URL(req.url, 'http://127.0.0.1').searchParams.get('offset');
+      offsets.push(offset);
+      return json(res, offset === '0'
+        ? Array.from({ length: 100 }, (_, index) => ({ id: `unused-${index}`, name: `unused-${index}` }))
+        : [
+          { id: 'c', name: 'cortex_docs', dimension: 3 },
+          { id: 'm', name: 'odysseus_memories' },
+          { id: 'r', name: 'odysseus_rag' },
+          { id: 't', name: 'odysseus_tool_index' },
+        ]);
+    }
+    if (req.method === 'GET') return json(res, req.url.includes('/c/count') ? 1 : 0);
+    return json(res, {
+      ids: ['synthetic-id'], documents: ['synthetic'], metadatas: [{ userId: 'synthetic-owner' }],
+      embeddings: [[0, 1]],
+    });
+  });
+  const result = await run(f.url, f.dir);
+  assert.notEqual(result.code, 0);
+  assert.deepEqual(offsets, ['0', '100']);
+  assert.deepEqual(await readFileNames(f.dir), []);
+});
+
 test('compare reports ordered-ID differences without printing IDs or text', async (t) => {
   const dir = await mkdtemp(path.join(tmpdir(), 'nexus-vector-compare-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  await writeFile(path.join(dir, 'cortex_docs.export.json'), JSON.stringify({
+  const exportBytes = Buffer.from(JSON.stringify({
     collection: 'cortex_docs',
+    embedder: 'mistral',
     dimension: 2,
-    records: [{ id: 'synthetic-record', document: 'synthetic text', metadata: { userId: 'synthetic-user' }, embedding: [0, 1] }],
+    records: ['a', 'b', 'c'].map((id) => ({
+      id, document: 'synthetic text', metadata: { userId: 'synthetic-user' }, embedding: [0, 1],
+    })),
   }));
+  await writeFile(path.join(dir, 'cortex_docs.export.json'), exportBytes);
+  await writeFile(path.join(dir, 'manifest.json'), JSON.stringify({
+    count: 3, dimension: 2, embedder: 'mistral',
+    sha256: createHash('sha256').update(exportBytes).digest('hex'),
+  }));
+  let chromaK = 0;
   const chroma = await listen(t, async (req, res) => {
     if (req.method === 'GET') return json(res, [{ id: 'synthetic-collection', name: 'cortex_docs' }]);
-    await requestBody(req);
-    return json(res, { ids: [['chroma-id']] });
+    const body = await requestBody(req);
+    chromaK = body.n_results;
+    return json(res, { ids: [['a', 'b', 'c']] });
   });
   let sawKey = false;
   const core = await listen(t, async (req, res) => {
     sawKey = req.headers['x-nexus-service-key'] === 'synthetic-test-key';
-    await requestBody(req);
-    return json(res, { ids: ['core-id'] });
+    const body = await requestBody(req);
+    assert.equal(body.idsOnly, true);
+    assert.equal(body.k, 3);
+    return json(res, { ids: ['b', 'a', 'c'] });
   });
   const result = await runCompare(chroma, core, dir);
   assert.equal(result.code, 1);
-  assert.match(result.stdout, /^1 queries, 0 identical\n$/);
+  assert.match(result.stdout, /^3 queries, 0 identical\n$/);
+  assert.equal(chromaK, 3);
   assert.equal(sawKey, true);
-  assert.doesNotMatch(`${result.stdout}${result.stderr}`, /synthetic-record|synthetic text|chroma-id|core-id/);
+  assert.doesNotMatch(`${result.stdout}${result.stderr}`, /synthetic text|synthetic-collection/);
 });
+
+async function readFileNames(directory) {
+  const { readdir } = await import('node:fs/promises');
+  return readdir(directory);
+}

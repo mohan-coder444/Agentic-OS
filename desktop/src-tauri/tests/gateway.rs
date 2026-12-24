@@ -2308,3 +2308,154 @@ async fn cookbook_is_gated_when_ownership_unknown_and_agent_is_not() {
     assert_eq!(count(&agent_hits), 1, "agent is not ownership-gated");
     server.shutdown().await;
 }
+
+// ---- real sign-in through the gateway on one shared store ----------------
+
+struct AcceptingVerifier;
+
+impl IdTokenVerifier for AcceptingVerifier {
+    fn verify<'a>(
+        &'a self,
+        _id_token: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<VerifiedToken, VerifyError>> + Send + 'a>> {
+        Box::pin(async move {
+            Ok(VerifiedToken {
+                uid: "google-uid-1".into(),
+                email: Some("owner@example.com".into()),
+                name: Some("Owner".into()),
+                picture: Some(String::new()),
+            })
+        })
+    }
+}
+
+/// The real auth and chat routers and the gateway, all on one `Arc<SessionStore>`.
+async fn shared_store_stack(sessions: Arc<SessionStore>) -> (Server, SocketAddr) {
+    let users = Arc::new(InMemoryUserStore::new());
+    let auth_addr = serve_on_loopback(auth_router(AuthState::new(
+        users as Arc<dyn UserStore>,
+        sessions.clone(),
+        Secret::new(JWT_SECRET),
+        Secret::new(SERVICE_KEY),
+        Arc::new(AcceptingVerifier),
+        "test-project".to_string(),
+    )))
+    .await;
+    let chat_addr = start_real_chat().await;
+    let (agent_addr, _g) = start_stub(200, vec![], b"g".to_vec()).await;
+    let (cook_addr, _c) = start_stub(200, vec![], b"c".to_vec()).await;
+    let gateway = Gateway::new();
+    gateway.configure(GatewayConfig {
+        jwt_secret: Secret::new(JWT_SECRET),
+        sessions,
+        service_key: Secret::new(SERVICE_KEY),
+        upstreams: Upstreams {
+            auth: uri_for(auth_addr),
+            chat: uri_for(chat_addr),
+            agent: uri_for(agent_addr),
+            cookbook: uri_for(cook_addr),
+        },
+        allowed_origins: vec!["http://localhost:5173".into()],
+    });
+    let server = serve_gateway(gateway, 0).await.expect("serve gateway");
+    let addr = SocketAddr::from(([127, 0, 0, 1], server.port()));
+    (server, addr)
+}
+
+fn session_cookie_from(resp: &Resp) -> String {
+    let set_cookie = resp.get("set-cookie").expect("a session cookie was set");
+    let pair = set_cookie.split(';').next().expect("cookie pair");
+    assert!(pair.starts_with("sessionId="), "{pair}");
+    pair.to_string()
+}
+
+#[tokio::test]
+async fn real_sign_in_is_accepted_by_the_gateway_on_the_shared_store_until_logout() {
+    let sessions = Arc::new(SessionStore::open(session_dir().join("sessions.json")));
+    let (server, addr) = shared_store_stack(sessions.clone()).await;
+
+    let resp = call(
+        addr,
+        "POST",
+        "/auth/google",
+        &[("content-type", "application/json")],
+        br#"{"idToken":"any"}"#,
+    )
+    .await;
+    assert_eq!(resp.status, 200, "{}", resp.text());
+    let ck = session_cookie_from(&resp);
+
+    let resp = call(
+        addr,
+        "GET",
+        "/chat/conversations",
+        &[("cookie", ck.as_str())],
+        b"",
+    )
+    .await;
+    assert_eq!(
+        resp.status,
+        200,
+        "the session auth wrote is live: {}",
+        resp.text()
+    );
+
+    let resp = call(
+        addr,
+        "POST",
+        "/auth/logout",
+        &[("cookie", ck.as_str())],
+        b"",
+    )
+    .await;
+    assert_eq!(resp.status, 200, "{}", resp.text());
+    let resp = call(
+        addr,
+        "GET",
+        "/chat/conversations",
+        &[("cookie", ck.as_str())],
+        b"",
+    )
+    .await;
+    assert_eq!(
+        resp.status, 401,
+        "logout revoked it for the gateway at once"
+    );
+    assert_eq!(resp.text(), BODY_401);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_unavailable_session_store_is_503_with_the_exact_body_and_etag() {
+    let (server, addr) = shared_store_stack(Arc::new(SessionStore::unavailable())).await;
+    let ck = cookie(&valid_token());
+    let resp = call(
+        addr,
+        "GET",
+        "/chat/conversations",
+        &[("cookie", ck.as_str())],
+        b"",
+    )
+    .await;
+    assert_eq!(resp.status, 503);
+    assert_eq!(resp.text(), BODY_503_SESSION);
+    assert_eq!(
+        resp.get("etag"),
+        Some(expected_etag(BODY_503_SESSION.as_bytes()).as_str())
+    );
+
+    // Sign-in on the same dead store: auth answers its own session-store 503
+    // through the gateway, and no cookie is set.
+    let resp = call(
+        addr,
+        "POST",
+        "/auth/google",
+        &[("content-type", "application/json")],
+        br#"{"idToken":"any"}"#,
+    )
+    .await;
+    assert_eq!(resp.status, 503, "{}", resp.text());
+    assert_eq!(resp.text(), BODY_503_SESSION);
+    assert!(!resp.has("set-cookie"));
+    server.shutdown().await;
+}

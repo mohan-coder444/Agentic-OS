@@ -43,12 +43,11 @@ use nexus_desktop::core::session_store::{
 };
 use nexus_desktop::core::standalone::{
     CookbookServe, CoreArgs, CoreCommand, CoreConfig, check_replay_database, cookbook_probe,
-    default_vectors_dir, gateway_upstreams, init_tls_material, load_core_config,
-    mongo_uri_from_env, parse_core_command, serve_core_with_cookbook, serve_vectors,
+    default_vectors_dir, init_tls_material, load_core_config, mongo_uri_from_env,
+    parse_core_command, serve_core_gateway, serve_core_with_cookbook, serve_vectors,
 };
 use nexus_desktop::core::vectors::VectorStore;
 use nexus_desktop::core::vectors::routes::{COLLECTION, router as vectors_router};
-use nexus_desktop::gateway::{DEFAULT_ORIGINS, Gateway, GatewayConfig, serve_gateway};
 
 /// Builds the Cookbook pair when the quartet was given. The hardware probe
 /// is chosen first, so a replay without its profile fails before anything
@@ -269,15 +268,15 @@ async fn main() -> ExitCode {
     let gateway_server = match args.gateway_port {
         None => None,
         Some(port) => {
-            let gateway = Gateway::new();
-            gateway.configure(GatewayConfig {
-                jwt_secret: config.jwt_secret.clone(),
-                sessions: sessions.clone(),
-                service_key: config.service_key.clone(),
-                upstreams: gateway_upstreams(&args),
-                allowed_origins: DEFAULT_ORIGINS.iter().map(|s| s.to_string()).collect(),
-            });
-            match serve_gateway(gateway, port).await {
+            match serve_core_gateway(
+                &args,
+                port,
+                config.jwt_secret.clone(),
+                config.service_key.clone(),
+                sessions.clone(),
+            )
+            .await
+            {
                 Ok(server) => Some(server),
                 Err(error) => {
                     eprintln!("nexus-core: {error}");

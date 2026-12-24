@@ -148,6 +148,34 @@ fn compose_timeout_is_five_minutes_by_default() {
 }
 
 #[tokio::test]
+async fn the_session_store_opens_lazily_in_the_fixture_profile() {
+    let profile = temp_dir("lazy-sessions");
+    let configs =
+        DesktopConfigs::with_ttl(Duration::from_secs(5)).cookbook_local_app_data(&profile);
+    let file = profile
+        .join("Nexus AI")
+        .join("Sessions")
+        .join("sessions.json");
+    assert!(!file.exists(), "nothing is opened before first use");
+    let sessions = configs.sessions();
+    sessions.set_ex("session:s", "v", 60).await.expect("write");
+    assert!(file.is_file(), "the store lives under the fixture profile");
+    assert!(
+        Arc::ptr_eq(&sessions, &configs.sessions()),
+        "one store per DesktopConfigs"
+    );
+}
+
+#[tokio::test]
+async fn without_a_profile_folder_the_session_store_is_unavailable() {
+    use nexus_desktop::core::session_store::StoreError;
+    let store = nexus_desktop::services::sessions_in(None);
+    assert_eq!(store.get("session:s").await, Err(StoreError));
+    assert_eq!(store.set_ex("session:s", "v", 60).await, Err(StoreError));
+    let empty = nexus_desktop::services::sessions_in(Some(std::ffi::OsStr::new("")));
+    assert_eq!(empty.del("session:s").await, Err(StoreError));
+}
+#[tokio::test]
 async fn no_folder_never_spawns() {
     let f = fake("none", "ok", LONG);
     let gateway = Gateway::new();

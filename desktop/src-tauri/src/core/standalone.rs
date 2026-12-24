@@ -667,6 +667,30 @@ impl CoreServers {
     }
 }
 
+/// Serves the gateway on `port` inside this process, forwarding to this
+/// process's own auth and chat listeners and reading sessions from the same
+/// `sessions` store the auth router writes. `nexus-core --gateway-port`
+/// calls this after the core listeners are up.
+pub async fn serve_core_gateway(
+    args: &CoreArgs,
+    port: u16,
+    jwt_secret: Secret,
+    service_key: Secret,
+    sessions: Arc<super::session_store::SessionStore>,
+) -> Result<Server, crate::server::Error> {
+    let gateway = crate::gateway::Gateway::new();
+    gateway.configure(crate::gateway::GatewayConfig {
+        jwt_secret,
+        sessions,
+        service_key,
+        upstreams: gateway_upstreams(args),
+        allowed_origins: crate::gateway::DEFAULT_ORIGINS
+            .iter()
+            .map(|origin| origin.to_string())
+            .collect(),
+    });
+    crate::gateway::serve_gateway(gateway, port).await
+}
 /// Serves the keyed vector routes on both loopbacks of `port`. The caller
 /// shuts the returned server down with the others.
 pub async fn serve_vectors(router: Router, port: u16) -> Result<Server, crate::server::Error> {

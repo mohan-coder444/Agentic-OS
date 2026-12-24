@@ -83,11 +83,28 @@ const FILE_VERSION: u32 = 1;
 /// * Writes are atomic: a temp file `sessions.json.tmp` in the same
 ///   directory is written and fsynced, then renamed over the file. Every
 ///   `set_ex` and `del` writes. A file that is not valid JSON of this shape
-///   is renamed to `sessions.json.corrupt-<unix seconds>` at open and the
-///   store starts empty. A missing file is an empty store.
+///   (or has another `version`) is renamed to
+///   `sessions.json.corrupt-<unix seconds>` at open and the store starts
+///   empty. A missing file is an empty store. A file that cannot be read at
+///   all, or cannot be renamed aside, closes the store: every operation
+///   returns `StoreError` until it is reopened, and the file is not touched.
+/// * A `del` whose write fails still revokes the record in memory, and keeps
+///   returning `StoreError` (even for an absent key) until a write succeeds.
 pub struct SessionStore {
     path: PathBuf,
-    entries: Mutex<BTreeMap<String, Entry>>,
+    /// Set at construction and never cleared: the file could not be read or
+    /// set aside (or there is no file at all), so every operation fails
+    /// until a new store is opened. Nothing is ever written in this state.
+    closed: bool,
+    state: Mutex<State>,
+}
+
+struct State {
+    entries: BTreeMap<String, Entry>,
+    /// A change (a `del`, an expiry removal) is in memory but not yet in the
+    /// file. The file may still hold a revoked session, so `del` keeps
+    /// failing until a write succeeds.
+    pending: bool,
 }
 
 fn now_seconds() -> u64 {
@@ -104,37 +121,68 @@ impl fmt::Debug for SessionStore {
 }
 
 impl SessionStore {
-    /// Opens the store at `path`: loads the file (setting a corrupt one
-    /// aside), then drops expired entries. Never fails; a store that cannot
-    /// be written reports it from `set_ex` and `del`.
+    /// Opens the store at `path`: loads the file, then drops expired
+    /// entries. A missing file is an empty store. A file that is not valid
+    /// JSON of the documented shape (or has another `version`) is renamed
+    /// aside and the store starts empty. A file that cannot be read, or a
+    /// set-aside that fails, leaves the store closed: every operation
+    /// returns `StoreError` until it is reopened, and the unseen file is
+    /// never overwritten. Never panics; logs fixed labels only.
     pub fn open(path: impl Into<PathBuf>) -> SessionStore {
         let path = path.into();
-        let entries = load(&path);
+        let (entries, closed) = match load(&path) {
+            Ok(entries) => (entries, false),
+            Err(()) => (BTreeMap::new(), true),
+        };
         let store = SessionStore {
             path,
-            entries: Mutex::new(entries),
+            closed,
+            state: Mutex::new(State {
+                entries,
+                pending: false,
+            }),
         };
         store.prune_expired();
         store
     }
 
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Entry>> {
-        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    /// A store with no file behind it (no profile folder to put one in):
+    /// every operation returns `StoreError`.
+    pub fn unavailable() -> SessionStore {
+        SessionStore {
+            path: PathBuf::new(),
+            closed: true,
+            state: Mutex::new(State {
+                entries: BTreeMap::new(),
+                pending: false,
+            }),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Writes the whole map; the pending flag follows the outcome.
+    fn persist(&self, state: &mut State) -> Result<(), StoreError> {
+        let result = write(&self.path, &state.entries);
+        state.pending = result.is_err();
+        result
     }
 
     /// The live value for `key`. An expired entry is a miss and is removed.
     pub async fn get(&self, key: &str) -> Result<Option<String>, StoreError> {
-        let mut entries = self.lock();
-        match entries.get(key) {
+        if self.closed {
+            return Err(StoreError);
+        }
+        let mut state = self.lock();
+        match state.entries.get(key) {
             None => Ok(None),
             Some(entry) if entry.expires_at > now_seconds() => Ok(Some(entry.value.clone())),
             Some(_) => {
-                let previous = entries.remove(key);
-                if write(&self.path, &entries).is_err() {
-                    if let Some(previous) = previous {
-                        entries.insert(key.to_owned(), previous);
-                    }
-                }
+                state.entries.remove(key);
+                // Already invisible; a failed write stays pending.
+                let _ = self.persist(&mut state);
                 Ok(None)
             }
         }
@@ -143,41 +191,56 @@ impl SessionStore {
     /// Stores `value` under `key` for `seconds`, replacing any record. The
     /// record is kept only if the file write succeeds.
     pub async fn set_ex(&self, key: &str, value: &str, seconds: u64) -> Result<(), StoreError> {
-        let mut entries = self.lock();
-        let previous = entries.insert(
+        if self.closed {
+            return Err(StoreError);
+        }
+        let mut state = self.lock();
+        let was_pending = state.pending;
+        let previous = state.entries.insert(
             key.to_owned(),
             Entry {
                 value: value.to_owned(),
                 expires_at: now_seconds().saturating_add(seconds),
             },
         );
-        if let Err(error) = write(&self.path, &entries) {
+        if let Err(error) = self.persist(&mut state) {
             match previous {
-                Some(previous) => entries.insert(key.to_owned(), previous),
-                None => entries.remove(key),
+                Some(previous) => state.entries.insert(key.to_owned(), previous),
+                None => state.entries.remove(key),
             };
+            state.pending = was_pending;
             return Err(error);
         }
         Ok(())
     }
 
-    /// Removes `key`; an absent key is not an error. If the file write fails
-    /// the record is still gone from memory, and the error is returned.
+    /// Removes `key`; an absent key is not an error unless an earlier
+    /// removal is still waiting to reach the file, in which case this
+    /// retries the write and reports its outcome. If a write fails the
+    /// record is still gone from memory (revoked at once) and the error is
+    /// returned.
     pub async fn del(&self, key: &str) -> Result<(), StoreError> {
-        let mut entries = self.lock();
-        if entries.remove(key).is_none() {
+        if self.closed {
+            return Err(StoreError);
+        }
+        let mut state = self.lock();
+        let removed = state.entries.remove(key).is_some();
+        if !removed && !state.pending {
             return Ok(());
         }
-        write(&self.path, &entries)
+        self.persist(&mut state)
     }
 
     /// Drops every expired entry and rewrites the file when any went.
     pub fn prune_expired(&self) {
-        let mut entries = self.lock();
+        if self.closed {
+            return;
+        }
+        let mut state = self.lock();
         let now = now_seconds();
-        let before = entries.len();
-        entries.retain(|_, entry| entry.expires_at > now);
-        if entries.len() != before && write(&self.path, &entries).is_err() {
+        let before = state.entries.len();
+        state.entries.retain(|_, entry| entry.expires_at > now);
+        if (state.entries.len() != before || state.pending) && self.persist(&mut state).is_err() {
             eprintln!("nexus-core: session store prune write failed");
         }
     }
@@ -199,26 +262,37 @@ pub async fn prune_loop(store: Arc<SessionStore>, period: Duration) {
     }
 }
 
-fn load(path: &Path) -> BTreeMap<String, Entry> {
+/// `Err(())` means the file exists but could not be read, or could not be
+/// set aside: the store must close rather than start empty over unseen data.
+fn load(path: &Path) -> Result<BTreeMap<String, Entry>, ()> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
-        Err(_) => return set_aside(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BTreeMap::new());
+        }
+        Err(_) => {
+            eprintln!("nexus-core: session file unreadable, session store unavailable");
+            return Err(());
+        }
     };
     match serde_json::from_slice::<FileShape>(&bytes) {
-        Ok(shape) if shape.version == FILE_VERSION => shape.entries,
+        Ok(shape) if shape.version == FILE_VERSION => Ok(shape.entries),
         _ => set_aside(path),
     }
 }
 
-fn set_aside(path: &Path) -> BTreeMap<String, Entry> {
+fn set_aside(path: &Path) -> Result<BTreeMap<String, Entry>, ()> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".corrupt-{}", now_seconds()));
-    let _ = fs::rename(path, path.with_file_name(name));
-    eprintln!("nexus-core: session file unreadable, started empty");
-    BTreeMap::new()
+    if fs::rename(path, path.with_file_name(name)).is_err() {
+        eprintln!(
+            "nexus-core: session file invalid and could not be set aside, session store unavailable"
+        );
+        return Err(());
+    }
+    eprintln!("nexus-core: session file invalid, set aside, started empty");
+    Ok(BTreeMap::new())
 }
-
 fn write(path: &Path, entries: &BTreeMap<String, Entry>) -> Result<(), StoreError> {
     let body = serde_json::to_vec(&FileShape {
         version: FILE_VERSION,
@@ -455,20 +529,122 @@ pub(crate) mod tests {
         assert_eq!(file_json(&dir.file())["entries"]["session:a"]["value"], "v");
     }
 
+    /// Makes every write fail: a directory sits where the temp file goes.
+    fn block_writes(dir: &TestDir) -> PathBuf {
+        let blocker = dir.path().join("sessions.json.tmp");
+        fs::create_dir_all(&blocker).unwrap();
+        blocker
+    }
+
     #[tokio::test]
     async fn failed_write_is_a_store_error_and_keeps_memory_honest() {
-        let dir = TestDir::new("unwritable");
-        fs::create_dir_all(dir.path()).unwrap();
-        // The parent of the session file is a regular file: no write can work.
-        let blocker = dir.path().join("blocker");
-        fs::write(&blocker, b"x").unwrap();
-        let store = SessionStore::open(blocker.join("sessions.json"));
+        let (dir, store) = temp_store("unwritable");
+        block_writes(&dir);
         assert_eq!(store.set_ex("session:a", "v", 60).await, Err(StoreError));
         assert_eq!(
             store.get("session:a").await,
             Ok(None),
             "failed set left no record"
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_del_revokes_in_memory_and_keeps_failing_until_persisted() {
+        let (dir, store) = temp_store("del-retry");
+        store.set_ex("session:a", "v", 60).await.expect("set");
+        let blocker = block_writes(&dir);
+
+        assert_eq!(store.del("session:a").await, Err(StoreError));
+        assert_eq!(
+            store.get("session:a").await,
+            Ok(None),
+            "revoked at once in memory"
+        );
+        assert_eq!(
+            store.del("session:a").await,
+            Err(StoreError),
+            "a retry must not report success while the stale file survives"
+        );
+        assert_eq!(
+            file_json(&dir.file())["entries"]["session:a"]["value"],
+            "v",
+            "the stale record is still on disk"
+        );
+
+        fs::remove_dir_all(&blocker).unwrap();
+        assert_eq!(store.del("session:a").await, Ok(()), "retry persists");
+        let reopened = SessionStore::open(dir.file());
+        assert_eq!(reopened.get("session:a").await, Ok(None), "gone for good");
+        assert_eq!(store.del("session:a").await, Ok(()), "now truly a no-op");
+    }
+
+    #[tokio::test]
+    async fn a_failed_del_is_persisted_by_the_next_successful_write() {
+        let (dir, store) = temp_store("del-next-write");
+        store.set_ex("session:a", "v", 60).await.expect("set");
+        let blocker = block_writes(&dir);
+        assert_eq!(store.del("session:a").await, Err(StoreError));
+        fs::remove_dir_all(&blocker).unwrap();
+        store.set_ex("session:b", "w", 60).await.expect("set b");
+        let reopened = SessionStore::open(dir.file());
+        assert_eq!(reopened.get("session:a").await, Ok(None));
+        assert_eq!(reopened.get("session:b").await, Ok(Some("w".into())));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_file_fails_closed_and_is_never_overwritten() {
+        let dir = TestDir::new("unreadable");
+        // A directory where the file belongs: not NotFound, not parseable.
+        fs::create_dir_all(dir.file()).unwrap();
+        let store = SessionStore::open(dir.file());
+        assert_eq!(store.get("session:a").await, Err(StoreError));
+        assert_eq!(store.set_ex("session:a", "v", 60).await, Err(StoreError));
+        assert_eq!(store.del("session:a").await, Err(StoreError));
+        store.prune_expired();
+        assert!(dir.file().is_dir(), "nothing replaced the unseen data");
+        let aside = fs::read_dir(dir.path())
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".corrupt-")
+            })
+            .count();
+        assert_eq!(aside, 0, "an I/O error is not quarantined");
+        fs::remove_dir_all(dir.file()).unwrap();
+        let reopened = SessionStore::open(dir.file());
+        assert_eq!(reopened.get("session:a").await, Ok(None), "usable again");
+    }
+
+    #[tokio::test]
+    async fn a_failed_quarantine_fails_closed_and_keeps_the_file() {
+        let dir = TestDir::new("quarantine-fails");
+        fs::create_dir_all(dir.path()).unwrap();
+        fs::write(dir.file(), b"{ not json").unwrap();
+        // Occupy every set-aside name the open can pick with a directory.
+        let now = now_seconds();
+        for stamp in now.saturating_sub(1)..now + 30 {
+            fs::create_dir_all(dir.path().join(format!("sessions.json.corrupt-{stamp}"))).unwrap();
+        }
+        let store = SessionStore::open(dir.file());
+        assert_eq!(store.set_ex("session:a", "v", 60).await, Err(StoreError));
+        assert_eq!(store.get("session:a").await, Err(StoreError));
+        assert_eq!(
+            fs::read(dir.file()).unwrap(),
+            b"{ not json",
+            "the unseen data is untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unavailable_store_refuses_everything() {
+        let store = SessionStore::unavailable();
+        assert_eq!(store.get("session:a").await, Err(StoreError));
+        assert_eq!(store.set_ex("session:a", "v", 60).await, Err(StoreError));
+        assert_eq!(store.del("session:a").await, Err(StoreError));
+        store.prune_expired();
     }
 
     #[test]

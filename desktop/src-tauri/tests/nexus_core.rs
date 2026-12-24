@@ -26,10 +26,11 @@ use nexus_desktop::core::cookbook::tls::{
 use nexus_desktop::core::cookbook::{CookbookDeps, build_cookbook_context, cookbook_router};
 use nexus_desktop::core::firebase::{GoogleVerifier, IdTokenVerifier, UnavailableCertSource};
 use nexus_desktop::core::session_store::SessionStore;
+use nexus_desktop::core::sessions::issue_session_token;
 use nexus_desktop::core::standalone::{
     CookbookServe, CoreCommand, check_replay_database, cookbook_probe, default_vectors_dir,
     load_core_config, mongo_uri_from_env, parse_core_args, parse_core_command, resolve_project_id,
-    serve_core, serve_core_with_cookbook, serve_vectors,
+    serve_core, serve_core_gateway, serve_core_with_cookbook, serve_vectors,
 };
 use nexus_desktop::core::vectors::VectorStore;
 use nexus_desktop::core::vectors::routes::{COLLECTION, router as vectors_router};
@@ -364,6 +365,133 @@ fn the_gateway_port_must_differ_from_every_other_port() {
     }
 }
 
+fn free_port() -> u16 {
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    probe.local_addr().unwrap().port()
+}
+
+/// The production serving path behind `--gateway-port`, with fixtures in
+/// place of Atlas and Google: the real auth and chat routers over an
+/// in-memory user store, one `Arc<SessionStore>` seeded by writing the
+/// documented file before open (as the replay starter does), and the same
+/// `serve_core_gateway` the binary calls. Loopback only.
+#[tokio::test]
+async fn nexus_core_gateway_flag_serves_8005_shape() {
+    let root = temp_root("gateway-flag");
+    let sessions_file = root.join("sessions.json");
+    let expires = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    std::fs::write(
+        &sessions_file,
+        serde_json::json!({
+            "version": 1,
+            "entries": {
+                "session:seeded-sid": {
+                    "value": r#"{"userId":"user-1","createdAt":"2026-01-01T00:00:00.000Z"}"#,
+                    "expires_at": expires,
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (auth_port, chat_port, gateway_port) = (free_port(), free_port(), free_port());
+    let mut flags = args_of(&[
+        "--port-auth",
+        &auth_port.to_string(),
+        "--port-chat",
+        &chat_port.to_string(),
+        "--root-env",
+        "root.env",
+        "--gateway-env",
+        "gateway.env",
+        "--sessions-file",
+    ]);
+    flags.push(sessions_file.to_string_lossy().into_owned());
+    flags.extend(args_of(&["--gateway-port", &gateway_port.to_string()]));
+    let args = parse_core_args(&flags).expect("flags parse");
+    assert_eq!(args.gateway_port, Some(gateway_port));
+    assert_eq!(args.sessions_file.as_deref(), Some(sessions_file.as_path()));
+
+    let sessions = Arc::new(SessionStore::open(
+        args.sessions_file.clone().expect("sessions file"),
+    ));
+    let (auth, chat) = fake_routers_over(sessions.clone());
+    let servers = serve_core(auth, chat, auth_port, chat_port)
+        .await
+        .expect("core listeners");
+    let jwt = Secret::new("test-jwt-secret");
+    let gateway = serve_core_gateway(
+        &args,
+        gateway_port,
+        jwt.clone(),
+        Secret::new(SERVICE_KEY),
+        sessions.clone(),
+    )
+    .await
+    .expect("gateway serves in-process");
+    assert_eq!(gateway.port(), gateway_port);
+
+    // Public probes reach the real auth and chat services through it.
+    let (status, body) = get("127.0.0.1", gateway_port, "/auth/api", &[]).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("Hello from Auth"), "{body}");
+    let (status, body) = get("127.0.0.1", gateway_port, "/chat/api", &[]).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("Hello from Chat"), "{body}");
+
+    // A seeded session is honoured; the same cookie is refused once the
+    // record is deleted, and a stranger's cookie never was.
+    let token = issue_session_token("user-1", "", "", "", "seeded-sid", &jwt);
+    let cookie = format!("sessionId={token}");
+    let (status, body) = get(
+        "127.0.0.1",
+        gateway_port,
+        "/chat/conversations",
+        &[("cookie", cookie.as_str())],
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, _) = get("127.0.0.1", gateway_port, "/chat/conversations", &[]).await;
+    assert_eq!(status, 401);
+    sessions
+        .del("session:seeded-sid")
+        .await
+        .expect("record removed");
+    let (status, _) = get(
+        "127.0.0.1",
+        gateway_port,
+        "/chat/conversations",
+        &[("cookie", cookie.as_str())],
+    )
+    .await;
+    assert_eq!(status, 401, "logout takes effect on the shared store");
+
+    gateway.shutdown().await;
+    servers.shutdown().await;
+    // Both ports are free again.
+    TcpListener::bind(("127.0.0.1", gateway_port)).expect("gateway port released");
+}
+
+#[test]
+fn the_gateway_port_must_differ_from_the_cookbook_ports() {
+    for (value, other) in [
+        ("18104", "--port-cookbook"),
+        ("18106", "--port-cookbook-tls"),
+    ] {
+        let mut args = valid_args();
+        args.extend(cookbook_flags());
+        args.extend(args_of(&["--gateway-port", value]));
+        let error = parse_core_args(&args).expect_err("a shared port must fail");
+        assert!(error.contains("--gateway-port"), "{error}");
+        assert!(error.contains(other), "{error} must name {other}");
+        assert!(!error.contains(value), "{error} must not echo the port");
+    }
+}
 // ---- config loader ---------------------------------------------------------------
 
 #[test]
@@ -673,15 +801,19 @@ async fn the_unavailable_cert_source_rejects_without_any_network_use() {
 // ---- both listeners ------------------------------------------------------------------------
 
 fn fake_routers() -> (axum::Router, axum::Router) {
+    fake_routers_over(Arc::new(SessionStore::open(
+        temp_root("fake-routers-sessions").join("sessions.json"),
+    )))
+}
+
+fn fake_routers_over(sessions: Arc<SessionStore>) -> (axum::Router, axum::Router) {
     let verifier: Arc<dyn IdTokenVerifier> = Arc::new(GoogleVerifier::new(
         PROJECT_ID,
         Arc::new(UnavailableCertSource),
     ));
     let auth_state = AuthState::new(
         Arc::new(InMemoryUserStore::new()),
-        Arc::new(SessionStore::open(
-            temp_root("fake-routers-sessions").join("sessions.json"),
-        )),
+        sessions,
         Secret::new("test-jwt-secret"),
         Secret::new(SERVICE_KEY),
         verifier,

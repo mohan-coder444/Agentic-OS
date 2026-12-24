@@ -10,7 +10,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -855,20 +855,24 @@ pub struct DesktopConfigs {
     /// always `None` in production.
     publish_hook: Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
     cookbook_local_app_data: Option<PathBuf>,
-    /// The one session store the core's auth and the gateway share.
-    sessions: Arc<SessionStore>,
+    /// The one session store the core's auth and the gateway share. Opened
+    /// on first use, so a fixture override set by the builder is in place
+    /// before any file is touched and the real profile is never opened first.
+    sessions_cell: OnceLock<Arc<SessionStore>>,
 }
 
-/// The session file under `local_app_data`; without a profile folder at
-/// all, a private spot under the temporary directory.
-fn sessions_in(local_app_data: Option<&OsStr>) -> Arc<SessionStore> {
-    let file = default_sessions_file(local_app_data).unwrap_or_else(|| {
-        std::env::temp_dir()
-            .join("Nexus AI")
-            .join("Sessions")
-            .join("sessions.json")
-    });
-    Arc::new(SessionStore::open(file))
+/// The session file under `local_app_data`. Without a profile folder there
+/// is nowhere to keep sessions, so the store is unavailable (every sign-in
+/// answers the session-store 503) rather than falling back to a shared
+/// temporary folder.
+pub fn sessions_in(local_app_data: Option<&OsStr>) -> Arc<SessionStore> {
+    match default_sessions_file(local_app_data) {
+        Some(file) => Arc::new(SessionStore::open(file)),
+        None => {
+            eprintln!("nexus-core: LOCALAPPDATA is not set, session store unavailable");
+            Arc::new(SessionStore::unavailable())
+        }
+    }
 }
 
 impl DesktopConfigs {
@@ -876,9 +880,16 @@ impl DesktopConfigs {
         Self::with_ttl(HEALTH_TTL)
     }
 
-    /// The shared session store, for the owner that prunes it.
+    /// The shared session store, for the owner that prunes it. Opened on
+    /// the first call, from the fixture profile when one was set with
+    /// `cookbook_local_app_data`, else from `LOCALAPPDATA`.
     pub fn sessions(&self) -> Arc<SessionStore> {
-        self.sessions.clone()
+        self.sessions_cell
+            .get_or_init(|| match self.cookbook_local_app_data.as_deref() {
+                Some(path) => sessions_in(Some(path.as_os_str())),
+                None => sessions_in(std::env::var_os("LOCALAPPDATA").as_deref()),
+            })
+            .clone()
     }
 
     pub fn with_ttl(ttl: Duration) -> Self {
@@ -893,16 +904,15 @@ impl DesktopConfigs {
             }),
             publish_hook: Mutex::new(None),
             cookbook_local_app_data: None,
-            sessions: sessions_in(std::env::var_os("LOCALAPPDATA").as_deref()),
+            sessions_cell: OnceLock::new(),
         }
     }
 
     /// Uses a fixture-local profile directory (Cookbook state and the
-    /// session file) instead of the real profile.
+    /// session file) instead of the real profile. Call it before anything
+    /// asks for `sessions()`; the store is opened on first use.
     pub fn cookbook_local_app_data(mut self, path: impl Into<PathBuf>) -> Self {
-        let path = path.into();
-        self.sessions = sessions_in(Some(path.as_os_str()));
-        self.cookbook_local_app_data = Some(path);
+        self.cookbook_local_app_data = Some(path.into());
         self
     }
 
@@ -1135,14 +1145,14 @@ impl DesktopConfigs {
         }
         // File I/O with no lock held; a selection commit meanwhile is
         // caught by the generation recheck inside publish/fail_publish.
-        let gateway_config = load_gateway_config(folder, self.sessions.clone());
+        let gateway_config = load_gateway_config(folder, self.sessions());
         let core_config = match self.cookbook_local_app_data.as_deref() {
             Some(local_app_data) => crate::core::config::load_with_local_app_data(
                 folder,
                 local_app_data,
-                self.sessions.clone(),
+                self.sessions(),
             ),
-            None => crate::core::config::load(folder, self.sessions.clone()),
+            None => crate::core::config::load(folder, self.sessions()),
         };
         match (gateway_config, core_config) {
             (Ok(gateway_config), Ok(core_config)) => {

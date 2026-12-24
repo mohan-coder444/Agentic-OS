@@ -1637,3 +1637,138 @@ async fn mongo_user_store_is_a_user_store() {
         Err(_) => panic!("mongo store hung against an unreachable database"),
     }
 }
+
+// ---- StoreError through the router (RC3 behaviour kept) --------------------
+
+const BODY_503_SESSION: &str =
+    r#"{"message":"Session store unavailable","code":"SERVICE_UNAVAILABLE","retryable":true}"#;
+
+// A store with no file behind it: every operation is a `StoreError`.
+fn unavailable_stub_sessions() -> StubSessions {
+    let dir = new_sessions_dir();
+    let file = dir.join("sessions.json");
+    let store = Arc::new(SessionStore::unavailable());
+    StubSessions { store, file, dir }
+}
+
+// Every write fails: a directory sits where the temp file goes.
+fn block_writes(stub: &StubSessions) -> PathBuf {
+    let blocker = stub.dir.join("sessions.json.tmp");
+    std::fs::create_dir_all(&blocker).unwrap();
+    blocker
+}
+
+async fn good_harness_over(stub: StubSessions) -> Harness {
+    let verifier: Arc<dyn IdTokenVerifier> = Arc::new(GoogleVerifier::new(
+        PROJECT_ID,
+        Arc::new(FakeCerts::good(Arc::new(AtomicUsize::new(0)))),
+    ));
+    harness_with(verifier, stub).await
+}
+
+fn logout_headers(token: &str) -> Vec<(String, String)> {
+    vec![
+        ("x-nexus-service-key".into(), SERVICE_KEY.into()),
+        ("cookie".into(), format!("sessionId={token}")),
+    ]
+}
+
+#[tokio::test]
+async fn google_login_on_an_unavailable_store_is_503_with_no_cookie() {
+    let h = good_harness_over(unavailable_stub_sessions()).await;
+    let mut app = h.app.clone();
+    let body = serde_json::to_vec(&json!({"idToken": google_token()})).unwrap();
+    let (status, hdrs, text) = send(&mut app, Method::POST, "/google", &json_headers(), body).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+    assert_eq!(text, BODY_503_SESSION);
+    assert!(hdrs.get(header::SET_COOKIE).is_none());
+}
+
+#[tokio::test]
+async fn logout_on_an_unavailable_store_still_answers_200_and_clears_the_cookie() {
+    let h = good_harness_over(unavailable_stub_sessions()).await;
+    let mut app = h.app.clone();
+    let live = session_token("user-42", "some-sid", 3600);
+    let (status, hdrs, body) = send(
+        &mut app,
+        Method::POST,
+        "/logout",
+        &logout_headers(&live),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, LOGGED_OUT);
+    assert_eq!(
+        hdrs.get(header::SET_COOKIE).unwrap().to_str().unwrap(),
+        CLEAR_COOKIE
+    );
+}
+
+#[tokio::test]
+async fn a_failed_removal_is_a_store_error_but_logout_still_clears_the_cookie() {
+    let stub = start_stub_sessions();
+    let store = stub.store.clone();
+    stub.seed("session:victim", "{}").await;
+    let blocker = block_writes(&stub);
+    let secret = Secret::new(JWT_SECRET);
+    let live = session_token("user-42", "victim", 3600);
+
+    assert!(sessions::remove(&store, "victim").await.is_err());
+    assert!(
+        sessions::remove(&store, "victim").await.is_err(),
+        "a retry is not success while the file still holds the record"
+    );
+    assert!(
+        sessions::end_session(&store, Some(&live), &secret)
+            .await
+            .is_err(),
+        "end_session propagates the StoreError"
+    );
+
+    let h = good_harness_over(StubSessions {
+        store: store.clone(),
+        file: stub.file.clone(),
+        dir: new_sessions_dir(),
+    })
+    .await;
+    let mut app = h.app.clone();
+    let (status, hdrs, body) = send(
+        &mut app,
+        Method::POST,
+        "/logout",
+        &logout_headers(&live),
+        vec![],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "RC3 catches the failure and carries on"
+    );
+    assert_eq!(body, LOGGED_OUT);
+    assert_eq!(
+        hdrs.get(header::SET_COOKIE).unwrap().to_str().unwrap(),
+        CLEAR_COOKIE
+    );
+
+    std::fs::remove_dir_all(&blocker).unwrap();
+    sessions::remove(&store, "victim")
+        .await
+        .expect("persists now");
+    assert!(!stub.has("session:victim"), "gone from the file as well");
+}
+
+#[tokio::test]
+async fn create_and_end_session_on_an_unavailable_store_are_store_errors() {
+    let stub = unavailable_stub_sessions();
+    let secret = Secret::new(JWT_SECRET);
+    assert!(sessions::create(&stub.store, "user-42").await.is_err());
+    assert!(sessions::remove(&stub.store, "sid").await.is_err());
+    let live = session_token("user-42", "sid", 3600);
+    assert!(
+        sessions::end_session(&stub.store, Some(&live), &secret)
+            .await
+            .is_err()
+    );
+}

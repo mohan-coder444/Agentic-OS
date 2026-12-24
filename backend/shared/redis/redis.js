@@ -3,7 +3,7 @@ import { Redis } from "ioredis";
 // Session store used for the Redis-backed auth session (Hour 2, Part C).
 // If REDIS_URL is set we use a real Redis instance; otherwise we fall back to
 // an in-memory Map so the app still runs locally without Docker. The in-memory
-// store is per-process and lost on restart — fine for dev, not for production.
+// store is per-process and lost on restart.
 //
 // Lazy init() so we read REDIS_URL AFTER dotenv has loaded (ESM import hoisting
 // would otherwise evaluate it before the auth service's dotenv.config() call).
@@ -21,7 +21,7 @@ function init() {
   if (!url) {
     useMemory = true;
     console.warn(
-      "[session] REDIS_URL not set — using in-memory store (dev only; not shared across restarts)"
+      "[session] REDIS_URL not set — using in-process store (desktop mode)"
     );
     return;
   }

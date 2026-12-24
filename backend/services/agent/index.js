@@ -10,6 +10,10 @@ import { fileURLToPath } from "url";
 dotenv.config({ path: fileURLToPath(new URL(".env", import.meta.url)) });
 
 const port = process.env.PORT || 8003;
+const hosts = (process.env.HOST?.trim() || "127.0.0.1,::1")
+  .split(",")
+  .map((host) => host.trim())
+  .filter(Boolean);
 
 const app = express();
 app.use(requireServiceKey());
@@ -27,6 +31,27 @@ app.use("/", agentRoutes);
 // it sees everything the routes and the body parser threw.
 app.use(errorHandler);
 
-app.listen(port, () => {
+async function listenOnHosts() {
+  const servers = hosts.map((host) => {
+    const server = app.listen(port, host);
+    return { server, ready: new Promise((resolve, reject) => {
+      server.once("listening", resolve);
+      server.once("error", reject);
+    }) };
+  });
+  const results = await Promise.allSettled(servers.map(({ ready }) => ready));
+  const failure = results.find((result) => result.status === "rejected");
+  if (failure) {
+    await Promise.all(servers.map(({ server }) => new Promise((resolve) => {
+      if (!server.listening) return resolve();
+      server.close(() => resolve());
+    })));
+    throw failure.reason;
+  }
   console.log(`agent started at ${port}`);
+}
+
+listenOnHosts().catch(() => {
+  console.error("agent failed to listen on configured hosts");
+  process.exitCode = 1;
 });

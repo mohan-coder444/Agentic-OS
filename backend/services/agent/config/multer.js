@@ -4,7 +4,9 @@ import fs from "fs";
 import { fileURLToPath } from "url";
 
 const configDir = path.dirname(fileURLToPath(import.meta.url));
-const uploadDir = path.join(configDir, "temp");
+const uploadDir = process.env.AGENT_UPLOAD_DIR
+  ? path.resolve(process.env.AGENT_UPLOAD_DIR)
+  : path.join(configDir, "temp");
 
 if (!fs.existsSync(uploadDir)) {
   fs.mkdirSync(uploadDir, { recursive: true });

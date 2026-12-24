@@ -3,12 +3,15 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import {
+  apiErrorText,
   createLatestGuard,
   deleteDownloadBody,
   downloadedPath,
   downloadJobPath,
   downloadRowState,
+  errorText,
   hfTokenNotice,
+  isActiveModel,
   modelLabel,
   removeModelBody,
   servePath,
@@ -140,6 +143,7 @@ function cookbookHarness() {
     previewGuard: createLatestGuard(),
     configGuard: createLatestGuard(),
     servePath,
+    apiError: apiErrorText,
     api: {
       get: (url) => new Promise((resolve, reject) => calls.push({ method: "get", url, resolve, reject })),
       post: (url, body) => new Promise((resolve, reject) => calls.push({ method: "post", url, body, resolve, reject })),
@@ -299,4 +303,166 @@ test("hf_token_notice_is_desktop_specific_and_web_is_unchanged", () => {
   );
   const tab = readFileSync(new URL("../src/components/DownloadsTab.jsx", import.meta.url), "utf8");
   assert.match(tab, /hfTokenNotice\(isDesktop\(\)\)/);
+});
+
+
+test("error_text_normalizes_every_detail_shape_to_a_string", () => {
+  assert.equal(errorText("plain failure"), "plain failure");
+  assert.equal(errorText({ message: "Model name is ambiguous", candidates: ["qwen3:8b", "qwen3:14b"] }), "Model name is ambiguous (candidates: qwen3:8b, qwen3:14b)");
+  assert.equal(errorText({ message: "Gone" }), "Gone");
+  assert.equal(
+    errorText([{ loc: ["body", "port"], msg: "value is not a valid integer", type: "type_error" }, { msg: "field required" }]),
+    "port: value is not a valid integer; field required"
+  );
+  assert.equal(errorText(["a", "b"]), "a; b");
+  assert.equal(errorText(503), "503");
+  for (const empty of [undefined, null, "", "   ", {}, [], { unrelated: 1 }]) {
+    assert.equal(errorText(empty, "fallback"), "fallback");
+  }
+  const cyclic = {};
+  cyclic.message = cyclic;
+  assert.equal(typeof errorText(cyclic, "fallback"), "string");
+  assert.equal(apiErrorText({ response: { data: { detail: { message: "m", candidates: ["a:1"] } } }, message: "Request failed with status code 409" }), "m (candidates: a:1)");
+  assert.equal(apiErrorText({ response: { data: { detail: [{ msg: "bad" }] } }, message: "x" }), "bad");
+  assert.equal(apiErrorText({ response: { data: {} }, message: "Network Error" }), "Network Error");
+  assert.equal(apiErrorText({}, "Cookbook service unreachable"), "Cookbook service unreachable");
+  assert.equal(apiErrorText(undefined), "Request failed");
+});
+
+test("active_badge_matches_full_tags_and_a_unique_displayed_base_only", () => {
+  const names = (...n) => n.map((name) => ({ name }));
+  // Exact full-name match.
+  assert.equal(isActiveModel("qwen3:8b", "qwen3:8b", names("qwen3:8b", "qwen3:14b")), true);
+  assert.equal(isActiveModel("qwen3:14b", "qwen3:8b", names("qwen3:8b", "qwen3:14b")), false);
+  // Full active tag against the unique short base the server displays.
+  assert.equal(isActiveModel("qwen3:8b", "qwen3", names("qwen3", "llama3")), true);
+  assert.equal(isActiveModel("qwen3:8b", "llama3", names("qwen3", "llama3")), false);
+  // A short base with a sibling is not unique, so it never matches.
+  assert.equal(isActiveModel("qwen3:8b", "qwen3", names("qwen3", "qwen3:14b")), false);
+  assert.equal(isActiveModel("qwen3:14b", "qwen3", names("qwen3", "qwen3:14b")), false);
+  // Different explicit tags are never equal, and a short active name is not widened to a tag.
+  assert.equal(isActiveModel("qwen3", "qwen3:8b", names("qwen3:8b")), false);
+  assert.equal(isActiveModel("qwen3:8b", "qwen3:8b-q4", names("qwen3:8b-q4")), false);
+  // Registry-style tags with a slash and no tag part.
+  assert.equal(isActiveModel("hf.co/a/b:Q4", "hf.co/a/b", names("hf.co/a/b")), true);
+  assert.equal(isActiveModel("", "qwen3", names("qwen3")), false);
+  assert.equal(isActiveModel("qwen3:8b", "", names("")), false);
+  // Plain string lists work too.
+  assert.equal(isActiveModel("qwen3:8b", "qwen3", ["qwen3"]), true);
+  // At most one row is the default.
+  const list = names("qwen3", "qwen3:14b");
+  assert.equal(list.filter((m) => isActiveModel("qwen3:14b", m.name, list)).length, 1);
+});
+
+function actionHarness({ served = [], activeModel = "", failure } = {}) {
+  const source = readFileSync(new URL("../src/components/Cookbook.jsx", import.meta.url), "utf8");
+  const grab = (name) => source.match(new RegExp(`^  const ${name} = .*?^  };`, "ms"))[0];
+  const calls = [];
+  const sandbox = {
+    served,
+    activeModel,
+    error: "",
+    job: null,
+    include: null,
+    fetchServeCalls: 0,
+    servePath,
+    downloadJobPath,
+    downloadedPath,
+    isActiveModel,
+    apiError: apiErrorText,
+    pollJob: () => {},
+    watchDownloads: () => {},
+    fetchDownloads: () => {},
+    setCached: () => {},
+    api: {},
+  };
+  for (const method of ["get", "post", "delete"]) {
+    sandbox.api[method] = (url, body) => {
+      calls.push({ method, url, body });
+      return failure ? Promise.reject(failure) : Promise.resolve({ data: {} });
+    };
+  }
+  Object.assign(sandbox, {
+    setError: (v) => { sandbox.error = v; },
+    setJob: (v) => { sandbox.job = v; },
+    setActiveModel: (v) => { sandbox.activeModel = v; },
+    fetchServe: () => { sandbox.fetchServeCalls += 1; },
+  });
+  const names = ["useInChat", "stopDownload", "deleteDownloaded", "stopServed", "startServed", "removeServed", "startDownload", "startServe", "previewCommand"];
+  const handlers = runInNewContext(`${names.map(grab).join("\n")}\n({ ${names.join(", ")} })`, sandbox);
+  return { sandbox, handlers, calls };
+}
+
+const STRUCTURED = {
+  response: { data: { detail: { message: "Name is ambiguous", candidates: ["qwen3:8b", "qwen3:14b"] } } },
+  message: "Request failed with status code 409",
+};
+const VALIDATION = { response: { data: { detail: [{ loc: ["body", "repo_id"], msg: "field required" }] } }, message: "422" };
+
+test("every_cookbook_handler_reports_structured_errors_as_readable_text", async () => {
+  const expected = "Name is ambiguous (candidates: qwen3:8b, qwen3:14b)";
+  const h = actionHarness({ failure: STRUCTURED });
+  const cases = [
+    () => h.handlers.useInChat("qwen3"),
+    () => h.handlers.stopDownload("job-1"),
+    () => h.handlers.deleteDownloaded("org/Repo"),
+    () => h.handlers.stopServed("qwen3"),
+    () => h.handlers.startServed("qwen3"),
+    () => h.handlers.removeServed("qwen3"),
+  ];
+  for (const run of cases) {
+    h.sandbox.error = "";
+    await run();
+    assert.equal(h.sandbox.error, expected);
+  }
+  h.sandbox.configuring = { name: "x" };
+  h.sandbox.cfgForm = { backend: "ollama", port: 8000 };
+  await h.handlers.startDownload("org/Repo");
+  assert.equal(h.sandbox.error, expected);
+  assert.equal(h.sandbox.job.status, "error");
+  assert.equal(h.sandbox.job.error, expected);
+  await h.handlers.startServe("org/Repo");
+  assert.equal(h.sandbox.job.error, expected);
+  assert.equal(typeof h.sandbox.job.error, "string");
+
+  const v = actionHarness({ failure: VALIDATION });
+  await v.handlers.startDownload("org/Repo");
+  assert.equal(v.sandbox.error, "repo_id: field required");
+  assert.equal(v.sandbox.job.error, "repo_id: field required");
+  const s = actionHarness({ failure: Object.assign(new Error("boom"), { response: { data: { detail: "plain" } } }) });
+  await s.handlers.startServed("a");
+  assert.equal(s.sandbox.error, "plain");
+});
+
+test("remove_clears_the_active_model_for_the_displayed_short_name_without_sibling_confusion", async () => {
+  const served = [{ name: "qwen3" }, { name: "llama3:8b" }, { name: "llama3:70b" }];
+  const short = actionHarness({ served, activeModel: "qwen3:8b" });
+  await short.handlers.removeServed("qwen3");
+  assert.equal(short.sandbox.activeModel, "");
+  assert.equal(short.calls[0].method, "delete");
+  assert.equal(short.calls[0].url, servePath("qwen3"));
+  assert.equal(short.sandbox.fetchServeCalls, 1);
+
+  // Removing a sibling does not clear another explicit tag.
+  const sibling = actionHarness({ served, activeModel: "llama3:70b" });
+  await sibling.handlers.removeServed("llama3:8b");
+  assert.equal(sibling.sandbox.activeModel, "llama3:70b");
+  assert.equal(sibling.calls[0].url, servePath("llama3:8b"));
+  await sibling.handlers.removeServed("llama3:70b");
+  assert.equal(sibling.sandbox.activeModel, "");
+
+  const other = actionHarness({ served, activeModel: "qwen3:8b" });
+  await other.handlers.removeServed("llama3:8b");
+  assert.equal(other.sandbox.activeModel, "qwen3:8b");
+});
+
+test("cookbook_ui_has_no_raw_detail_or_job_error_rendering", () => {
+  const read = (n) => readFileSync(new URL(`../src/components/${n}.jsx`, import.meta.url), "utf8");
+  const cookbook = read("Cookbook");
+  assert.ok(!/response\?\.data\?\.detail/.test(cookbook), "Cookbook uses apiErrorText, not raw detail");
+  assert.ok(!/setError\(modRes\.data\.error\)/.test(cookbook));
+  assert.ok(!/\{job\.error\}/.test(cookbook));
+  assert.ok(!/\{j\.error\}/.test(read("DownloadsTab")));
+  assert.match(read("DownloadsTab"), /errorText\(j\.error\)/);
+  assert.match(read("RunningTab"), /isActiveModel\(activeModel, m\.name, served\)/);
 });

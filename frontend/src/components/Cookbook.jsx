@@ -127,10 +127,10 @@ export default function Cookbook() {
         ]);
         setSystem(sysRes.data);
         setModels(modRes.data.models || []);
-        if (modRes.data.error) setError(modRes.data.error);
+        if (modRes.data.error) setError(errorText(modRes.data.error));
         setCached(new Set((cacheRes.data.models || []).map((m) => m.repo_id)));
       } catch (e) {
-        setError(e.response?.data?.detail || e.message || "Cookbook service unreachable");
+        setError(apiError(e, "Cookbook service unreachable"));
       } finally {
         setLoading(false);
       }
@@ -173,7 +173,7 @@ export default function Cookbook() {
       pollJob(r.data.job_id);
       watchDownloads();
     } catch (e) {
-      const msg = e.response?.data?.detail || e.message;
+      const msg = apiError(e);
       setJob({ status: "error", repo_id: repoId, error: msg });
       setError(msg);
     }
@@ -232,7 +232,7 @@ export default function Cookbook() {
       setJob({ job_id: r.data.job_id, repo_id: repoId, status: "queued", kind: "serve" });
       pollJob(r.data.job_id);
     } catch (e) {
-      setJob({ status: "error", repo_id: repoId, error: e.response?.data?.detail || e.message });
+      setJob({ status: "error", repo_id: repoId, error: apiError(e) });
     }
   };
 
@@ -263,7 +263,7 @@ export default function Cookbook() {
       setCfgCmd("");
       setConfiguring(name);
     } catch (e) {
-      if (configGuard.isCurrent(ticket)) setError(e.response?.data?.detail || e.message);
+      if (configGuard.isCurrent(ticket)) setError(apiError(e));
     }
   };
 
@@ -287,7 +287,7 @@ export default function Cookbook() {
       if (r.data.rejected?.length) setError(`Unknown flags ignored: ${r.data.rejected.join(", ")}`);
       setConfiguring(null);
     } catch (e) {
-      if (configGuard.isCurrent(ticket)) setError(e.response?.data?.detail || e.message);
+      if (configGuard.isCurrent(ticket)) setError(apiError(e));
     }
   };
 
@@ -311,7 +311,7 @@ export default function Cookbook() {
       });
       if (previewGuard.isCurrent(ticket)) setCfgCmd(r.data.command);
     } catch (e) {
-      if (previewGuard.isCurrent(ticket)) setError(e.response?.data?.detail || e.message);
+      if (previewGuard.isCurrent(ticket)) setError(apiError(e));
     }
   };
 
@@ -320,7 +320,7 @@ export default function Cookbook() {
       await api.post("/cookbook/serve/active", { name });
       setActiveModel(name);
     } catch (e) {
-      setError(e.response?.data?.detail || e.message);
+      setError(apiError(e));
     }
   };
 
@@ -329,7 +329,7 @@ export default function Cookbook() {
       await api.post(downloadJobPath(jobId, "/cancel"));
       fetchDownloads();
     } catch (e) {
-      setError(e.response?.data?.detail || e.message);
+      setError(apiError(e));
     }
   };
 
@@ -340,7 +340,7 @@ export default function Cookbook() {
       const c = await api.get("/cookbook/cached").catch(() => null);
       if (c) setCached(new Set((c.data.models || []).map((m) => m.repo_id)));
     } catch (e) {
-      setError(e.response?.data?.detail || e.message);
+      setError(apiError(e));
     }
   };
 
@@ -349,7 +349,7 @@ export default function Cookbook() {
       await api.post(servePath(name, "/stop"));
       fetchServe();
     } catch (e) {
-      setError(e.response?.data?.detail || e.message);
+      setError(apiError(e));
     }
   };
 
@@ -358,17 +358,17 @@ export default function Cookbook() {
       await api.post(servePath(name, "/start"));
       fetchServe();
     } catch (e) {
-      setError(e.response?.data?.detail || e.message);
+      setError(apiError(e));
     }
   };
 
   const removeServed = async (name) => {
     try {
       await api.delete(servePath(name));
-      if (activeModel === name) setActiveModel("");
+      if (isActiveModel(activeModel, name, served)) setActiveModel("");
       fetchServe();
     } catch (e) {
-      setError(e.response?.data?.detail || e.message);
+      setError(apiError(e));
     }
   };
 
@@ -531,7 +531,7 @@ export default function Cookbook() {
                   {job.status}
                 </span>
                 {job.error && (
-                  <span className="w-full break-words text-[11px] text-danger">{job.error}</span>
+                  <span className="w-full break-words text-[11px] text-danger">{errorText(job.error)}</span>
                 )}
               </div>
             )}

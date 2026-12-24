@@ -9,7 +9,7 @@ import {
 } from "react-icons/hi2";
 import { Badge, Button, EmptyState, Skeleton, cx } from "../ui/primitives";
 import { useConfirm } from "../ui/confirm";
-import { modelLabel, removeModelBody } from "../ui/cookbookModels";
+import { isActiveModel, modelLabel, removeModelBody } from "../ui/cookbookModels";
 
 export default function RunningTab({
   served,
@@ -67,7 +67,7 @@ export default function RunningTab({
       ) : (
         served.map((m) => {
           const loaded = loadedMap[m.name];
-          const isDefault = activeModel === m.name;
+          const isDefault = isActiveModel(activeModel, m.name, served);
           return (
             <div key={m.name} className="rounded-xl border border-line bg-surface p-3">
               <div className="flex flex-wrap items-center gap-2.5">

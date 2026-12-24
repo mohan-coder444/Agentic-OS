@@ -120,3 +120,65 @@ export function hfTokenNotice(desktop) {
     after: " and restart the cookbook container for full speed.",
   };
 }
+
+const BASE_SEPARATOR = ":";
+
+function baseOf(tag) {
+  const at = tag.indexOf(BASE_SEPARATOR);
+  return at < 0 ? tag : tag.slice(0, at);
+}
+
+// Whether `active` (the stored full tag, or a name the user just picked) is the
+// row shown as `name`. The server shows a short base only while it has exactly one
+// live tag, so a full active tag matches a colon-free row of the same base only
+// when no other listed row shares that base. Different explicit tags never match.
+export function isActiveModel(active, name, served = []) {
+  if (!active || !name || typeof active !== "string" || typeof name !== "string") return false;
+  if (active === name) return true;
+  if (name.includes(BASE_SEPARATOR) || !active.includes(BASE_SEPARATOR)) return false;
+  if (baseOf(active) !== name) return false;
+  const siblings = (Array.isArray(served) ? served : []).filter((entry) => {
+    const other = typeof entry === "string" ? entry : entry?.name;
+    return typeof other === "string" && other !== name && baseOf(other) === name;
+  });
+  return siblings.length === 0;
+}
+
+const ERROR_DEPTH = 3;
+
+function detailParts(detail, depth) {
+  if (detail == null || depth > ERROR_DEPTH) return "";
+  if (typeof detail === "string") return detail.trim();
+  if (typeof detail === "number" || typeof detail === "boolean") return String(detail);
+  if (Array.isArray(detail)) {
+    return detail
+      .map((item) => detailParts(item, depth + 1))
+      .filter(Boolean)
+      .join("; ");
+  }
+  if (typeof detail !== "object") return "";
+  const message = ["message", "msg", "detail", "error"]
+    .map((key) => detailParts(detail[key], depth + 1))
+    .find(Boolean);
+  if (!message) return "";
+  const where = Array.isArray(detail.loc)
+    ? detail.loc.filter((part) => part !== "body" && part !== "query" && (typeof part === "string" || typeof part === "number")).join(".")
+    : "";
+  const candidates = Array.isArray(detail.candidates)
+    ? detail.candidates.filter((c) => typeof c === "string" && c).join(", ")
+    : "";
+  const base = where ? `${where}: ${message}` : message;
+  return candidates ? `${base} (candidates: ${candidates})` : base;
+}
+
+// Turns any API error detail (string, {message, candidates}, validation array) into
+// plain text, so no object ever reaches a React child.
+export function errorText(detail, fallback = "Request failed") {
+  return detailParts(detail, 0) || fallback;
+}
+
+export function apiErrorText(error, fallback = "Request failed") {
+  const fromDetail = detailParts(error?.response?.data?.detail, 0);
+  if (fromDetail) return fromDetail;
+  return detailParts(error?.message, 0) || fallback;
+}

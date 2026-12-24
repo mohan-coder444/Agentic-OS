@@ -7,7 +7,7 @@ import {
 } from "react-icons/hi2";
 import { Badge, Button, EmptyState, Input, Skeleton, cx } from "../ui/primitives";
 import { useConfirm } from "../ui/confirm";
-import { deleteDownloadBody, downloadRowState, hfTokenNotice } from "../ui/cookbookModels";
+import { deleteDownloadBody, downloadRowState, errorText, hfTokenNotice } from "../ui/cookbookModels";
 import { isDesktop } from "../ui/desktopBridge";
 
 function fmtBytes(b) {
@@ -236,13 +236,13 @@ export default function DownloadsTab({
                         <span className="mono text-ok">→ {j.ollama_name} (in Running)</span>
                       )}
                       {!j.ollama_name && j.run_note && <span className="text-warn">{j.run_note}</span>}
-                      {j.error && <span className="break-all text-danger">{j.error}</span>}
+                      {j.error && <span className="break-all text-danger">{errorText(j.error)}</span>}
                     </div>
                   </div>
                 )}
 
                 {j.status === "error" && !active && j.error && (
-                  <div className="mt-2 break-all text-[11px] text-danger">{j.error}</div>
+                  <div className="mt-2 break-all text-[11px] text-danger">{errorText(j.error)}</div>
                 )}
               </div>
             );

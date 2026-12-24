@@ -293,6 +293,27 @@ impl VectorStore {
         user_id: &str,
         k: usize,
     ) -> Result<Vec<String>, VectorError> {
+        self.nearest(embedding, user_id, k, |record| record.document.clone())
+    }
+
+    /// The ids of the records `query` would return, in the same order. Two
+    /// chunks with the same text are told apart only by id.
+    pub fn query_ids(
+        &self,
+        embedding: &[f32],
+        user_id: &str,
+        k: usize,
+    ) -> Result<Vec<String>, VectorError> {
+        self.nearest(embedding, user_id, k, |record| record.id.clone())
+    }
+
+    fn nearest(
+        &self,
+        embedding: &[f32],
+        user_id: &str,
+        k: usize,
+        project: fn(&NewRecord) -> String,
+    ) -> Result<Vec<String>, VectorError> {
         let guard = self.lock()?;
         let state = guard.as_ref().ok_or(VectorError::Unavailable)?;
         let Some(dimension) = state.dimension else {
@@ -315,7 +336,7 @@ impl VectorStore {
         Ok(scored
             .into_iter()
             .take(k)
-            .map(|(_, index)| state.records[index].document.clone())
+            .map(|(_, index)| project(&state.records[index]))
             .collect())
     }
 
@@ -357,6 +378,57 @@ pub fn import(dir: &Path, collection: &str, file: ImportFile) -> Result<usize, V
     state.records = file.records;
     state.disk_hash = Some(hash);
     Ok(count)
+}
+
+/// What [`import_or_verify`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportOutcome {
+    /// The store was empty and now holds this many records.
+    Imported(usize),
+    /// The store already held exactly these records; nothing was written.
+    Identical(usize),
+}
+
+/// Checks an export on its own: it must name `collection`, and its records
+/// must fit its dimension with unique ids and flat metadata.
+pub fn validate_import(file: &ImportFile, collection: &str) -> Result<(), VectorError> {
+    check_collection(collection)?;
+    if file.collection != collection {
+        return Err(VectorError::InvalidMetadata("collection does not match"));
+    }
+    if file.dimension == 0 {
+        return Err(VectorError::InvalidMetadata("dimension must be positive"));
+    }
+    validate_new_records(&file.records, file.dimension)
+}
+
+/// The import the migration runs: [`validate_import`], then [`import`] into
+/// an empty store. A store that already holds the same embedder, dimension
+/// and records (in order) is `Identical` and left untouched; any other
+/// non-empty store is `Conflict`, and an untrusted one `Unavailable`. Only
+/// the empty-store case writes.
+pub fn import_or_verify(
+    dir: &Path,
+    collection: &str,
+    file: ImportFile,
+) -> Result<ImportOutcome, VectorError> {
+    validate_import(&file, collection)?;
+    {
+        let shared = shared_for(dir, collection)?;
+        let guard = shared.lock()?;
+        let state = guard.as_ref().ok_or(VectorError::Unavailable)?;
+        if !state.records.is_empty() {
+            let same = state.embedder == file.embedder
+                && state.dimension == Some(file.dimension)
+                && state.records == file.records;
+            return if same {
+                Ok(ImportOutcome::Identical(state.records.len()))
+            } else {
+                Err(VectorError::Conflict)
+            };
+        }
+    }
+    import(dir, collection, file).map(ImportOutcome::Imported)
 }
 #[cfg(test)]
 pub(crate) mod tests {
@@ -836,6 +908,133 @@ pub(crate) mod tests {
         assert_eq!(again, Err(VectorError::Conflict));
         drop(store);
         assert_eq!(open(&dir).count("u1"), Ok(2));
+    }
+
+    #[test]
+    fn query_ids_ranks_like_query_and_filters_by_owner() {
+        let dir = TestDir::new("query-ids");
+        let store = open(&dir);
+        store
+            .add(vec![
+                rec("a#0", "same", "u1", vec![1.0, 1.0]),
+                rec("a#1", "same", "u1", vec![1.0, 1.0]),
+                rec("near", "near", "u1", vec![0.0, 0.0]),
+                rec("theirs", "same", "u2", vec![0.0, 0.0]),
+            ])
+            .expect("add");
+        assert_eq!(
+            store.query_ids(&[0.0, 0.0], "u1", 3),
+            Ok(vec![
+                "near".to_string(),
+                "a#0".to_string(),
+                "a#1".to_string()
+            ])
+        );
+        assert_eq!(
+            store.query(&[0.0, 0.0], "u1", 3),
+            Ok(vec![
+                "near".to_string(),
+                "same".to_string(),
+                "same".to_string()
+            ])
+        );
+        assert_eq!(
+            store.query_ids(&[0.0, 0.0], "u2", 3),
+            Ok(vec!["theirs".to_string()])
+        );
+        assert_eq!(
+            store.query_ids(&[0.0], "u1", 3),
+            Err(VectorError::DimensionMismatch {
+                expected: 2,
+                got: 1
+            })
+        );
+    }
+
+    fn cortex_file(records: Vec<NewRecord>) -> ImportFile {
+        ImportFile {
+            collection: "notes".to_string(),
+            embedder: "mistral".to_string(),
+            dimension: 2,
+            records,
+        }
+    }
+
+    #[test]
+    fn import_or_verify_imports_then_reports_identical_without_writing() {
+        let dir = TestDir::new("verify-identical");
+        let records = vec![
+            rec("a", "a", "u1", vec![1.0, 2.0]),
+            rec("b", "b", "u2", vec![3.0, 4.0]),
+        ];
+        assert_eq!(
+            import_or_verify(dir.path(), "notes", cortex_file(records.clone())),
+            Ok(ImportOutcome::Imported(2))
+        );
+        let path = dir.path().join("notes.json");
+        let before = fs::read(&path).expect("store file");
+        let modified = fs::metadata(&path).and_then(|m| m.modified()).ok();
+        assert_eq!(
+            import_or_verify(dir.path(), "notes", cortex_file(records)),
+            Ok(ImportOutcome::Identical(2))
+        );
+        assert_eq!(fs::read(&path).expect("store file"), before);
+        assert_eq!(
+            fs::metadata(&path).and_then(|m| m.modified()).ok(),
+            modified
+        );
+    }
+
+    #[test]
+    fn import_or_verify_refuses_a_different_store_and_a_wrong_collection() {
+        let dir = TestDir::new("verify-conflict");
+        let original = vec![rec("a", "a", "u1", vec![1.0, 2.0])];
+        import_or_verify(dir.path(), "notes", cortex_file(original.clone())).expect("import");
+        let before = fs::read(dir.path().join("notes.json")).expect("store file");
+        let mut other_embedder = cortex_file(original.clone());
+        other_embedder.embedder = "other".to_string();
+        for file in [
+            cortex_file(vec![rec("a", "changed", "u1", vec![1.0, 2.0])]),
+            cortex_file(vec![
+                rec("a", "a", "u1", vec![1.0, 2.0]),
+                rec("b", "b", "u1", vec![1.0, 2.0]),
+            ]),
+            other_embedder,
+        ] {
+            assert_eq!(
+                import_or_verify(dir.path(), "notes", file),
+                Err(VectorError::Conflict)
+            );
+        }
+        let mut wrong = cortex_file(original);
+        wrong.collection = "odysseus_memory".to_string();
+        assert_eq!(
+            validate_import(&wrong, "notes"),
+            Err(VectorError::InvalidMetadata("collection does not match"))
+        );
+        assert_eq!(
+            import_or_verify(dir.path(), "notes", wrong),
+            Err(VectorError::InvalidMetadata("collection does not match"))
+        );
+        assert_eq!(
+            fs::read(dir.path().join("notes.json")).expect("store file"),
+            before
+        );
+    }
+
+    #[test]
+    fn import_or_verify_leaves_a_corrupt_store_alone() {
+        let dir = TestDir::new("verify-corrupt");
+        fs::create_dir_all(dir.path()).expect("dir");
+        fs::write(dir.path().join("notes.json"), b"not json").expect("write");
+        assert_eq!(
+            import_or_verify(dir.path(), "notes", cortex_file(Vec::new())),
+            Err(VectorError::Unavailable)
+        );
+        assert_eq!(
+            fs::read(dir.path().join("notes.json")).expect("file"),
+            b"not json"
+        );
     }
 
     #[test]

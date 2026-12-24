@@ -60,6 +60,8 @@ struct QueryRequest {
     embedding: Vec<f32>,
     user_id: String,
     k: u64,
+    #[serde(default)]
+    ids_only: bool,
 }
 
 async fn api() -> Response {
@@ -142,12 +144,18 @@ async fn query(State(store): State<Arc<VectorStore>>, headers: HeaderMap, body: 
         embedding,
         user_id,
         k,
+        ids_only,
     } = request;
     let result = blocking(store, move |store| {
-        store.query(&embedding, &user_id, k as usize)
+        if ids_only {
+            store.query_ids(&embedding, &user_id, k as usize)
+        } else {
+            store.query(&embedding, &user_id, k as usize)
+        }
     })
     .await;
     match result {
+        Ok(ids) if ids_only => json_response(StatusCode::OK, &json!({"ids": ids})),
         Ok(documents) => json_response(StatusCode::OK, &json!({"documents": documents})),
         Err(response) => response,
     }
@@ -277,6 +285,47 @@ mod tests {
         let query = json!({"embedding": [0.0, 0.0], "userId": "u1", "k": 1});
         let (_, answer) = call(&router, post(QUERY, Some(KEY), &query)).await;
         assert_eq!(answer, json!({"documents": ["near doc"]}));
+    }
+
+    #[tokio::test]
+    async fn ids_only_returns_ids_in_the_same_order_and_default_is_unchanged() {
+        let (_dir, router) = fixture("ids-only");
+        // Two chunks of one document share the text; only ids tell them apart.
+        let body = json!({"records": [
+            record("doc#0", "same text", "u1", [3.0, 0.0]),
+            record("doc#1", "same text", "u1", [0.5, 0.0]),
+            record("mid", "mid doc", "u1", [1.0, 1.0]),
+            record("theirs", "same text", "u2", [0.0, 0.0]),
+        ]});
+        let (status, _) = call(&router, post(ADD, Some(KEY), &body)).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let ids = json!({"embedding": [0.0, 0.0], "userId": "u1", "k": 3, "idsOnly": true});
+        let (status, answer) = call(&router, post(QUERY, Some(KEY), &ids)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(answer, json!({"ids": ["doc#1", "mid", "doc#0"]}));
+
+        for documents in [
+            json!({"embedding": [0.0, 0.0], "userId": "u1", "k": 3}),
+            json!({"embedding": [0.0, 0.0], "userId": "u1", "k": 3, "idsOnly": false}),
+        ] {
+            let (status, answer) = call(&router, post(QUERY, Some(KEY), &documents)).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                answer,
+                json!({"documents": ["same text", "mid doc", "same text"]})
+            );
+        }
+
+        for bad in [json!("true"), json!(1), Value::Null] {
+            let query = json!({"embedding": [0.0, 0.0], "userId": "u1", "k": 3, "idsOnly": bad});
+            let (status, answer) = call(&router, post(QUERY, Some(KEY), &query)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "idsOnly = {bad}");
+            assert_eq!(answer["code"], "INVALID_INPUT");
+        }
+        let unkeyed = json!({"embedding": [0.0, 0.0], "userId": "u1", "k": 3, "idsOnly": true});
+        let (status, _) = call(&router, post(QUERY, None, &unkeyed)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

@@ -9,6 +9,9 @@
 //   - nexus-core serves auth 18101, chat 18102, Cookbook 18104 (TLS 18106),
 //     keyed vectors 18107 (empty `--vectors-dir` per run) and the gateway
 //     18006 in one process. The proxy keeps 18005 pointed at 18006.
+//   - The Cookbook certificate comes from `nexus-core --init-tls` (run before nexus-core
+//     starts, then checked for validity and names) and the 18106 TLS listener is probed
+//     with it before ready: a keyless request must answer 403.
 //   - The agent is the native `node backend/services/agent/index.js` on 18103,
 //     with the sidecar's environment shape pointed at the replay ports and the
 //     model stub. Paid and cloud keys are blank, so the agent answers 503
@@ -25,11 +28,13 @@
 // Importing this module does nothing: all work lives in main(), which runs
 // only when the file is executed directly (the isMain guard at the bottom).
 import { spawn } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { X509Certificate } from "node:crypto";
 import { request } from "node:http";
+import { request as httpsRequest } from "node:https";
 import net from "node:net";
 import { tmpdir } from "node:os";
-import { resolve, dirname, join, basename, sep } from "node:path";
+import { resolve, dirname, join, basename, isAbsolute, parse, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createModelStub } from "../stage0/model-stub.mjs";
 import { PAID_KEYS, assertTestDb, recordEnv } from "../stage0/record-env.mjs";
@@ -172,10 +177,41 @@ export function sessionsFileContent(commands = sessionCommands()) {
   return { version: 1, entries };
 }
 
-// Written atomically (temp file, then rename), and only into an isolated run
-// folder: never the real profile.
-export function writeSessionsFile(paths, realLocalAppData = process.env.LOCALAPPDATA, tmp = tmpdir()) {
-  if (!isolatedRunDir(paths.profile, tmp, realLocalAppData)) {
+// A profile folder supplied by a caller (Task 10's access checks). It is never
+// deleted by this starter, so it only has to be safe to write into: absolute,
+// not a drive root, not a link, not the real `%LOCALAPPDATA%` or anything
+// holding or inside the real `Nexus AI` folder, and without leftover vectors
+// (a run starts with an empty vector store).
+export function assertCallerProfile(dir, realLocalAppData = process.env.LOCALAPPDATA) {
+  const refuse = () => {
+    throw new Error("Refusing to use this profile: it is not an isolated profile folder");
+  };
+  if (typeof dir !== "string" || dir.length === 0 || !isAbsolute(dir)) refuse();
+  const target = resolve(dir);
+  if (parse(target).root.toLowerCase() === target.toLowerCase()) refuse();
+  if (realLocalAppData) {
+    const realApp = resolve(realLocalAppData, "Nexus AI");
+    if (isInside(realApp, target) || isInside(target, realApp) || target.toLowerCase() === realApp.toLowerCase()) {
+      refuse();
+    }
+  }
+  try {
+    if (lstatSync(target).isSymbolicLink()) refuse();
+    const vectors = runPaths(target).vectorsDir;
+    if (existsSync(vectors) && readdirSync(vectors).length > 0) refuse();
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  return target;
+}
+
+// Written atomically (temp file, then rename), and only into an isolated
+// profile: one of this starter's own run folders, or (`callerOwned`) a folder
+// that passes `assertCallerProfile`. Never the real profile.
+export function writeSessionsFile(paths, realLocalAppData = process.env.LOCALAPPDATA, tmp = tmpdir(), options = {}) {
+  if (options.callerOwned) {
+    assertCallerProfile(paths.profile, realLocalAppData);
+  } else if (!isolatedRunDir(paths.profile, tmp, realLocalAppData)) {
     throw new Error("Refusing to write sessions: the profile is not an isolated run folder");
   }
   mkdirSync(dirname(paths.sessionsFile), { recursive: true });
@@ -487,8 +523,8 @@ export function startBinary(label, exePath, args, options = {}) {
 
 // The agent prints no `ready`; its health route says it is up. Both output
 // streams go to this script's stderr through redacting forwarders. Returns
-// `{ child, exited }`, where `exited()` tells the readiness loop whether it
-// is still running.
+// `{ child, exited, closed }`: `exited()` tells the readiness loop whether it
+// is still running, and `closed` settles when the process and its streams end.
 export function startAgent(spec, env, secrets = [], spawnImpl = spawn) {
   const child = spawnImpl(spec.command, spec.args, {
     cwd: spec.cwd,
@@ -497,6 +533,7 @@ export function startAgent(spec, env, secrets = [], spawnImpl = spawn) {
     windowsHide: true,
   });
   let done = false;
+  const closed = new Promise((resolvePromise) => child.on("close", resolvePromise));
   for (const stream of [child.stdout, child.stderr]) {
     const forwarder = makeRedactingForwarder(secrets);
     stream.setEncoding("utf8");
@@ -505,18 +542,132 @@ export function startAgent(spec, env, secrets = [], spawnImpl = spawn) {
   }
   child.on("error", () => (done = true));
   child.on("exit", () => (done = true));
-  return { child, exited: () => done };
+  return { child, exited: () => done, closed };
 }
 
-// ---- main ---------------------------------------------------------------------------------------
+// ---- the Cookbook certificate and its TLS listener -----------------------------------------
 
-let coreChild;
-let coreExited = false;
-let agentRun;
-let stub;
-let proxy;
-let stopping = false;
-let runDir;
+// The Cookbook's read-only TLS listener, checked as an agent would check it:
+// HTTPS to the loopback, trusting only the certificate `--init-tls` created, and
+// no service key. The certificate names host.docker.internal, localhost and
+// 127.0.0.1; the probe verifies the name `localhost`, so a certificate that
+// lost its DNS names fails here instead of in a client. A 403 proves the
+// listener, the certificate and the key layer are live; 200 would mean the key
+// layer fell out of the TLS gate.
+export const COOKBOOK_TLS_SERVER_NAME = "localhost";
+export const COOKBOOK_TLS_CHECK = {
+  port: COOKBOOK_TLS_PORT,
+  path: "/serve/models",
+  expect: 403,
+  ok: (status) => status === 403,
+};
+
+export function cookbookCaFile(stateDir) {
+  return join(stateDir, "tls", "cert.pem");
+}
+
+// The pre-step: create `<state-dir>\tls\{cert.pem,key.pem}` and exit.
+export function initTlsArgs(stateDir) {
+  return ["--init-tls", "--cookbook-state-dir", stateDir];
+}
+
+export function cookbookTlsRequestOptions(caFile) {
+  return {
+    host: "127.0.0.1",
+    servername: COOKBOOK_TLS_SERVER_NAME,
+    port: COOKBOOK_TLS_PORT,
+    path: COOKBOOK_TLS_CHECK.path,
+    method: "GET",
+    ca: readFileSync(caFile),
+    rejectUnauthorized: true,
+    timeout: 5000,
+  };
+}
+
+// CA preflight, before anything is declared ready: the file must be a
+// certificate that is valid now and names every address a client may use.
+// Errors say what is wrong, never what the file holds.
+export const COOKBOOK_CA_NAMES = ["DNS:host.docker.internal", "DNS:localhost", "IP Address:127.0.0.1"];
+
+export function checkCookbookCa(pem, now = Date.now()) {
+  let cert;
+  try {
+    cert = new X509Certificate(pem);
+  } catch {
+    throw new Error("Cookbook certificate is not a readable certificate");
+  }
+  if (Date.parse(cert.validFrom) > now || Date.parse(cert.validTo) <= now) {
+    throw new Error("Cookbook certificate is not valid now");
+  }
+  const names = String(cert.subjectAltName ?? "").split(/,\s*/);
+  for (const wanted of COOKBOOK_CA_NAMES) {
+    if (!names.includes(wanted)) throw new Error(`Cookbook certificate does not name ${wanted.replace(/^[^:]*:/, "")}`);
+  }
+}
+
+export function assertCookbookCa(caFile, now = Date.now()) {
+  if (!existsSync(caFile)) throw new Error("nexus-core --init-tls did not create the Cookbook certificate");
+  checkCookbookCa(readFileSync(caFile), now);
+}
+
+// `nexus-core --init-tls` prints nothing and exits 0, so this is not
+// startBinary (which waits for `ready`). A non-zero exit or any stdout fails the
+// start; the error carries the redacted tail only.
+export function runInitTls(exePath, stateDir, options = {}) {
+  const { env = minimalChildEnv(), secrets = [], spawnImpl = spawn } = options;
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawnImpl(exePath, initTlsArgs(stateDir), { stdio: ["ignore", "pipe", "pipe"], env });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const fail = (message) => {
+      if (settled) return;
+      settled = true;
+      rejectPromise(new Error(redactSecrets(message, secrets)));
+    };
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => (stdout += chunk));
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk) => (stderr += chunk));
+    child.on("error", (error) => fail(`nexus-core --init-tls could not start: ${error.message}`));
+    child.on("close", (code) => {
+      if (code !== 0) {
+        const tail = stderr.trim();
+        fail(`nexus-core --init-tls exited with ${code}${tail ? `: ${tail}` : ""}`);
+        return;
+      }
+      if (stdout !== "") {
+        fail("nexus-core --init-tls printed on stdout; it must print nothing");
+        return;
+      }
+      if (settled) return;
+      settled = true;
+      resolvePromise();
+    });
+  });
+}
+
+// One HTTPS GET to the Cookbook TLS listener. Returns 0 when the connection,
+// handshake (including the name check) or request fails.
+export function tlsStatus(caFile, requestImpl = httpsRequest) {
+  return new Promise((resolvePromise) => {
+    let probe;
+    try {
+      probe = requestImpl(cookbookTlsRequestOptions(caFile), (response) => {
+        response.resume();
+        response.on("end", () => resolvePromise(response.statusCode ?? 0));
+      });
+    } catch {
+      resolvePromise(0);
+      return;
+    }
+    probe.on("timeout", () => probe.destroy());
+    probe.on("error", () => resolvePromise(0));
+    probe.end();
+  });
+}
+
+// ---- probes -----------------------------------------------------------------------------------
 
 function log(message) {
   process.stderr.write(`[start-rust-core] ${message}\n`);
@@ -559,18 +710,14 @@ function portOpen(port) {
   });
 }
 
-function assertChildrenRunning() {
-  if (coreExited) throw new Error("nexus-core exited");
-  if (agentRun?.exited()) throw new Error("the agent exited");
-}
-
-async function waitForChecks(checks, label) {
+// `running` throws when a child has exited; it is called on every round.
+export async function waitForChecks(checks, label, running = () => {}) {
   const started = Date.now();
   let nextProgress = started + PROGRESS_EVERY_MS;
   const pending = new Set(checks);
   const name = (c) => `${c.port}${c.path ?? ""}`;
   while (Date.now() - started < READY_BUDGET_MS) {
-    assertChildrenRunning();
+    running();
     for (const check of [...pending]) {
       const passed = check.tcp ? await portOpen(check.port) : check.ok(await get(check.port, check.path));
       if (passed) pending.delete(check);
@@ -583,6 +730,27 @@ async function waitForChecks(checks, label) {
     await new Promise((r) => setTimeout(r, 1000));
   }
   throw new Error(`not ready within ${READY_BUDGET_MS / 1000} s: ${[...pending].map(name).join(", ")} (${label})`);
+}
+
+export async function waitForCookbookTls(caFile, running = () => {}, probe = tlsStatus) {
+  const started = Date.now();
+  let nextProgress = started + PROGRESS_EVERY_MS;
+  while (Date.now() - started < READY_BUDGET_MS) {
+    running();
+    if (COOKBOOK_TLS_CHECK.ok(await probe(caFile))) return;
+    if (Date.now() >= nextProgress) {
+      log(
+        `waiting ${Math.round((Date.now() - started) / 1000)} s for the Cookbook TLS listener: ` +
+          `${COOKBOOK_TLS_CHECK.port}${COOKBOOK_TLS_CHECK.path} without the key`,
+      );
+      nextProgress += PROGRESS_EVERY_MS;
+    }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  throw new Error(
+    `not ready within ${READY_BUDGET_MS / 1000} s: ${COOKBOOK_TLS_CHECK.port}${COOKBOOK_TLS_CHECK.path} over TLS ` +
+      `(expected ${COOKBOOK_TLS_CHECK.expect} without the service key)`,
+  );
 }
 
 // Raw TCP piping keeps every request and response byte unchanged.
@@ -600,76 +768,201 @@ function startProxy() {
   });
 }
 
-function killChildren() {
-  agentRun?.child.kill();
-  coreChild?.kill();
+// What can be missing before anything starts: the nexus-core binary and the
+// agent's files. Returns what the start needs.
+function defaultPreflight(root) {
+  const coreExe = binaryPath("nexus-core");
+  const missing = missingBinaries([coreExe]);
+  if (missing.length) throw new Error(missing.map((p) => missingBinaryMessage(p)).join("\n"));
+  const spec = agentSpawn(root, null);
+  if (!existsSync(spec.args[0]) || !existsSync(join(spec.cwd, "node_modules"))) {
+    throw new Error(`the agent is not ready at ${spec.cwd} (index.js and node_modules must exist; run npm ci there first)`);
+  }
+  return { coreExe, spec };
 }
 
-async function onSignal(signal, code) {
-  if (stopping) return;
-  stopping = true;
-  log(`${signal}: stopping the replay stack`);
-  killChildren();
-  proxy?.close();
-  await stub?.close().catch(() => {});
-  removeRunDir(runDir);
-  process.exit(code);
+const defaultDeps = {
+  recordEnv,
+  preflight: defaultPreflight,
+  createModelStub,
+  runInitTls,
+  assertCookbookCa,
+  startBinary,
+  startAgent,
+  waitForChecks,
+  waitForCookbookTls,
+  startProxy,
+};
+
+// ---- starting and stopping the stack ------------------------------------------------------
+
+const activeStops = new Set();
+const STOP_BOUND_MS = 5000;
+
+// Whether `child` has ended: already, or within `bound` ms of `closed`
+// settling. A child that never started counts as ended.
+async function waitClosed(child, closed, bound) {
+  if (!child || child.pid === undefined && child.exitCode !== undefined) return true;
+  if (child.exitCode !== null && child.exitCode !== undefined) return true;
+  if (child.signalCode) return true;
+  if (!closed) return true;
+  let timer;
+  const result = await Promise.race([
+    closed.then(() => true),
+    new Promise((resolvePromise) => (timer = setTimeout(() => resolvePromise(false), bound))),
+  ]);
+  clearTimeout(timer);
+  return result;
 }
 
-// Manual runs only: Rust Anything's taskkill /F never reaches these handlers.
-process.on("SIGINT", () => void onSignal("SIGINT", 130));
-process.on("SIGTERM", () => void onSignal("SIGTERM", 143));
+// Starts the whole replay stack and returns `{ localAppData, paths, root, stop }`
+// once everything is ready (the proxy on 18005 included).
+//
+// Options:
+//   root              record env root (default: the Stage 0 test root, NEXUS_TEST_ROOT)
+//   localAppData      a profile folder the caller owns. It must pass
+//                     `assertCallerProfile` (absolute, not the real profile, no
+//                     stale vectors) and is NEVER deleted by `stop`. Without it
+//                     the starter makes, and removes, its own run folder.
+//   beforeCoreStart   async ({ localAppData, root, paths }) called after the
+//                     fixed sessions are written and the Cookbook certificate
+//                     is checked, before nexus-core starts. `SessionStore` reads
+//                     its file only at start, so this is where extra sessions
+//                     can be added to `paths.sessionsFile` (version 1 format).
+//   realLocalAppData  the real profile to refuse (default: %LOCALAPPDATA%)
+//   stopBoundMs       how long `stop` waits for each child to close (default 5000)
+//   deps, log         test seams
+// Any failure, including the hook's, stops everything started and removes the
+// starter's own folder before the error (redacted) is thrown. `stop` is
+// idempotent.
+export async function startReplayStack(options = {}) {
+  const {
+    root = testRoot(),
+    localAppData,
+    realLocalAppData = process.env.LOCALAPPDATA,
+    beforeCoreStart,
+    log: say = log,
+    stopBoundMs = STOP_BOUND_MS,
+  } = options;
+  const d = { ...defaultDeps, ...options.deps };
+  let secrets = [];
+  let ownedDir;
+  let core;
+  let coreExited = false;
+  let coreClosed;
+  let agent;
+  let stub;
+  let proxy;
+  let stopPromise;
 
-export async function main() {
+  // Kills the children, waits (bounded) for each to close, and only then
+  // removes the starter's own folder, so no child still holds files in it. A
+  // child that does not close in time is reported, never ignored, and the
+  // folder is left in place. Resolves to whether everything stopped cleanly.
+  const stop = () => {
+    stopPromise ??= (async () => {
+      activeStops.delete(stop);
+      agent?.child.kill();
+      core?.kill();
+      proxy?.close();
+      const closed = await Promise.all([
+        waitClosed(agent?.child, agent?.closed, stopBoundMs),
+        waitClosed(core, coreClosed, stopBoundMs),
+      ]);
+      await stub?.close().catch(() => {});
+      const clean = closed.every(Boolean);
+      if (clean) removeRunDir(ownedDir);
+      else say("a child did not stop in time; its run folder is left in place");
+      return clean;
+    })();
+    return stopPromise;
+  };
+  activeStops.add(stop);
+  const running = () => {
+    if (coreExited) throw new Error("nexus-core exited");
+    if (agent?.exited()) throw new Error("the agent exited");
+  };
+
   try {
-    // recordEnv's errors name files and variables, never their values.
-    const root = testRoot();
-    const values = recordEnv(root);
+    const values = d.recordEnv(root);
     assertReplayDb(values.MONGO_URI_RECORD);
-    const secrets = childSecrets(values);
+    secrets = childSecrets(values);
 
-    const coreExe = binaryPath("nexus-core");
-    const missing = missingBinaries([coreExe]);
-    if (missing.length) throw new Error(missing.map((p) => missingBinaryMessage(p)).join("\n"));
-    const spec = agentSpawn(root, null);
-    if (!existsSync(spec.args[0]) || !existsSync(join(spec.cwd, "node_modules"))) {
-      throw new Error(`the agent is not ready at ${spec.cwd} (index.js and node_modules must exist; run npm ci there first)`);
+    const callerProfile = localAppData === undefined ? undefined : assertCallerProfile(localAppData, realLocalAppData);
+    const pre = d.preflight(root) ?? {};
+    const coreExe = pre.coreExe ?? binaryPath("nexus-core");
+
+    let profile = callerProfile;
+    if (profile === undefined) {
+      profile = freshRunDir();
+      ownedDir = profile;
     }
+    const paths = runPaths(profile);
+    const spec = pre.spec ?? agentSpawn(root, paths);
+    for (const dir of [paths.tmpDir, paths.uploadsDir, paths.cookbookStateDir]) mkdirSync(dir, { recursive: true });
+    writeSessionsFile(paths, realLocalAppData, tmpdir(), { callerOwned: callerProfile !== undefined });
+    say(`isolated profile ready: ${paths.profile}`);
 
-    runDir = freshRunDir();
-    const paths = runPaths(runDir);
-    mkdirSync(paths.tmpDir, { recursive: true });
-    mkdirSync(paths.uploadsDir, { recursive: true });
-    writeSessionsFile(paths);
-    log(`isolated profile ready: ${paths.profile}`);
+    // The certificate must exist and be sound before nexus-core starts.
+    await d.runInitTls(coreExe, paths.cookbookStateDir, { secrets });
+    const caFile = cookbookCaFile(paths.cookbookStateDir);
+    d.assertCookbookCa(caFile);
+    say("Cookbook certificate ready");
 
-    stub = await createModelStub({ port: OLLAMA_PORT });
-    log(`model stub on ${OLLAMA_PORT}`);
+    await beforeCoreStart?.({ localAppData: profile, root, paths });
 
-    const core = startBinary("nexus-core", coreExe, coreArgs(root, paths), {
+    stub = await d.createModelStub({ port: OLLAMA_PORT });
+    say(`model stub on ${OLLAMA_PORT}`);
+
+    const started = d.startBinary("nexus-core", coreExe, coreArgs(root, paths), {
       env: coreChildEnv(values, paths),
       secrets,
     });
-    coreChild = core.child;
-    coreChild.on("close", () => (coreExited = true));
-    await core.ready;
-    log(
+    core = started.child;
+    coreClosed = new Promise((resolvePromise) => core.on("close", () => {
+      coreExited = true;
+      resolvePromise();
+    }));
+    await started.ready;
+    say(
       `nexus-core auth on ${AUTH_PORT}, chat on ${CHAT_PORT}, cookbook on ${COOKBOOK_PORT}` +
         ` (TLS ${COOKBOOK_TLS_PORT}), vectors on ${VECTORS_PORT}, gateway on ${GATEWAY_PORT}`,
     );
-    await waitForChecks(CORE_CHECKS, "nexus-core on its record ports");
+    await d.waitForChecks(CORE_CHECKS, "nexus-core on its record ports", running);
+    await d.waitForCookbookTls(caFile, running);
+    say(`Cookbook TLS listener on ${COOKBOOK_TLS_PORT}: keyless ${COOKBOOK_TLS_CHECK.path} -> ${COOKBOOK_TLS_CHECK.expect}`);
 
-    agentRun = startAgent(spec, agentEnv(values, paths), secrets);
-    await waitForChecks(AGENT_CHECKS, `the agent on ${AGENT_PORT}`);
-    log(`agent on ${AGENT_PORT}`);
-    await waitForChecks(GATEWAY_CHECKS, `gateway on ${GATEWAY_PORT}`);
+    agent = d.startAgent(spec, agentEnv(values, paths), secrets);
+    await d.waitForChecks(AGENT_CHECKS, `the agent on ${AGENT_PORT}`, running);
+    say(`agent on ${AGENT_PORT}`);
+    await d.waitForChecks(GATEWAY_CHECKS, `gateway on ${GATEWAY_PORT}`, running);
 
-    proxy = await startProxy();
+    proxy = await d.startProxy();
+    return { localAppData: profile, paths, root, stop };
+  } catch (error) {
+    const clean = await stop();
+    const note = clean ? "" : " (a child did not stop in time and its run folder was left in place)";
+    throw new Error(redactSecrets(error?.message ?? String(error), secrets) + note);
+  }
+}
+
+export async function main() {
+  let stopping = false;
+  const onSignal = async (signal, code) => {
+    if (stopping) return;
+    stopping = true;
+    log(`${signal}: stopping the replay stack`);
+    await Promise.all([...activeStops].map((stop) => stop()));
+    process.exit(code);
+  };
+  // Manual runs only: Rust Anything's taskkill /F never reaches these handlers.
+  process.on("SIGINT", () => void onSignal("SIGINT", 130));
+  process.on("SIGTERM", () => void onSignal("SIGTERM", 143));
+  try {
+    await startReplayStack();
     console.log("ready");
   } catch (error) {
-    killChildren();
-    log(`failed: ${redactSecrets(error.message)}`);
-    removeRunDir(runDir);
+    log(`failed: ${error.message}`);
     process.exit(1);
   }
 }

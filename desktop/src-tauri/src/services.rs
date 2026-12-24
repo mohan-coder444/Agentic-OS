@@ -307,15 +307,17 @@ impl Health {
                 detail,
             };
         }
-        let cookbook_warning = cookbook
-            .busy_detail("Cookbook", COOKBOOK_PORT)
-            .or_else(|| cookbook.unavailable_detail("Cookbook", COOKBOOK_PORT));
+        let cookbook_busy = cookbook.busy_detail("Cookbook", COOKBOOK_PORT);
+        // Without a usable configuration the Cookbook cannot start, so only
+        // a port held by something else is worth reporting.
         if let Some(detail) = config_detail {
             return Status {
                 reachable: false,
-                detail: append_cookbook_warning(detail, cookbook_warning.as_deref()),
+                detail: append_cookbook_warning(detail, cookbook_busy.as_deref()),
             };
         }
+        let cookbook_warning =
+            cookbook_busy.or_else(|| cookbook.unavailable_detail("Cookbook", COOKBOOK_PORT));
         let mut status = self.status().await;
         status.detail = append_cookbook_warning(status.detail, cookbook_warning.as_deref());
         status

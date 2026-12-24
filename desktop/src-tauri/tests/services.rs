@@ -1855,6 +1855,20 @@ async fn health_status_precedence_is_gateway_then_auth_then_chat() {
     assert_eq!(status.detail, "Choose the Nexus AI project folder first.");
     assert_eq!(hit_counts(&hits), [0, 0, 0, 0], "not even probed");
 
+    // Without a usable configuration the Cookbook cannot start, so a
+    // starting listener adds no warning to the configuration detail.
+    let status = health
+        .status_with_states(
+            GatewayState::Listening,
+            CoreState::Listening,
+            CoreState::Listening,
+            CoreState::Starting,
+            Some("Choose the Nexus AI project folder first.".to_string()),
+        )
+        .await;
+    assert!(!status.reachable);
+    assert_eq!(status.detail, "Choose the Nexus AI project folder first.");
+
     // Both listening with a loaded configuration: the four probes decide.
     let status = health
         .status_with_states(

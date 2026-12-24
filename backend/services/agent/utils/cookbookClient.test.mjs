@@ -17,6 +17,7 @@ import https from "node:https";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { cookbookFetch, cookbookServiceUrl } from "./cookbookClient.js";
 
 const client = new URL("./cookbookClient.js", import.meta.url).href;
 const targetDir = process.env.CARGO_TARGET_DIR || "C:\\nexus-target\\stage3";
@@ -250,4 +251,77 @@ test("missing_extra_ca_fails_closed", async (t) => {
   await settle();
   assert.equal(result.ok, false, JSON.stringify(result));
   assert.equal(server.requests.length, 0, "an unverified listener never sees the service key");
+});
+
+// ── No implicit fallback: the URL comes only from the environment ──────────
+//
+// Stage 4 forbids falling back to plaintext (design §"never fall back to
+// plaintext"): when COOKBOOK_SERVICE_URL is missing or blank the client must
+// fail closed before any fetch, so no request — and no service key — can
+// reach a default HTTP target nobody configured. An explicitly configured
+// legacy HTTP URL (docker-compose.record.yml) still works. These cases mock
+// the global fetch, so "no fetch happened" is observed directly.
+
+const NOT_CONFIGURED = "COOKBOOK_SERVICE_URL is not configured";
+
+/** Installs a recording fetch mock and restores fetch/env afterwards. */
+function mockFetch(t) {
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  const originalUrl = process.env.COOKBOOK_SERVICE_URL;
+  const originalKey = process.env.NEXUS_SERVICE_KEY;
+  globalThis.fetch = async (...args) => {
+    calls.push(args);
+    return { ok: true, status: 200 };
+  };
+  process.env.NEXUS_SERVICE_KEY = "test-service-key";
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    if (originalUrl === undefined) delete process.env.COOKBOOK_SERVICE_URL;
+    else process.env.COOKBOOK_SERVICE_URL = originalUrl;
+    if (originalKey === undefined) delete process.env.NEXUS_SERVICE_KEY;
+    else process.env.NEXUS_SERVICE_KEY = originalKey;
+  });
+  return calls;
+}
+
+test("missing_service_url_fails_closed_without_fetch", async (t) => {
+  const calls = mockFetch(t);
+  delete process.env.COOKBOOK_SERVICE_URL;
+
+  assert.throws(() => cookbookServiceUrl(), { message: NOT_CONFIGURED });
+  await assert.rejects(() => cookbookFetch("/serve/active", { timeoutMs: 1000 }), {
+    message: NOT_CONFIGURED,
+  });
+  assert.equal(calls.length, 0, "nothing may be sent when the URL is not configured");
+});
+
+test("blank_service_url_fails_closed_without_fetch", async (t) => {
+  const calls = mockFetch(t);
+
+  for (const blank of ["", "   ", "\t\n"]) {
+    process.env.COOKBOOK_SERVICE_URL = blank;
+    assert.throws(() => cookbookServiceUrl(), { message: NOT_CONFIGURED });
+    await assert.rejects(() => cookbookFetch("/serve/active", { timeoutMs: 1000 }), {
+      message: NOT_CONFIGURED,
+    });
+  }
+  assert.equal(calls.length, 0, "nothing may be sent when the URL is blank");
+});
+
+test("explicit_http_service_url_still_fetches", async (t) => {
+  const calls = mockFetch(t);
+  // The legacy record/rollback target, configured explicitly: trailing slash
+  // is stripped and the request keeps its key header, timeout and
+  // no-redirect policy exactly like the TLS path.
+  process.env.COOKBOOK_SERVICE_URL = "http://cookbook:8004/";
+
+  const response = await cookbookFetch("/serve/models", { timeoutMs: 1234 });
+  assert.equal(response.status, 200);
+  assert.equal(calls.length, 1);
+  const [url, options] = calls[0];
+  assert.equal(url, "http://cookbook:8004/serve/models");
+  assert.equal(options.headers["x-nexus-service-key"], "test-service-key");
+  assert.equal(options.redirect, "error");
+  assert.ok(options.signal instanceof AbortSignal, "a timeout signal is passed");
 });

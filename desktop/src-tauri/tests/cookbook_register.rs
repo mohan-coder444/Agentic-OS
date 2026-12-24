@@ -792,6 +792,31 @@ async fn auto_register_after_download_marks_job_done_with_ollama_name() {
 }
 
 #[tokio::test]
+async fn auto_register_after_segmented_download_sets_ollama_name() {
+    let h = Harness::new("auto-segmented");
+    let content: Vec<u8> = (0..3_000_000u32).map(|n| (n % 251) as u8).collect();
+    let hub = Arc::new(MiniHub::new(vec![("model-q4_0.gguf", content.as_slice())]));
+    let cfg = DownloadConfig {
+        shutdown_timeout: Duration::from_millis(600),
+        free_space: Arc::new(|_| u64::MAX),
+        segment_threshold: 1024,
+        ..DownloadConfig::default()
+    };
+    let manager = Arc::new(DownloadManager::new(
+        h.store.clone(),
+        hub,
+        h.fake.clone(),
+        h.registrar.clone(),
+        cfg,
+    ));
+    let id = manager.start("org/model-GGUF", None, None).await.unwrap();
+    let view = wait_terminal(&manager, &id).await;
+    assert_eq!(view["status"], "done", "{view}");
+    assert_eq!(view["ollama_name"], "cb-model-q4-0", "{view}");
+    manager.shutdown().await;
+}
+
+#[tokio::test]
 async fn ollama_offline_leaves_download_done_with_retry_note() {
     let h = Harness::new("auto-offline");
     h.fake.set_reachable(false);
@@ -826,6 +851,32 @@ async fn existing_blob_is_not_reuploaded() {
     assert_eq!(name, "cb-model-q4-0");
     assert_eq!(h.fake.push_calls(), 0);
     assert_eq!(h.fake.create_calls(), 1);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn register_waits_out_a_transient_writer_on_the_file() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let h = Harness::new("busy-writer");
+    let file = h.write_file("org/model", "model-q4_0.gguf", b"freshly written");
+    // A scanner or leftover writer: write access, shares everything.
+    let busy = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(7)
+        .open(&file)
+        .expect("busy handle");
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        drop(busy);
+    });
+    let job = job_handle("org/model");
+    let name = h
+        .registrar
+        .register("org/model", &file, RegisterMode::Auto, &job)
+        .await
+        .expect("register after the writer closes");
+    assert_eq!(name, "cb-model-q4-0");
 }
 
 #[tokio::test]

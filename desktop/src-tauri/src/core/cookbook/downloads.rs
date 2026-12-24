@@ -1328,14 +1328,18 @@ fn ensure_dir(path: &Path) -> io::Result<File> {
 }
 
 fn pin_parents(base: &Path, file: &Path) -> Outcome<Vec<File>> {
-    let mut dir = base.to_path_buf();
-    let mut handles = Vec::new();
-    for part in file
+    let relative = file
         .parent()
         .ok_or(Failure::Invalid)?
         .strip_prefix(base)
-        .map_err(|_| Failure::Invalid)?
-    {
+        .map_err(|_| Failure::Invalid)?;
+    Ok(pin_relative(base, relative)?)
+}
+
+fn pin_relative(base: &Path, relative: &Path) -> io::Result<Vec<File>> {
+    let mut dir = base.to_path_buf();
+    let mut handles = Vec::new();
+    for part in relative {
         dir.push(part);
         handles.push(ensure_dir(&dir)?);
     }
@@ -1383,12 +1387,16 @@ pub(crate) fn open_managed_file(root: &Path, path: &Path) -> io::Result<(Vec<Fil
             "invalid managed file path",
         ));
     }
-    let mut parents = pin_parents(root, path).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "file is outside managed storage",
-        )
-    })?;
+    let mut parents = path
+        .parent()
+        .and_then(|parent| parent.strip_prefix(root).ok())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file is outside managed storage",
+            )
+        })
+        .and_then(|relative| pin_relative(root, relative))?;
     let file = checked_file(path, false)?;
     parents.push(root_handle);
     Ok((parents, file))

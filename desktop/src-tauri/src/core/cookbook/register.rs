@@ -182,10 +182,7 @@ impl Registrar {
             return Err(RegisterError::Cancelled);
         }
         let root = self.store.paths().root();
-        let (_parents, file_handle) =
-            super::downloads::open_managed_file(root, file).map_err(|_| {
-                RegisterError::Failed("could not safely open the managed GGUF file".into())
-            })?;
+        let (_parents, file_handle) = open_managed_file(root, file, job).await?;
         let (digest, size) = hash_file(
             file_handle.try_clone().map_err(|_| {
                 RegisterError::Failed("could not safely open the managed GGUF file".into())
@@ -558,6 +555,43 @@ fn from_digest(modelfile: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// How long a freshly written file may stay busy (a virus scanner or indexer
+/// holding it) before registration gives up.
+const OPEN_ATTEMPTS: u32 = 40;
+const OPEN_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Opens the managed file read-only with writers and deletion denied. Only a
+/// Windows sharing or lock violation is retried; every other failure, and the
+/// safety checks themselves, are final on the first attempt.
+async fn open_managed_file(
+    root: &Path,
+    file: &Path,
+    job: &JobHandle,
+) -> Result<(Vec<std::fs::File>, std::fs::File), RegisterError> {
+    let mut attempt = 1;
+    loop {
+        match super::downloads::open_managed_file(root, file) {
+            Ok(opened) => return Ok(opened),
+            Err(error)
+                if attempt < OPEN_ATTEMPTS
+                    && cfg!(windows)
+                    && matches!(error.raw_os_error(), Some(32 | 33)) =>
+            {
+                if job.is_cancelled() {
+                    return Err(RegisterError::Cancelled);
+                }
+                attempt += 1;
+                tokio::time::sleep(OPEN_RETRY_DELAY).await;
+            }
+            Err(_) => {
+                return Err(RegisterError::Failed(
+                    "could not safely open the managed GGUF file".into(),
+                ));
+            }
+        }
+    }
 }
 
 /// Hashes the managed file off the async runtime (8 MiB chunks, RC3's

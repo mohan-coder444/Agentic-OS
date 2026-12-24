@@ -216,7 +216,7 @@ test("post-launch check calls proxied cookbook /api through the gateway", async 
   assert.deepEqual(new Set(paths), new Set(["/auth/me", "/auth/api", "/chat/api", "/cookbook/api"]));
 });
 
-test("waitForEmbeddedGateway succeeds when both services are up and /auth/me eventually answers 401", async () => {
+test("waitForEmbeddedGateway succeeds when all three services are up and /auth/me eventually answers 401", async () => {
   let attempts = 0;
   const ok = await waitForEmbeddedGateway({
     timeoutMs: 5000,

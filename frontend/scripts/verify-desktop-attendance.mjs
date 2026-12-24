@@ -695,7 +695,7 @@ async function main() {
       if (!embeddedUp) {
         fail(
           "embedded gateway answers",
-          `${GATEWAY} did not answer /auth/me (401 or 200), /auth/api and /chat/api (200) within 30 s of launch`,
+          `${GATEWAY} did not answer /auth/me (401 or 200), /auth/api, /chat/api and /cookbook/api (200) within 30 s of launch`,
         );
         throw new Error("embedded-gateway-missing");
       }

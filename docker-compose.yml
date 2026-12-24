@@ -1,6 +1,7 @@
 version: "3.8"
 services:
   redis:
+    profiles: ["legacy", "legacy-gateway"]
     image: redis:7-alpine
     # Loopback only: Redis holds sessions, memory and rate limits (spec §4.5).
     command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?Set REDIS_PASSWORD in the root .env}"]
@@ -102,6 +103,7 @@ services:
     restart: unless-stopped
 
   agent:
+    profiles: ["legacy", "legacy-gateway"]
     build:
       context: ./backend
       dockerfile: ./services/agent/Dockerfile
@@ -136,6 +138,7 @@ services:
     restart: unless-stopped
 
   chromadb:
+    profiles: ["legacy", "legacy-gateway"]
     image: chromadb/chroma:latest
     ports:
       - "127.0.0.1:8100:8000"

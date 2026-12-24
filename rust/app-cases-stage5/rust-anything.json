@@ -1,0 +1,52 @@
+{
+  "schema": "rust-anything/app-cases@1",
+  "name": "start-rc3",
+  "run": [
+    "node",
+    "rust/stage0/start-rc3.mjs"
+  ],
+  "normalize": [
+    "timestamps",
+    "uuids"
+  ],
+  "normalizers": {
+    "objectid": "[0-9a-f]{24}",
+    "resetin": "resetIn\\W+(?:60|[1-5][0-9]|[1-9])\\b",
+    "retryin": "Try again in (?:60|[1-5][0-9]|[1-9])s",
+    "upload": "\\d{13}-"
+  },
+  "timeout_secs": 300,
+  "http": {
+    "port": 18005,
+    "ready_secs": 180,
+    "ready_request": "GET /api"
+  },
+  "effects": {
+    "db_reset": "node rust/stage5/seed-record-db.mjs",
+    "db_dump": "node rust/stage0/dump-test-db.mjs"
+  },
+  "recorded": [
+    "300-search-rate-limit-sixth-call-429-call1",
+    "301-search-rate-limit-sixth-call-429-call2",
+    "302-search-rate-limit-sixth-call-429-call3",
+    "303-search-rate-limit-sixth-call-429-call4",
+    "304-search-rate-limit-sixth-call-429-call5",
+    "305-search-rate-limit-sixth-call-429-call6",
+    "306-memory-reused-within-conversation-turn1",
+    "307-memory-reused-within-conversation-turn2",
+    "308-vector-ingest-ok-ingest",
+    "309-vector-ingest-ok-search-own",
+    "310-vector-search-other-user-empty",
+    "311-vector-metadata-cannot-set-owner-ingest",
+    "312-vector-metadata-cannot-set-owner-search-as-a",
+    "313-vector-foreign-write-lands-under-writer",
+    "314-vector-k-respected-ingest",
+    "315-vector-k-respected-k1",
+    "316-vector-k-respected-k5",
+    "317-vector-docs-count-after-ingest",
+    "318-upload-pdf-chunks-counted-upload",
+    "319-upload-pdf-chunks-counted-docs",
+    "320-vector-embedder-down-503-ingest",
+    "321-vector-embedder-down-503-search"
+  ]
+}

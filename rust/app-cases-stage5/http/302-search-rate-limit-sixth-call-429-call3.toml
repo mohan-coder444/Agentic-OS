@@ -1,0 +1,22 @@
+recorded_path = "/agent/run"
+[request]
+method = "POST"
+path = "/agent/run"
+body = '{"prompt":"stage5 search rate marker 3","agent":"search"}'
+
+[request.headers]
+Content-Type = "application/json"
+Cookie = "sessionId=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VySWQiOiJyZWNvcmQtYSIsIm5hbWUiOiJSZWNvcmQgQSIsImVtYWlsIjoiYUByZWNvcmQubG9jYWwiLCJhdmF0YXIiOiIiLCJzaWQiOiJyZWMtc2Vzc2lvbi1hIiwiaWF0IjoxNzk2OTQ3MjAwLCJleHAiOjE4OTM0NTYwMDB9.epN25CHIMNRswjDnFzd1japRhR2JMlxjW8VaNpHX1rs"
+
+[response]
+status = 503
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "Origin"
+
+[flow]
+expect_status = 503

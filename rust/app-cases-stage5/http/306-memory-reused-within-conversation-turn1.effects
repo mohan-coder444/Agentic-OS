@@ -1,0 +1,4 @@
+db
+conversations	{"__v":0,"_id":"id1","createdAt":"<date>","title":"stage5 memory","updatedAt":"<date>","userId":"record-a"}
+messages	{"__v":0,"_id":"id2","artifacts":[],"content":"stage5 memory first question","conversationId":"id1","createdAt":"<date>","role":"user","updatedAt":"<date>"}
+messages	{"__v":0,"_id":"id3","artifacts":[],"content":"stub:3498fbb9915d","conversationId":"id1","createdAt":"<date>","role":"assistant","updatedAt":"<date>"}

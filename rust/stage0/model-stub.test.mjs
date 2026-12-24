@@ -309,3 +309,18 @@ test("each stub instance starts from the pinned tags", async (t) => {
   assert.deepEqual(await tags(first), ["qwen2.5-coder:3b"]);
   assert.deepEqual(await tags(second), ["qwen2.5-coder:3b", "nomic-embed-text:latest"]);
 });
+
+test("embed answers 500 only when an input carries the failure marker", async (t) => {
+  const own = await startStub(t);
+  const ok = await send(own, "POST", "/api/embed", { model: "nomic-embed-text", input: ["plain text"] });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.body.embeddings.length, 1);
+  const failed = await send(own, "POST", "/api/embed", { model: "nomic-embed-text", input: ["plain", "x stub-embed-fail y"] });
+  assert.equal(failed.status, 500);
+  assert.equal(typeof failed.body.error, "string");
+  const single = await send(own, "POST", "/api/embed", { model: "nomic-embed-text", input: "stub-embed-fail" });
+  assert.equal(single.status, 500);
+  // The marker has no effect on any other route.
+  const generated = await send(own, "POST", "/api/generate", { model: "qwen2.5-coder:3b", prompt: "stub-embed-fail" });
+  assert.equal(generated.status, 200);
+});

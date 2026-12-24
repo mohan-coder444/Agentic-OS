@@ -7,6 +7,7 @@ import { isMainScript } from "../stage3/is-main.mjs";
 // and a run that deletes a model never leaks that deletion into the next run.
 const MODELS = ["qwen2.5-coder:3b", "nomic-embed-text:latest"];
 const EMBEDDING_SIZE = 768;
+export const EMBED_FAIL_MARKER = "stub-embed-fail";
 
 function sha256(text) {
   return createHash("sha256").update(text).digest();
@@ -190,6 +191,11 @@ async function handle(req, res, state) {
   if (req.method === "POST" && path === "/api/embed") {
     const body = await readJson(req);
     const inputs = Array.isArray(body.input) ? body.input : [body.input];
+    // Stage 5 recording: an input carrying this marker makes the embedder fail.
+    // Ordinary inputs never contain it, so every earlier suite is unchanged.
+    if (inputs.some((input) => String(input).includes(EMBED_FAIL_MARKER))) {
+      return send(res, 500, { error: "stub embed failure" });
+    }
     return send(res, 200, { model: body.model ?? MODELS[1], embeddings: inputs.map(embeddingFor) });
   }
   send(res, 404, { error: "not found" });

@@ -1,0 +1,102 @@
+recorded_path = "/agent/upload"
+[request]
+method = "POST"
+path = "/agent/upload"
+body = """
+--RAFormBoundary0123\r
+Content-Disposition: form-data; name="file"; filename="stage5-chunks.pdf"\r
+Content-Type: application/pdf\r
+\r
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>
+endobj
+4 0 obj
+<< /Length 3390 >>
+stream
+BT /F1 8 Tf 10 TL 36 760 Td
+(Stage 5 chunk sample line 01 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 02 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 03 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 04 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 05 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 06 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 07 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 08 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 09 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 10 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 11 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 12 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 13 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 14 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 15 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 16 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 17 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 18 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 19 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 20 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 21 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 22 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 23 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 24 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 25 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 26 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 27 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 28 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 29 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 30 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 31 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 32 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 33 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 34 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 35 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 36 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 37 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 38 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 39 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+(Stage 5 chunk sample line 40 lorem ipsum dolor sit amet lorem ipsum dolor s) Tj T*
+ET
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000241 00000 n 
+0000003683 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+3753
+%%EOF
+\r
+--RAFormBoundary0123--\r
+"""
+
+[request.headers]
+Content-Type = "multipart/form-data; boundary=RAFormBoundary0123"
+Cookie = "sessionId=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJ1c2VySWQiOiJyZWNvcmQtYSIsIm5hbWUiOiJSZWNvcmQgQSIsImVtYWlsIjoiYUByZWNvcmQubG9jYWwiLCJhdmF0YXIiOiIiLCJzaWQiOiJyZWMtc2Vzc2lvbi1hIiwiaWF0IjoxNzk2OTQ3MjAwLCJleHAiOjE4OTM0NTYwMDB9.epN25CHIMNRswjDnFzd1japRhR2JMlxjW8VaNpHX1rs"
+
+[response]
+status = 200
+optional_headers = []
+
+[response.headers]
+access-control-allow-credentials = "true"
+content-type = "application/json; charset=utf-8"
+etag = "[..]"
+vary = "Origin"
+
+[flow]
+expect_status = 200

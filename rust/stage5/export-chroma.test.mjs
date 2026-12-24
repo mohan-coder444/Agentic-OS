@@ -47,10 +47,10 @@ function run(url, out) {
   });
 }
 
-function runCompare(chroma, core, out) {
+function runCompare(chroma, core, out, extraArgs = []) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [
-      compareScript, '--chroma', chroma, '--core', core, '--export', out,
+      compareScript, '--chroma', chroma, '--core', core, '--export', out, ...extraArgs,
     ], {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -357,6 +357,196 @@ test('compare rejects a bad manifest hash and an empty Cortex export', async (t)
     assert.match(result.stderr, /Vector comparison failed safely/);
   }
   assert.equal(requests, 0);
+});
+
+test('equivalence mode compares ordered documents and accepts only near-equal f32 distances', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'nexus-vector-equivalent-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const records = [
+    { id: 'a', document: 'alpha', metadata: { userId: 'synthetic-user' }, embedding: [0, 0] },
+    { id: 'b', document: 'shared', metadata: { userId: 'synthetic-user' }, embedding: [0.001, 0] },
+    { id: 'c', document: 'shared', metadata: { userId: 'synthetic-user' }, embedding: [0.0009, 0] },
+  ];
+  const bytes = Buffer.from(JSON.stringify({
+    collection: 'cortex_docs', embedder: 'mistral', dimension: 2, records,
+  }));
+  await writeFile(path.join(dir, 'cortex_docs.export.json'), bytes);
+  await writeFile(path.join(dir, 'manifest.json'), JSON.stringify({
+    count: records.length, dimension: 2, embedder: 'mistral',
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+  }));
+  const coreCalls = [];
+  let chromaAskedForDocuments = false;
+  const chroma = await listen(t, async (req, res) => {
+    if (req.method === 'GET') return json(res, [{ id: 'synthetic-collection', name: 'cortex_docs' }]);
+    const body = await requestBody(req);
+    chromaAskedForDocuments = !body.include || body.include.includes('documents');
+    return json(res, { ids: [['a', 'c', 'b']], documents: [['alpha', 'shared', 'shared']] });
+  });
+  const core = await listen(t, async (req, res) => {
+    const body = await requestBody(req);
+    coreCalls.push(body);
+    return body.idsOnly
+      ? json(res, { ids: ['a', 'b', 'c'] })
+      : json(res, { documents: ['alpha', 'shared', 'shared'] });
+  });
+  const result = await runCompare(chroma, core, dir, ['--verify-equivalence']);
+  assert.equal(result.code, 0, `${result.stdout}${result.stderr}`);
+  assert.match(result.stdout, /^3 queries, 0 strict matches, 3 equivalent, 0 failures\n$/);
+  assert.equal(chromaAskedForDocuments, true);
+  assert.equal(coreCalls.length, 6);
+  assert.equal(coreCalls.filter((body) => body.idsOnly === undefined).length, 3);
+  assert.doesNotMatch(`${result.stdout}${result.stderr}`, /alpha|shared|synthetic/);
+});
+
+test('equivalence mode counts exact ordered IDs as strict matches', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'nexus-vector-equivalence-strict-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const records = [{
+    id: 'a', document: 'synthetic document', metadata: { userId: 'owner' }, embedding: [0, 1],
+  }];
+  const bytes = Buffer.from(JSON.stringify({
+    collection: 'cortex_docs', embedder: 'mistral', dimension: 2, records,
+  }));
+  await writeFile(path.join(dir, 'cortex_docs.export.json'), bytes);
+  await writeFile(path.join(dir, 'manifest.json'), JSON.stringify({
+    count: 1, dimension: 2, embedder: 'mistral',
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+  }));
+  const chroma = await listen(t, async (req, res) => req.method === 'GET'
+    ? json(res, [{ id: 'synthetic-collection', name: 'cortex_docs' }])
+    : json(res, { ids: [['a']], documents: [['synthetic document']] }));
+  const core = await listen(t, async (req, res) => {
+    const body = await requestBody(req);
+    return body.idsOnly ? json(res, { ids: ['a'] })
+      : json(res, { documents: ['synthetic document'] });
+  });
+  const result = await runCompare(chroma, core, dir, ['--verify-equivalence']);
+  assert.equal(result.code, 0);
+  assert.match(result.stdout, /^1 queries, 1 strict matches, 0 equivalent, 0 failures\n$/);
+  assert.doesNotMatch(`${result.stdout}${result.stderr}`, /synthetic document|synthetic-collection/);
+});
+
+test('equivalence mode counts document mismatches and rejects out-of-owner IDs', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'nexus-vector-equivalence-invalid-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const records = ['a', 'b', 'c'].map((id) => ({
+    id, document: `doc-${id}`, metadata: { userId: 'synthetic-owner' }, embedding: [0, 0],
+  }));
+  const bytes = Buffer.from(JSON.stringify({
+    collection: 'cortex_docs', embedder: 'mistral', dimension: 2, records,
+  }));
+  await writeFile(path.join(dir, 'cortex_docs.export.json'), bytes);
+  await writeFile(path.join(dir, 'manifest.json'), JSON.stringify({
+    count: records.length, dimension: 2, embedder: 'mistral',
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+  }));
+  let coreIds = ['a', 'b', 'c'];
+  const chroma = await listen(t, async (req, res) => {
+    if (req.method === 'GET') return json(res, [{ id: 'synthetic-collection', name: 'cortex_docs' }]);
+    return json(res, { ids: [['a', 'b', 'c']], documents: [['doc-a', 'wrong text', 'doc-c']] });
+  });
+  const core = await listen(t, async (req, res) => {
+    const body = await requestBody(req);
+    return body.idsOnly ? json(res, { ids: coreIds })
+      : json(res, { documents: ['doc-a', 'doc-b', 'doc-c'] });
+  });
+  const mismatch = await runCompare(chroma, core, dir, ['--verify-equivalence']);
+  assert.equal(mismatch.code, 1);
+  assert.match(mismatch.stdout, /^3 queries, 0 strict matches, 0 equivalent, 3 failures\n$/);
+  assert.doesNotMatch(`${mismatch.stdout}${mismatch.stderr}`, /wrong text|doc-[abc]|synthetic/);
+
+  coreIds = ['a', 'foreign-id', 'c'];
+  const ownerMismatch = await runCompare(chroma, core, dir, ['--verify-equivalence']);
+  assert.equal(ownerMismatch.code, 2);
+  assert.match(ownerMismatch.stderr, /Vector comparison failed safely/);
+  assert.doesNotMatch(`${ownerMismatch.stdout}${ownerMismatch.stderr}`, /foreign-id|doc-[abc]|synthetic/);
+});
+
+test('equivalence mode rejects a distance gap at or above the threshold', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'nexus-vector-equivalence-threshold-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const records = [
+    { id: 'a', document: 'alpha', metadata: { userId: 'owner' }, embedding: [0, 0] },
+    { id: 'b', document: 'shared', metadata: { userId: 'owner' }, embedding: [0.01, 0] },
+    { id: 'c', document: 'shared', metadata: { userId: 'owner' }, embedding: [0.02, 0] },
+  ];
+  const bytes = Buffer.from(JSON.stringify({
+    collection: 'cortex_docs', embedder: 'mistral', dimension: 2, records,
+  }));
+  await writeFile(path.join(dir, 'cortex_docs.export.json'), bytes);
+  await writeFile(path.join(dir, 'manifest.json'), JSON.stringify({
+    count: records.length, dimension: 2, embedder: 'mistral',
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+  }));
+  const chroma = await listen(t, async (req, res) => {
+    if (req.method === 'GET') return json(res, [{ id: 'synthetic-collection', name: 'cortex_docs' }]);
+    return json(res, { ids: [['a', 'c', 'b']], documents: [['alpha', 'shared', 'shared']] });
+  });
+  const core = await listen(t, async (req, res) => {
+    const body = await requestBody(req);
+    return body.idsOnly ? json(res, { ids: ['a', 'b', 'c'] })
+      : json(res, { documents: ['alpha', 'shared', 'shared'] });
+  });
+  const result = await runCompare(chroma, core, dir, ['--verify-equivalence']);
+  assert.equal(result.code, 1);
+  assert.match(result.stdout, /^3 queries, 0 strict matches, 0 equivalent, 3 failures\n$/);
+});
+
+async function writeSyntheticExport(t, records) {
+  const dir = await mkdtemp(path.join(tmpdir(), 'nexus-vector-equivalence-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const bytes = Buffer.from(JSON.stringify({
+    collection: 'cortex_docs', embedder: 'mistral', dimension: 2, records,
+  }));
+  await writeFile(path.join(dir, 'cortex_docs.export.json'), bytes);
+  await writeFile(path.join(dir, 'manifest.json'), JSON.stringify({
+    count: records.length, dimension: 2, embedder: 'mistral',
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+  }));
+  return dir;
+}
+
+test('equivalence mode fails when Rust and Chroma return different texts for different IDs', async (t) => {
+  const dir = await writeSyntheticExport(t, [
+    { id: 'a', document: 'alpha', metadata: { userId: 'owner' }, embedding: [0, 0] },
+    { id: 'b', document: 'bravo', metadata: { userId: 'owner' }, embedding: [0.001, 0] },
+    { id: 'c', document: 'charlie', metadata: { userId: 'owner' }, embedding: [0.0009, 0] },
+  ]);
+  const chroma = await listen(t, async (req, res) => req.method === 'GET'
+    ? json(res, [{ id: 'synthetic-collection', name: 'cortex_docs' }])
+    : json(res, { ids: [['a', 'c', 'b']], documents: [['alpha', 'charlie', 'bravo']] }));
+  const core = await listen(t, async (req, res) => {
+    const body = await requestBody(req);
+    return body.idsOnly ? json(res, { ids: ['a', 'b', 'c'] })
+      : json(res, { documents: ['alpha', 'bravo', 'charlie'] });
+  });
+  const result = await runCompare(chroma, core, dir, ['--verify-equivalence']);
+  assert.equal(result.code, 1);
+  assert.match(result.stdout, /^3 queries, 0 strict matches, 0 equivalent, 3 failures\n$/);
+  assert.doesNotMatch(`${result.stdout}${result.stderr}`, /alpha|bravo|charlie/);
+});
+
+test('default strict mode still fails on a result that equivalence mode accepts', async (t) => {
+  const dir = await writeSyntheticExport(t, [
+    { id: 'a', document: 'alpha', metadata: { userId: 'owner' }, embedding: [0, 0] },
+    { id: 'b', document: 'shared', metadata: { userId: 'owner' }, embedding: [0.001, 0] },
+    { id: 'c', document: 'shared', metadata: { userId: 'owner' }, embedding: [0.0009, 0] },
+  ]);
+  const chroma = await listen(t, async (req, res) => req.method === 'GET'
+    ? json(res, [{ id: 'synthetic-collection', name: 'cortex_docs' }])
+    : json(res, { ids: [['a', 'c', 'b']], documents: [['alpha', 'shared', 'shared']] }));
+  const core = await listen(t, async (req, res) => {
+    const body = await requestBody(req);
+    return body.idsOnly ? json(res, { ids: ['a', 'b', 'c'] })
+      : json(res, { documents: ['alpha', 'shared', 'shared'] });
+  });
+  const strict = await runCompare(chroma, core, dir);
+  assert.equal(strict.code, 1);
+  assert.match(strict.stdout, /^3 queries, 0 identical\n$/);
+  const equivalence = await runCompare(chroma, core, dir, ['--verify-equivalence']);
+  assert.equal(equivalence.code, 0);
+  assert.match(equivalence.stdout, /^3 queries, 0 strict matches, 3 equivalent, 0 failures\n$/);
 });
 
 async function readFileNames(directory) {

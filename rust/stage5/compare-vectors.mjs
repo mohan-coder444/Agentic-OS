@@ -4,14 +4,23 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 
 function parseArgs(argv) {
-  const parsed = {};
-  for (let index = 0; index < argv.length; index += 2) {
+  const parsed = { '--verify-equivalence': false };
+  for (let index = 0; index < argv.length;) {
     const key = argv[index];
+    if (key === '--verify-equivalence') {
+      if (parsed[key]) throw new Error('invalid arguments');
+      parsed[key] = true;
+      index += 1;
+      continue;
+    }
     if (!['--chroma', '--core', '--export'].includes(key)
-      || !argv[index + 1] || parsed[key]) throw new Error('invalid arguments');
+      || !argv[index + 1] || parsed[key] !== undefined) throw new Error('invalid arguments');
     parsed[key] = argv[index + 1];
+    index += 2;
   }
-  if (Object.keys(parsed).length !== 3) throw new Error('invalid arguments');
+  if (!parsed['--chroma'] || !parsed['--core'] || !parsed['--export']) {
+    throw new Error('invalid arguments');
+  }
   return parsed;
 }
 
@@ -58,6 +67,51 @@ function validateIds(ids, expected, owners) {
   return ids;
 }
 
+function documentsFromChroma(result, ids, recordsById) {
+  if (!Array.isArray(result?.documents) || !Array.isArray(result.documents[0])
+    || result.documents.length !== 1 || result.documents[0].length !== ids.length
+    || result.documents[0].some((document) => typeof document !== 'string')) {
+    throw new Error('invalid Chroma documents');
+  }
+  const documents = result.documents[0];
+  if (ids.some((id, index) => recordsById.get(id)?.document !== documents[index])) {
+    return null;
+  }
+  return documents;
+}
+
+function documentsFromCore(result, ids, recordsById) {
+  if (!Array.isArray(result?.documents) || result.documents.length !== ids.length
+    || result.documents.some((document) => typeof document !== 'string')) {
+    throw new Error('invalid core documents');
+  }
+  const documents = result.documents;
+  if (ids.some((id, index) => recordsById.get(id)?.document !== documents[index])) {
+    return null;
+  }
+  return documents;
+}
+
+function squaredL2F32(a, b) {
+  let total = Math.fround(0);
+  for (let index = 0; index < a.length; index += 1) {
+    const difference = Math.fround(Math.fround(a[index]) - Math.fround(b[index]));
+    total = Math.fround(total + Math.fround(difference * difference));
+  }
+  return total;
+}
+
+function distancesEquivalent(leftId, rightId, query, recordsById) {
+  const left = recordsById.get(leftId);
+  const right = recordsById.get(rightId);
+  if (!left || !right || left.embedding.length !== query.length || right.embedding.length !== query.length) {
+    return false;
+  }
+  const leftDistance = squaredL2F32(left.embedding, query);
+  const rightDistance = squaredL2F32(right.embedding, query);
+  return Math.abs(Math.fround(leftDistance - rightDistance)) < 0.00001;
+}
+
 async function readExport(directory) {
   const exportBytes = await readFile(path.join(path.resolve(directory), 'cortex_docs.export.json'));
   const manifest = JSON.parse(await readFile(path.join(path.resolve(directory), 'manifest.json'), 'utf8'));
@@ -101,12 +155,18 @@ async function main() {
   const exported = await readExport(args['--export']);
   const id = await collectionId(chroma);
   let identical = 0;
+  let equivalent = 0;
+  let failed = 0;
+  const recordsById = new Map(exported.records.map((record) => [record.id, record]));
   for (const record of exported.records) {
     const ownerIds = exported.byOwner.get(record.metadata.userId);
     const expected = Math.min(3, ownerIds.size);
     const chromaResult = await post(
       `${chroma}/api/v2/tenants/default_tenant/databases/default_database/collections/${encodeURIComponent(id)}/query`,
-      { query_embeddings: [record.embedding], n_results: 3, where: { userId: record.metadata.userId } },
+      {
+        query_embeddings: [record.embedding], n_results: 3,
+        where: { userId: record.metadata.userId }, include: ['documents'],
+      },
     );
     const coreResult = await post(
       `${core}/vectors/cortex_docs/query`,
@@ -115,10 +175,39 @@ async function main() {
     );
     const left = validateIds(idsFromChroma(chromaResult), expected, ownerIds);
     const right = validateIds(idsFromCore(coreResult), expected, ownerIds);
-    if (left.length === right.length && left.every((id, index) => id === right[index])) identical += 1;
+    if (!args['--verify-equivalence']) {
+      if (left.length === right.length && left.every((id, index) => id === right[index])) identical += 1;
+      continue;
+    }
+    const leftDocuments = documentsFromChroma(chromaResult, left, recordsById);
+    const coreDocumentsResult = await post(
+      `${core}/vectors/cortex_docs/query`,
+      { embedding: record.embedding, userId: record.metadata.userId, k: 3 },
+      { 'x-nexus-service-key': key },
+    );
+    const rightDocuments = documentsFromCore(coreDocumentsResult, right, recordsById);
+    if (!leftDocuments || !rightDocuments
+      || leftDocuments.length !== rightDocuments.length
+      || leftDocuments.some((document, index) => document !== rightDocuments[index])) {
+      failed += 1;
+      continue;
+    }
+    if (left.length === right.length && left.every((id, index) => id === right[index])) {
+      identical += 1;
+      continue;
+    }
+    const nearEnough = left.every((leftId, index) => leftId === right[index]
+      || distancesEquivalent(leftId, right[index], record.embedding, recordsById));
+    if (nearEnough) equivalent += 1;
+    else failed += 1;
   }
-  process.stdout.write(`${exported.records.length} queries, ${identical} identical\n`);
-  if (identical !== exported.records.length) process.exitCode = 1;
+  if (args['--verify-equivalence']) {
+    process.stdout.write(`${exported.records.length} queries, ${identical} strict matches, ${equivalent} equivalent, ${failed} failures\n`);
+    if (failed !== 0) process.exitCode = 1;
+  } else {
+    process.stdout.write(`${exported.records.length} queries, ${identical} identical\n`);
+    if (identical !== exported.records.length) process.exitCode = 1;
+  }
 }
 
 async function collectionId(base) {

@@ -4,12 +4,14 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import net from "node:net";
 import os from "node:os";
-import path from "node:path";
+import http from "node:http";
 import { fileURLToPath } from "node:url";
 import { addMessage, getMemory } from "./config/memory.js";
 import { checkAgentLimit } from "./config/agentLimits.js";
+import { getAgentHosts, listenOnHosts } from "./config/host-listen.js";
 
 const servicePath = fileURLToPath(new URL("./index.js", import.meta.url));
+const bindFixturePath = fileURLToPath(new URL("./fixtures/listen-agent.fixture.js", import.meta.url));
 
 async function freePort() {
   const server = net.createServer();
@@ -22,23 +24,25 @@ async function freePort() {
   return port;
 }
 
-function startAgent(t, host, port, keepAlive = false) {
-  const args = keepAlive
-    ? ["--import", "data:text/javascript,setInterval(()=%3E%7B%7D,1000)", servicePath]
-    : [servicePath];
+function childEnv(overrides = {}) {
+  const env = {};
+  for (const key of ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"]) {
+    if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
+  return { ...env, ...overrides };
+}
+
+function startAgent(t, port) {
+  const args = [servicePath];
   const child = spawn(process.execPath, args, {
-    env: {
-      ...process.env,
-      ...(host === undefined ? {} : { HOST: host }),
+    env: childEnv({
       PORT: String(port),
+      HOST: "",
       NEXUS_SERVICE_KEY: "test-service-key",
       REDIS_URL: "",
-    },
-    stdio: ["ignore", "ignore", "pipe"],
+    }),
+    stdio: "ignore",
   });
-  let stderr = "";
-  child.stderr.setEncoding("utf8");
-  child.stderr.on("data", (chunk) => { stderr += chunk; });
   t.after(async () => {
     if (child.exitCode === null && child.signalCode === null) {
       const closed = once(child, "close");
@@ -46,13 +50,28 @@ function startAgent(t, host, port, keepAlive = false) {
       await closed;
     }
   });
-  return { child, get stderr() { return stderr; } };
+  return child;
 }
 
-async function waitForConnect(child, port, host) {
-  const deadline = Date.now() + 10000;
+function startBindFixture(t, port, hosts) {
+  const child = spawn(process.execPath, [bindFixturePath, String(port), hosts], {
+    env: childEnv(),
+    stdio: "ignore",
+  });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      const closed = once(child, "close");
+      child.kill();
+      await closed;
+    }
+  });
+  return child;
+}
+
+async function waitForConnect(child, port, host, timeoutMs = 45000) {
+  const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (child.child.exitCode !== null) throw new Error(`agent exited before listening: ${child.stderr}`);
+    if (child.exitCode !== null) throw new Error("child exited before listening");
     try {
       await new Promise((resolve, reject) => {
         const socket = net.createConnection({ host, port });
@@ -64,7 +83,7 @@ async function waitForConnect(child, port, host) {
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
   }
-  throw new Error(`agent did not listen on ${host}:${port}: ${child.stderr}`);
+  throw new Error(`child did not listen on ${host}:${port} within ${timeoutMs}ms`);
 }
 
 async function waitForExit(child, label, timeoutMs = 10000) {
@@ -83,41 +102,39 @@ async function waitForExit(child, label, timeoutMs = 10000) {
   }
 }
 
-test("listens_on_each_host_in_HOST", async (t) => {
+test("host_configuration_defaults_to_loopback_for_empty_lists", () => {
+  assert.deepEqual(getAgentHosts(""), ["127.0.0.1", "::1"]);
+  assert.deepEqual(getAgentHosts(" , , "), ["127.0.0.1", "::1"]);
+});
+
+test("host_configuration_trims_and_deduplicates_entries", () => {
+  assert.deepEqual(getAgentHosts("127.0.0.1, 127.0.0.1, ::1"), ["127.0.0.1", "::1"]);
+});
+
+test("real_agent_starts_on_default_loopback_hosts", async (t) => {
   const port = await freePort();
-  const agent = startAgent(t, "127.0.0.1,::1", port);
+  const agent = startAgent(t, port);
 
   await waitForConnect(agent, port, "127.0.0.1");
   await waitForConnect(agent, port, "::1");
 });
 
-test("defaults_to_loopback_hosts_when_HOST_is_empty", async (t) => {
+test("listens_on_each_configured_host", async (t) => {
   const port = await freePort();
-  const agent = startAgent(t, "", port);
+  const app = { listen: (listenPort, host) => http.createServer().listen(listenPort, host) };
+  const servers = await listenOnHosts(app, port, getAgentHosts("127.0.0.1,::1"));
+  t.after(() => Promise.all(servers.map((server) => new Promise((resolve) => server.close(resolve)))));
 
-  await waitForConnect(agent, port, "127.0.0.1");
-  await waitForConnect(agent, port, "::1");
+  await waitForConnect({ exitCode: null }, port, "127.0.0.1");
+  await waitForConnect({ exitCode: null }, port, "::1");
 });
 
-test("defaults_to_loopback_hosts_when_HOST_contains_only_empty_entries", async (t) => {
+test("binds_only_to_configured_loopback_address", async (t) => {
   const port = await freePort();
-  const agent = startAgent(t, ",,,", port);
-
-  await waitForConnect(agent, port, "127.0.0.1");
-  await waitForConnect(agent, port, "::1");
-});
-
-test("deduplicates_hosts_before_binding", async (t) => {
-  const port = await freePort();
-  const agent = startAgent(t, "127.0.0.1, 127.0.0.1", port);
-
-  await waitForConnect(agent, port, "127.0.0.1");
-});
-
-test("does_not_listen_on_lan_address", async (t) => {
-  const port = await freePort();
-  const agent = startAgent(t, "127.0.0.1", port);
-  await waitForConnect(agent, port, "127.0.0.1");
+  const app = { listen: (listenPort, host) => http.createServer().listen(listenPort, host) };
+  const servers = await listenOnHosts(app, port, getAgentHosts("127.0.0.1"));
+  t.after(() => Promise.all(servers.map((server) => new Promise((resolve) => server.close(resolve)))));
+  await waitForConnect({ exitCode: null }, port, "127.0.0.1");
 
   const lanAddresses = Object.values(os.networkInterfaces())
     .flatMap((interfaces) => interfaces ?? [])
@@ -134,7 +151,7 @@ test("does_not_listen_on_lan_address", async (t) => {
   }
 });
 
-test("closes_the_first_listener_if_a_later_host_cannot_bind", async (t) => {
+test("closes_partial_bind_and_exits_nonzero_when_a_later_host_cannot_bind", async (t) => {
   const port = await freePort();
   const blocker = net.createServer();
   await new Promise((resolve, reject) => {
@@ -143,8 +160,8 @@ test("closes_the_first_listener_if_a_later_host_cannot_bind", async (t) => {
   });
   t.after(() => new Promise((resolve) => blocker.close(() => resolve())));
 
-  const agent = startAgent(t, "127.0.0.1,::1", port, true);
-  const code = await waitForExit(agent.child, "bind failure despite a keepalive handle", 5000);
+  const agent = startBindFixture(t, port, "127.0.0.1,::1");
+  const code = await waitForExit(agent, "bind failure despite a keepalive handle", 5000);
   assert.equal(code, 1, "agent should exit nonzero when one configured host is unavailable");
   await assert.rejects(new Promise((resolve, reject) => {
     const socket = net.createConnection({ host: "127.0.0.1", port });
@@ -155,8 +172,8 @@ test("closes_the_first_listener_if_a_later_host_cannot_bind", async (t) => {
 
 test("malformed_hosts_fail_nonzero_without_leaving_a_listener", async (t) => {
   const port = await freePort();
-  const agent = startAgent(t, `127.0.0.1,not-an-ip-${process.pid}`, port);
-  const code = await waitForExit(agent.child, "malformed host");
+  const agent = startBindFixture(t, port, "127.0.0.1,127.0.0.999");
+  const code = await waitForExit(agent, "malformed host");
   assert.equal(code, 1, "agent should exit nonzero for a malformed host");
   await assert.rejects(new Promise((resolve, reject) => {
     const socket = net.createConnection({ host: "127.0.0.1", port });

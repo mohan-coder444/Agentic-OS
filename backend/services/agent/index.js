@@ -6,15 +6,12 @@ import agentRoutes from "./routes/agent.js";
 import { errorHandler } from "../../shared/http/errorHandler.mjs";
 import { requireServiceKey } from "../../shared/http/requireServiceKey.mjs";
 import { fileURLToPath } from "url";
+import { getAgentHosts, listenOnHosts } from "./config/host-listen.js";
 
 dotenv.config({ path: fileURLToPath(new URL(".env", import.meta.url)) });
 
 const port = process.env.PORT || 8003;
-const configuredHosts = (process.env.HOST || "")
-  .split(",")
-  .map((host) => host.trim())
-  .filter(Boolean);
-const hosts = [...new Set(configuredHosts.length ? configuredHosts : ["127.0.0.1", "::1"])];
+const hosts = getAgentHosts(process.env.HOST);
 
 const app = express();
 app.use(requireServiceKey());
@@ -32,27 +29,9 @@ app.use("/", agentRoutes);
 // it sees everything the routes and the body parser threw.
 app.use(errorHandler);
 
-async function listenOnHosts() {
-  const servers = hosts.map((host) => {
-    const server = app.listen(port, host);
-    return { server, ready: new Promise((resolve, reject) => {
-      server.once("listening", resolve);
-      server.once("error", reject);
-    }) };
-  });
-  const results = await Promise.allSettled(servers.map(({ ready }) => ready));
-  const failure = results.find((result) => result.status === "rejected");
-  if (failure) {
-    await Promise.all(servers.map(({ server }) => new Promise((resolve) => {
-      if (!server.listening) return resolve();
-      server.close(() => resolve());
-    })));
-    throw failure.reason;
-  }
+listenOnHosts(app, port, hosts).then(() => {
   console.log(`agent started at ${port}`);
-}
-
-listenOnHosts().catch(() => {
+}).catch(() => {
   console.error("agent failed to listen on configured hosts");
   process.exit(1);
 });

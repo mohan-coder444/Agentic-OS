@@ -40,6 +40,8 @@ pub(super) struct Loaded {
     pub embedder: String,
     pub dimension: usize,
     pub records: Vec<NewRecord>,
+    /// Digest of the JSON bytes that were read.
+    pub hash: String,
 }
 
 struct Paths {
@@ -105,7 +107,14 @@ pub(super) fn load(dir: &Path, collection: &str) -> Result<Option<Loaded>, Vecto
         embedder: parsed.embedder,
         dimension: parsed.dimension,
         records: parsed.records,
+        hash: digest,
     }))
+}
+
+/// The hash file's current content, or None when there is none. Used to
+/// notice that another process changed the collection since this one read it.
+pub(super) fn current_hash(dir: &Path, collection: &str) -> Option<String> {
+    read_hash(&paths(dir, collection).hash)
 }
 
 fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -114,14 +123,15 @@ fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
-/// Replaces the collection file as described at the top of this file.
+/// Replaces the collection file as described at the top of this file and
+/// returns the digest of the JSON it wrote.
 pub(super) fn write(
     dir: &Path,
     collection: &str,
     embedder: &str,
     dimension: usize,
     records: &[NewRecord],
-) -> Result<(), VectorError> {
+) -> Result<String, VectorError> {
     let paths = paths(dir, collection);
     let body = serde_json::to_vec(&FileOut {
         version: VERSION,
@@ -140,7 +150,8 @@ pub(super) fn write(
         fs::rename(&paths.json_tmp, &paths.json)?;
         fs::rename(&paths.hash_tmp, &paths.hash)
     })();
-    result.map_err(|_| VectorError::Unavailable)
+    result.map_err(|_| VectorError::Unavailable)?;
+    Ok(hash)
 }
 
 #[cfg(test)]
@@ -268,6 +279,25 @@ mod tests {
         fs::write(&paths.hash_tmp, "11").expect("bad tmp");
         let store = VectorStore::open(dir.path(), "notes").expect("open");
         assert_eq!(store.count("u1"), Err(VectorError::Unavailable));
+    }
+
+    #[test]
+    fn external_change_refuses_add() {
+        let dir = TestDir::new("external");
+        let store = store_with(&dir, 1);
+        let other = vec![
+            rec("id0", "doc0", "u1", vec![0.0, 0.0]),
+            rec("other", "other", "u1", vec![5.0, 5.0]),
+        ];
+        write(dir.path(), "notes", "unknown", 2, &other).expect("external write");
+        let paths = paths(dir.path(), "notes");
+        let json = fs::read(&paths.json).expect("json");
+        let hash = fs::read(&paths.hash).expect("hash");
+        let added = store.add(vec![rec("mine", "mine", "u1", vec![1.0, 1.0])]);
+        assert_eq!(added, Err(VectorError::Unavailable));
+        assert_eq!(fs::read(&paths.json).expect("json"), json);
+        assert_eq!(fs::read(&paths.hash).expect("hash"), hash);
+        assert_eq!(store.count("u1"), Ok(1));
     }
 
     #[test]

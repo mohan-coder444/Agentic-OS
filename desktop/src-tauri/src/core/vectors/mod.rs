@@ -5,10 +5,11 @@
 
 mod file;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -69,14 +70,109 @@ struct State {
     embedder: String,
     dimension: Option<usize>,
     records: Vec<NewRecord>,
+    /// The hash file's content when this state last read or wrote the file
+    /// (`None`: no file yet). A write is refused if the disk no longer matches.
+    disk_hash: Option<String>,
+}
+
+/// The one in-memory copy of a collection, shared by every handle and by
+/// `import` for the same (directory, collection) in this process.
+struct Shared {
+    dir: PathBuf,
+    collection: String,
+    /// `None` when the file could not be trusted when it was loaded; every
+    /// call then answers `Unavailable` instead of pretending the store is empty.
+    state: Mutex<Option<State>>,
 }
 
 pub struct VectorStore {
-    dir: PathBuf,
-    collection: String,
-    /// `None` when the file could not be trusted at `open`; every call then
-    /// answers `Unavailable` instead of pretending the store is empty.
-    state: Mutex<Option<State>>,
+    shared: Arc<Shared>,
+}
+
+type RegistryKey = (PathBuf, String);
+
+fn registry() -> &'static Mutex<HashMap<RegistryKey, Weak<Shared>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<RegistryKey, Weak<Shared>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// An absolute path with the nearest existing ancestor canonicalized, so the
+/// same directory gets the same key before and after it is created.
+fn canonical_key(dir: &Path) -> PathBuf {
+    let absolute = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let mut tail = Vec::new();
+    let mut current = absolute.as_path();
+    loop {
+        if let Ok(base) = fs::canonicalize(current) {
+            return tail.iter().rev().fold(base, |path, part| path.join(part));
+        }
+        match (current.file_name(), current.parent()) {
+            (Some(name), Some(parent)) => {
+                tail.push(name.to_owned());
+                current = parent;
+            }
+            _ => return absolute,
+        }
+    }
+}
+
+fn load_state(dir: &Path, collection: &str) -> Option<State> {
+    match file::load(dir, collection) {
+        Ok(None) => Some(State {
+            embedder: DEFAULT_EMBEDDER.to_string(),
+            dimension: None,
+            records: Vec::new(),
+            disk_hash: None,
+        }),
+        Ok(Some(loaded)) => Some(State {
+            embedder: loaded.embedder,
+            dimension: Some(loaded.dimension),
+            records: loaded.records,
+            disk_hash: Some(loaded.hash),
+        }),
+        Err(_) => None,
+    }
+}
+
+/// The live shared state for (dir, collection), loaded from disk only when no
+/// handle holds it.
+fn shared_for(dir: &Path, collection: &str) -> Result<Arc<Shared>, VectorError> {
+    check_collection(collection)?;
+    let key = (canonical_key(dir), collection.to_string());
+    let mut map = registry().lock().map_err(|_| VectorError::Unavailable)?;
+    if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+        return Ok(existing);
+    }
+    let shared = Arc::new(Shared {
+        dir: dir.to_path_buf(),
+        collection: collection.to_string(),
+        state: Mutex::new(load_state(dir, collection)),
+    });
+    map.retain(|_, weak| weak.strong_count() > 0);
+    map.insert(key, Arc::downgrade(&shared));
+    Ok(shared)
+}
+
+impl Shared {
+    /// Refuses a write when another process changed the file since this state
+    /// read or wrote it. The check and the write are not atomic across
+    /// processes; it catches stale state, not a simultaneous write.
+    fn write(
+        &self,
+        expected_hash: &Option<String>,
+        embedder: &str,
+        dimension: usize,
+        records: &[NewRecord],
+    ) -> Result<String, VectorError> {
+        if &file::current_hash(&self.dir, &self.collection) != expected_hash {
+            return Err(VectorError::Unavailable);
+        }
+        file::write(&self.dir, &self.collection, embedder, dimension, records)
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Option<State>>, VectorError> {
+        self.state.lock().map_err(|_| VectorError::Unavailable)
+    }
 }
 
 fn check_collection(collection: &str) -> Result<(), VectorError> {
@@ -146,29 +242,13 @@ impl VectorStore {
     /// no dimension yet. A file that fails its hash or parse makes every later
     /// call return `Unavailable`.
     pub fn open(dir: &Path, collection: &str) -> Result<VectorStore, VectorError> {
-        check_collection(collection)?;
-        let state = match file::load(dir, collection) {
-            Ok(None) => Some(State {
-                embedder: DEFAULT_EMBEDDER.to_string(),
-                dimension: None,
-                records: Vec::new(),
-            }),
-            Ok(Some(loaded)) => Some(State {
-                embedder: loaded.embedder,
-                dimension: Some(loaded.dimension),
-                records: loaded.records,
-            }),
-            Err(_) => None,
-        };
         Ok(VectorStore {
-            dir: dir.to_path_buf(),
-            collection: collection.to_string(),
-            state: Mutex::new(state),
+            shared: shared_for(dir, collection)?,
         })
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Option<State>>, VectorError> {
-        self.state.lock().map_err(|_| VectorError::Unavailable)
+        self.shared.lock()
     }
 
     /// Adds the whole batch or none of it. The first add to an empty store
@@ -189,20 +269,21 @@ impl VectorStore {
         let previous_dimension = state.dimension;
         state.records.extend(records);
         state.dimension = Some(dimension);
-        let written = file::write(
-            &self.dir,
-            &self.collection,
-            &state.embedder,
-            dimension,
-            &state.records,
-        );
-        if written.is_err() {
-            state.records.truncate(previous_len);
-            state.dimension = previous_dimension;
+        let written =
+            self.shared
+                .write(&state.disk_hash, &state.embedder, dimension, &state.records);
+        match written {
+            Ok(hash) => {
+                state.disk_hash = Some(hash);
+                Ok(())
+            }
+            Err(error) => {
+                state.records.truncate(previous_len);
+                state.dimension = previous_dimension;
+                Err(error)
+            }
         }
-        written
     }
-
     /// Documents of `user_id`'s records, nearest first; equal distances keep
     /// insertion order.
     pub fn query(
@@ -250,26 +331,32 @@ impl VectorStore {
 
 /// Writes `file` as the collection `collection` in `dir` and returns the
 /// record count. Refuses a store that already holds records (`Conflict`) and
-/// one whose file cannot be trusted (`Unavailable`). `file.collection` is
-/// informational: the file is named by the `collection` argument.
+/// one whose file cannot be trusted (`Unavailable`). Goes through the same
+/// shared state as `VectorStore::open`, so an open handle sees the import.
+/// `file.collection` is informational: the file is named by the `collection`
+/// argument.
 pub fn import(dir: &Path, collection: &str, file: ImportFile) -> Result<usize, VectorError> {
     check_collection(collection)?;
     validate_new_records(&file.records, file.dimension)?;
-    if let Some(existing) = file::load(dir, collection)? {
-        if !existing.records.is_empty() {
-            return Err(VectorError::Conflict);
-        }
+    let shared = shared_for(dir, collection)?;
+    let mut guard = shared.lock()?;
+    let state = guard.as_mut().ok_or(VectorError::Unavailable)?;
+    if !state.records.is_empty() {
+        return Err(VectorError::Conflict);
     }
-    file::write(
-        dir,
-        collection,
+    let hash = shared.write(
+        &state.disk_hash,
         &file.embedder,
         file.dimension,
         &file.records,
     )?;
-    Ok(file.records.len())
+    let count = file.records.len();
+    state.embedder = file.embedder;
+    state.dimension = Some(file.dimension);
+    state.records = file.records;
+    state.disk_hash = Some(hash);
+    Ok(count)
 }
-
 #[cfg(test)]
 pub(crate) mod tests {
     use std::fs;
@@ -705,6 +792,49 @@ pub(crate) mod tests {
         fs::write(dir.path().join("notes.json"), b"not json").expect("write");
         let result = import(dir.path(), "notes", import_file(Vec::new()));
         assert_eq!(result, Err(VectorError::Unavailable));
+    }
+
+    #[test]
+    fn two_handles_share_state() {
+        let dir = TestDir::new("shared");
+        let first = open(&dir);
+        let second = open(&dir);
+        assert!(Arc::ptr_eq(&first.shared, &second.shared));
+        first
+            .add(vec![rec("a", "a", "u1", vec![1.0, 0.0])])
+            .expect("add first");
+        second
+            .add(vec![rec("b", "b", "u1", vec![2.0, 0.0])])
+            .expect("add second");
+        assert_eq!(first.count("u1"), Ok(2));
+        assert_eq!(second.count("u1"), Ok(2));
+        drop((first, second));
+        assert_eq!(open(&dir).count("u1"), Ok(2));
+    }
+
+    #[test]
+    fn import_while_open_is_seen_or_refused() {
+        let dir = TestDir::new("import-open");
+        let store = open(&dir);
+        let imported = import(
+            dir.path(),
+            "notes",
+            import_file(vec![rec("a", "a", "u1", vec![1.0, 2.0])]),
+        );
+        assert_eq!(imported, Ok(1));
+        assert_eq!(store.count("u1"), Ok(1));
+        store
+            .add(vec![rec("b", "b", "u1", vec![3.0, 4.0])])
+            .expect("add after import");
+        assert_eq!(store.count("u1"), Ok(2));
+        let again = import(
+            dir.path(),
+            "notes",
+            import_file(vec![rec("z", "z", "u1", vec![9.0, 9.0])]),
+        );
+        assert_eq!(again, Err(VectorError::Conflict));
+        drop(store);
+        assert_eq!(open(&dir).count("u1"), Ok(2));
     }
 
     #[test]

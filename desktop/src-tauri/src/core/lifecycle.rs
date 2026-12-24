@@ -1340,30 +1340,43 @@ impl CoreHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        let servers_task = servers.map(|servers| {
-            tokio::spawn(async move {
-                servers.auth.shutdown().await;
-                servers.chat.shutdown().await;
-            })
-        });
-        let worker = self
+        let mut worker = self
             .inner
             .cookbook_worker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if let Some(mut worker) = worker {
-            if tokio::time::timeout_at(deadline, &mut worker)
-                .await
-                .is_err()
-            {
-                // A worker that outlives the overall shutdown budget must
-                // not be able to publish a replacement listener later.
-                worker.abort();
+        // Inline concurrent drains — no spawned task whose JoinHandle
+        // could detach and leak the Servers on timeout. Both
+        // shutdowns are signalled on their first poll (each sends
+        // its stop before awaiting), so a stuck auth drain can
+        // neither delay chat's signal nor retain chat's listener.
+        // On deadline the drain future drops, dropping both Servers
+        // (their Drop re-sends stop); the stop-signalled listener
+        // tasks then close their sockets.
+        let drain = async move {
+            if let Some(servers) = servers {
+                tokio::join!(servers.auth.shutdown(), servers.chat.shutdown());
             }
-        }
-        if let Some(task) = servers_task {
-            let _ = tokio::time::timeout_at(deadline, task).await;
+        };
+        let worker_join = async {
+            if let Some(worker) = worker.as_mut() {
+                let _ = worker.await;
+            }
+        };
+        if tokio::time::timeout_at(deadline, async {
+            tokio::join!(drain, worker_join);
+        })
+        .await
+        .is_err()
+        {
+            // A worker that outlives the overall shutdown budget must
+            // not be able to publish a replacement listener later.
+            if let Some(worker) = worker.as_mut() {
+                if !worker.is_finished() {
+                    worker.abort();
+                }
+            }
         }
     }
 }

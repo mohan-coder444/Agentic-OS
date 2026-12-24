@@ -857,3 +857,108 @@ async fn stop_with_held_connection_still_persists_download_cancellation() {
         "bounded shutdown overran grossly: {elapsed:?}"
     );
 }
+
+// ---- integrated round 2 regression -------------------------------------------
+
+#[tokio::test]
+async fn bounded_shutdown_signals_both_servers_and_returns_at_deadline() {
+    let auth_port = spare_port();
+    let chat_port = spare_port();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let entered = Arc::new(AtomicUsize::new(0));
+    let auth_router = axum::Router::new().route(
+        "/hold",
+        axum::routing::get({
+            let release = Arc::clone(&release);
+            let entered = Arc::clone(&entered);
+            move || {
+                let release = Arc::clone(&release);
+                let entered = Arc::clone(&entered);
+                async move {
+                    entered.fetch_add(1, Ordering::SeqCst);
+                    release.notified().await;
+                    "released"
+                }
+            }
+        }),
+    );
+    let chat_router =
+        axum::Router::new().route("/", axum::routing::get(|| async { "ok" }));
+    let auth = crate::server::serve_router(auth_router, auth_port)
+        .await
+        .expect("auth listener binds");
+    let chat = crate::server::serve_router(chat_router, chat_port)
+        .await
+        .expect("chat listener binds");
+    assert_eq!(auth.port(), auth_port);
+    assert_eq!(chat.port(), chat_port);
+
+    let (hub, _hub_state) = Task12BlockingHub::new();
+    let builds: Arc<Mutex<Vec<std::path::PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+    let handle = task12_handle(task12_factory(
+        hub,
+        Arc::new(Task12PanicProbe {
+            called: Arc::new(AtomicBool::new(false)),
+        }),
+        1,
+        builds,
+    ));
+    *handle
+        .inner
+        .servers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(BoundServers { auth, chat });
+
+    // Hold one auth request in its handler across the deadline.
+    use tokio::io::AsyncWriteExt as _;
+    let mut held = tokio::net::TcpStream::connect(("127.0.0.1", auth_port))
+        .await
+        .expect("the auth listener accepts the held connection");
+    held.write_all(b"GET /hold HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("the held request is sent");
+    until("auth handler entered", || {
+        entered.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", chat_port))
+            .await
+            .is_ok(),
+        "chat is listening before shutdown"
+    );
+
+    let started = std::time::Instant::now();
+    handle
+        .shutdown_servers_bounded(Duration::from_secs(1))
+        .await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "bounded shutdown overran grossly: {elapsed:?}"
+    );
+
+    // While the auth request is still held, BOTH listeners must be
+    // unavailable: chat was signalled concurrently (not stranded
+    // behind auth's stuck drain in a detached task), and auth's
+    // listener stopped accepting even though its connection drains.
+    let mut both_closed = false;
+    for _ in 0..100 {
+        let auth_refused = tokio::net::TcpStream::connect(("127.0.0.1", auth_port))
+            .await
+            .is_err();
+        let chat_refused = tokio::net::TcpStream::connect(("127.0.0.1", chat_port))
+            .await
+            .is_err();
+        if auth_refused && chat_refused {
+            both_closed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        both_closed,
+        "both listeners must close within the bounded shutdown even with auth held"
+    );
+    drop(held);
+}

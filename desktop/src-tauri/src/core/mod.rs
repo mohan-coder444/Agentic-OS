@@ -18,6 +18,7 @@ pub mod messages;
 pub mod sessions;
 pub mod standalone;
 pub mod validate;
+pub mod vectors;
 
 pub use lifecycle::{CoreHandle, CoreState, InitCancel, OwnershipSink, PortHolderChecker};
 

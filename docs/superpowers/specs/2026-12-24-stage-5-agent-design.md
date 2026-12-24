@@ -1,6 +1,6 @@
 # Stage 5 design: agent sidecar, embedded vectors, no Redis
 
-Status: draft for owner review. Branch `rust/stage-5-agent` (from `rust/migration-design` at `b07db27`).
+Status: approved by the owner on 2026-12-24, including the replacement of access steps 8, 9a and 9b. Branch `rust/stage-5-agent` (from `rust/migration-design` at `b07db27`).
 Inputs: `rust/HANDOFF-STAGE5.md`, `docs/superpowers/specs/2026-12-11-rust-migration-design.md`,
 `docs/superpowers/plans/2026-12-11-rust-migration-roadmap.md`, `rust/stage4/RESULTS.md`.
 
@@ -199,7 +199,7 @@ Redis and ChromaDB refuse commands and are closed on the LAN.
 - Test sessions are seeded into the session file of an isolated profile before the app
   starts. No test-only route is added to the core.
 - Steps 5a-6b stay unchanged in meaning and must pass.
-- Steps 8, 9a and 9b are replaced, with the owner's approval, by checks on what now holds
+- Steps 8, 9a and 9b are replaced (owner approved), by checks on what now holds
   the data: the core vector routes refuse requests without the service key, the sidecar
   on 8003 answers on loopback only and is closed on the LAN, and the session file is not
   readable through any route. The RC3 originals of 8, 9a and 9b stay recorded as the

@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, test } from "node:test";
 import {
   NODE_ARCHIVE_SHA256,
   NODE_VERSION,
+  assertRuntimeDependencies,
   copyAgentSources,
   withRuntimeDependencies,
   verifyArchiveHash,
@@ -59,6 +60,57 @@ test("excludes_tests_and_env_files", () => {
   assert.ok(paths.every((path) => !path.includes("migrate-vector-owner.mjs")), paths.join("\n"));
 });
 
+test("excludes_sensitive_names_and_extensions_from_source_trees", () => {
+  const root = tempDir();
+  const backend = join(root, "backend");
+  const agent = join(backend, "services", "agent");
+  const shared = join(backend, "shared");
+  mkdirSync(agent, { recursive: true });
+  mkdirSync(shared, { recursive: true });
+  writeFileSync(join(agent, "package.json"), JSON.stringify({ name: "agent", dependencies: {} }));
+  writeFileSync(join(agent, "package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages: {} }));
+  writeFileSync(join(backend, "package-lock.json"), JSON.stringify({
+    lockfileVersion: 3,
+    packages: { "node_modules/ioredis": { version: "6.0.0" } },
+  }));
+
+  for (const relative of [
+    ".envrc",
+    ".ENV.local",
+    ".npmrc",
+    "private.pem",
+    "private.KEY",
+    "debug.LOG",
+    ".envdir/secret.txt",
+    "nested/.NPMRC",
+    "nested/identity.PEM",
+    "nested/identity.key",
+    "nested/server.log",
+  ]) {
+    const path = join(agent, relative);
+    mkdirSync(join(path, ".."), { recursive: true });
+    writeFileSync(path, "fixture");
+  }
+  writeFileSync(join(shared, ".envrc"), "fixture");
+  writeFileSync(join(shared, "credential.key"), "fixture");
+
+  const sidecar = join(root, "sidecar");
+  copyAgentSources(backend, sidecar);
+  const paths = [];
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      paths.push(path.slice(sidecar.length + 1).replaceAll("\\", "/"));
+      if (entry.isDirectory()) walk(path);
+    }
+  };
+  walk(join(sidecar, "agent"));
+
+  assert.ok(paths.every((path) => !/(^|\/)\.env[^/]*(\/|$)/i.test(path)), paths.join("\n"));
+  assert.ok(paths.every((path) => !/(^|\/)\.npmrc(\/|$)/i.test(path)), paths.join("\n"));
+  assert.ok(paths.every((path) => !/\.(?:pem|key|log)$/i.test(path)), paths.join("\n"));
+});
+
 test("no_chromadb_or_ioredis_required_at_runtime", () => {
   assert.equal(NODE_VERSION, "v22.24.0");
   const pkg = JSON.parse(readFileSync("backend/services/agent/package.json", "utf8"));
@@ -75,5 +127,19 @@ test("includes_shared_runtime_dependencies", () => {
   const backendLock = JSON.parse(readFileSync("backend/package-lock.json", "utf8"));
   const staged = withRuntimeDependencies(packageJson, backendLock);
   assert.equal(staged.dependencies.ioredis, "6.0.0");
+});
+
+test("checks_installed_runtime_dependencies", () => {
+  const agentRoot = tempDir();
+  const ioredisPackage = join(agentRoot, "node_modules", "ioredis");
+  mkdirSync(ioredisPackage, { recursive: true });
+  writeFileSync(join(ioredisPackage, "package.json"), "{}");
+
+  assert.doesNotThrow(() => assertRuntimeDependencies(agentRoot));
+  writeFileSync(join(agentRoot, "node_modules", "chromadb"), "");
+  assert.throws(() => assertRuntimeDependencies(agentRoot), /chromadb must not be present/);
+  rmSync(join(agentRoot, "node_modules", "chromadb"));
+  rmSync(ioredisPackage, { recursive: true });
+  assert.throws(() => assertRuntimeDependencies(agentRoot), /ioredis must be present/);
 });
 

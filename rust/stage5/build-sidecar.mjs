@@ -19,7 +19,7 @@ export const NODE_ARCHIVE_SHA256 = "4263b6f719b291ceec663d4416100e745429f3981e76
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, "../..");
-const defaultTemp = "C:\\Users\\mohan\\AppData\\Local\\Temp\\opencode";
+const defaultTemp = join(tmpdir(), "opencode");
 const SHARED_ENTRY = `import "./services/agent/index.js";\n`;
 
 export function verifyArchiveHash(archive, expectedHash = NODE_ARCHIVE_SHA256) {
@@ -40,11 +40,21 @@ export function withRuntimeDependencies(agentPackage, backendLock) {
 }
 
 function shouldExclude(relativePath, name, isDirectory) {
-  if (/^\.env(?:$|\.)/i.test(name)) return true;
+  if (/^\.env/i.test(name) || /^\.npmrc$/i.test(name)) return true;
   if (/\.test\.[^.]+$/i.test(name)) return true;
+  if (!isDirectory && /\.(?:pem|key|log)$/i.test(name)) return true;
   if (isDirectory && /^(?:__tests__|tests?|fixtures?|temp|uploads|node_modules)$/i.test(name)) return true;
   if (relativePath.replaceAll("\\", "/") === "scripts/migrate-vector-owner.mjs") return true;
   return false;
+}
+
+export function assertRuntimeDependencies(agentRoot) {
+  if (!existsSync(join(agentRoot, "node_modules", "ioredis", "package.json"))) {
+    throw new Error("ioredis must be present in the sidecar runtime");
+  }
+  if (existsSync(join(agentRoot, "node_modules", "chromadb"))) {
+    throw new Error("chromadb must not be present in the sidecar runtime");
+  }
 }
 
 function copyFiltered(source, destination, relative = "") {
@@ -123,9 +133,7 @@ function runNpm(agentRoot, args, label) {
 function installProductionDependencies(agentRoot) {
   runNpm(agentRoot, ["install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"], "npm lockfile generation");
   runNpm(agentRoot, ["ci", "--omit=dev", "--no-audit", "--no-fund"], "npm ci --omit=dev");
-  if (existsSync(join(agentRoot, "node_modules", "chromadb"))) {
-    throw new Error("chromadb must not be present in the sidecar runtime");
-  }
+  assertRuntimeDependencies(agentRoot);
 }
 
 export async function buildSidecar({ out, backendRoot = join(repoRoot, "backend"), tempRoot = defaultTemp }) {

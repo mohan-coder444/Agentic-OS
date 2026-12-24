@@ -33,6 +33,9 @@ fn main() {
     if std::env::var_os("NEXUS_FAKE_DOCKER_RECORD_COOKBOOK_CA").is_some() {
         let path = std::env::var("NEXUS_COOKBOOK_CA_FILE").unwrap_or_else(|_| "unset".into());
         append(&format!("env\tNEXUS_COOKBOOK_CA_FILE={path}"));
+        let fingerprint =
+            std::env::var("NEXUS_COOKBOOK_CA_SHA256").unwrap_or_else(|_| "unset".into());
+        append(&format!("env\tNEXUS_COOKBOOK_CA_SHA256={fingerprint}"));
     }
 
     // The Tauri smoke points this shim at the real docker for `run` calls

@@ -14,6 +14,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use sha2::Digest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -294,12 +295,6 @@ impl Health {
                 detail,
             };
         }
-        if let Some(detail) = cookbook.busy_detail("Cookbook", COOKBOOK_PORT) {
-            return Status {
-                reachable: false,
-                detail,
-            };
-        }
         if let Some(detail) = auth.unavailable_detail("auth", AUTH_PORT) {
             return Status {
                 reachable: false,
@@ -312,19 +307,18 @@ impl Health {
                 detail,
             };
         }
-        if let Some(detail) = cookbook.unavailable_detail("Cookbook", COOKBOOK_PORT) {
-            return Status {
-                reachable: false,
-                detail,
-            };
-        }
+        let cookbook_warning = cookbook
+            .busy_detail("Cookbook", COOKBOOK_PORT)
+            .or_else(|| cookbook.unavailable_detail("Cookbook", COOKBOOK_PORT));
         if let Some(detail) = config_detail {
             return Status {
                 reachable: false,
-                detail,
+                detail: append_cookbook_warning(detail, cookbook_warning.as_deref()),
             };
         }
-        self.status().await
+        let mut status = self.status().await;
+        status.detail = append_cookbook_warning(status.detail, cookbook_warning.as_deref());
+        status
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<(Instant, Status)>> {
@@ -332,6 +326,14 @@ impl Health {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
+
+fn append_cookbook_warning(mut detail: String, warning: Option<&str>) -> String {
+    if let Some(warning) = warning {
+        detail.push_str(" Cookbook forwarding is disabled: ");
+        detail.push_str(warning);
+    }
+    detail
 }
 
 async fn probe(addr: SocketAddr) -> io::Result<u16> {
@@ -1388,15 +1390,29 @@ pub async fn start_services_with_local_app_data(
             "Could not prepare the selected folder's Cookbook state.",
         );
     };
-    let compose = compose.clone().env(
-        "NEXUS_COOKBOOK_CA_FILE",
-        cookbook
-            .paths
-            .tls_dir()
-            .join(crate::core::cookbook::tls::CERT_FILE)
-            .to_string_lossy()
-            .replace('\\', "/"),
-    );
+    let ca_file = cookbook
+        .paths
+        .tls_dir()
+        .join(crate::core::cookbook::tls::CERT_FILE);
+    let ca_bytes = match std::fs::read(&ca_file) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return Outcome::failed(
+                "compose-failed",
+                "Could not read the selected folder's Cookbook CA certificate.",
+            );
+        }
+    };
+    let compose = compose
+        .clone()
+        .env(
+            "NEXUS_COOKBOOK_CA_FILE",
+            ca_file.to_string_lossy().replace('\\', "/"),
+        )
+        .env(
+            "NEXUS_COOKBOOK_CA_SHA256",
+            format!("{:x}", sha2::Sha256::digest(ca_bytes)),
+        );
     let outcome = async {
         let retire = compose
             .run(
@@ -1473,6 +1489,7 @@ fn stale_start_outcome() -> Outcome {
 /// the stop. `compose stop` never recreates containers, so this value can
 /// never reach one, and Stop never writes it to `.env`.
 const STOP_PLACEHOLDER: &str = "stop-only-placeholder";
+const STOP_CA_PLACEHOLDER: &str = "nexus-stop-only-cookbook-ca.pem";
 
 pub async fn stop_services(compose: &Compose, folder: Option<&Path>) -> Outcome {
     let Some(folder) = folder else {
@@ -1481,6 +1498,13 @@ pub async fn stop_services(compose: &Compose, folder: Option<&Path>) -> Outcome 
     if !existing(folder) {
         return folder_missing();
     }
+    let compose = compose.clone().env(
+        "NEXUS_COOKBOOK_CA_FILE",
+        std::env::temp_dir()
+            .join(STOP_CA_PLACEHOLDER)
+            .to_string_lossy()
+            .replace('\\', "/"),
+    );
     let compose = if key_present(&folder.join(".env")) {
         compose.clone()
     } else {

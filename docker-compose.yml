@@ -123,6 +123,10 @@ services:
       - NODE_EXTRA_CA_CERTS=/run/nexus/cookbook-ca.pem
       - LOCAL_LLM_URL=http://host.docker.internal:11434/v1
       - CHROMA_URL=http://chromadb:8000
+    # Restart only the agent when the generated trust root changes. Empty
+    # for non-Start commands so stopping never recreates containers.
+    labels:
+      - "com.nexus.cookbook-ca-sha256=${NEXUS_COOKBOOK_CA_SHA256:-}"
     volumes:
       - ${NEXUS_COOKBOOK_CA_FILE:?Start services in the Nexus app first}:/run/nexus/cookbook-ca.pem:ro
     depends_on:

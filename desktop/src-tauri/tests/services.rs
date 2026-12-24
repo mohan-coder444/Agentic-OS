@@ -17,6 +17,7 @@ use nexus_desktop::services::{
     Compose, DesktopConfigs, GatewayState, Health, KeyOutcome, Outcome, Settings,
     ensure_service_key, load_gateway_config, start_services, start_without_folder, stop_services,
 };
+use sha2::Digest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -350,6 +351,14 @@ async fn start_creates_tls_material_and_passes_ca_path_to_compose() {
             )
         }),
         "{log:?}"
+    );
+    let cert_bytes = std::fs::read(&cert).unwrap();
+    let expected_fingerprint = format!("{:x}", sha2::Sha256::digest(&cert_bytes));
+    assert!(
+        log.iter().any(|line| {
+            line == &format!("env\tNEXUS_COOKBOOK_CA_SHA256={expected_fingerprint}")
+        }),
+        "agent Compose fingerprint must match the generated CA: {log:?}"
     );
     assert!(
         log[0].ends_with("compose|rm|-sf|gateway|auth|chat|cookbook"),
@@ -1163,7 +1172,10 @@ async fn stop_without_a_key_passes_the_placeholder_and_never_writes_env() {
         "stopnokey",
         "ok",
         LONG,
-        &[("NEXUS_FAKE_DOCKER_RECORD_ENV", "1")],
+        &[
+            ("NEXUS_FAKE_DOCKER_RECORD_ENV", "1"),
+            ("NEXUS_FAKE_DOCKER_RECORD_COOKBOOK_CA", "1"),
+        ],
     );
     let project = temp_dir("stop-nokey-project");
     let original = "REDIS_PASSWORD=x\n";
@@ -1183,6 +1195,12 @@ async fn stop_without_a_key_passes_the_placeholder_and_never_writes_env() {
             .any(|line| line == "env\tNEXUS_SERVICE_KEY=stop-only-placeholder"),
         "the placeholder reaches the compose child only: {log:?}"
     );
+    let ca = log
+        .iter()
+        .find_map(|line| line.strip_prefix("env\tNEXUS_COOKBOOK_CA_FILE="))
+        .expect("stop provides Compose's mandatory CA source");
+    assert!(Path::new(ca).is_absolute(), "syntactically absolute: {ca}");
+    assert!(!Path::new(ca).exists(), "Stop must not create CA state");
     assert_eq!(
         std::fs::read_to_string(project.join(".env")).unwrap(),
         original,
@@ -1196,7 +1214,10 @@ async fn stop_with_a_key_does_not_set_the_variable() {
         "stopwithkey",
         "ok",
         LONG,
-        &[("NEXUS_FAKE_DOCKER_RECORD_ENV", "1")],
+        &[
+            ("NEXUS_FAKE_DOCKER_RECORD_ENV", "1"),
+            ("NEXUS_FAKE_DOCKER_RECORD_COOKBOOK_CA", "1"),
+        ],
     );
     let project = temp_dir("stop-withkey-project");
     let original = "NEXUS_SERVICE_KEY=synthetic-stop-key\n";
@@ -1212,6 +1233,12 @@ async fn stop_with_a_key_does_not_set_the_variable() {
             .any(|line| line == "env\tNEXUS_SERVICE_KEY=unset"),
         "the folder's own key stays in effect, nothing injected: {log:?}"
     );
+    let ca = log
+        .iter()
+        .find_map(|line| line.strip_prefix("env\tNEXUS_COOKBOOK_CA_FILE="))
+        .expect("stop provides Compose's mandatory CA source");
+    assert!(Path::new(ca).is_absolute(), "syntactically absolute: {ca}");
+    assert!(!Path::new(ca).exists(), "Stop must not create CA state");
     assert_eq!(
         std::fs::read_to_string(project.join(".env")).unwrap(),
         original
@@ -1855,7 +1882,69 @@ async fn status_precedence_cookbook_follows_auth_and_chat() {
             Some("config unavailable".to_string()),
         )
         .await;
-    assert_eq!(status.detail, "Another program is using port 8004.");
+    assert!(!status.reachable, "{status:?}");
+    assert!(
+        status.detail.starts_with("config unavailable"),
+        "{status:?}"
+    );
+    assert!(status.detail.contains("Cookbook"), "{status:?}");
+}
+
+#[tokio::test]
+async fn cookbook_failure_warns_but_does_not_gate_a_healthy_agent() {
+    let (addrs, _) = four_services().await;
+    let health = Health::new_services(addrs, Duration::from_secs(3), Duration::from_secs(5));
+    for cookbook in [CoreState::PortBusy { by_docker: false }, CoreState::Failed] {
+        let status = health
+            .status_with_states(
+                GatewayState::Listening,
+                CoreState::Listening,
+                CoreState::Listening,
+                cookbook,
+                None,
+            )
+            .await;
+        assert!(status.reachable, "{status:?}");
+        assert!(status.detail.contains("Cookbook"), "{status:?}");
+    }
+}
+
+#[tokio::test]
+async fn cookbook_failure_does_not_hide_an_unhealthy_agent_or_other_gate_failures() {
+    let (mut addrs, _) = four_services().await;
+    addrs[2] = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let health = Health::new_services(addrs, Duration::from_millis(50), Duration::from_secs(5));
+    let status = health
+        .status_with_states(
+            GatewayState::Listening,
+            CoreState::Listening,
+            CoreState::Listening,
+            CoreState::Failed,
+            None,
+        )
+        .await;
+    assert!(!status.reachable);
+    assert!(status.detail.contains("agent"), "{status:?}");
+    assert!(status.detail.contains("Cookbook"), "{status:?}");
+
+    let (addrs, _) = four_services().await;
+    let health = Health::new_services(addrs, Duration::from_secs(3), Duration::from_secs(5));
+    for (auth, chat) in [
+        (CoreState::Starting, CoreState::Listening),
+        (CoreState::Listening, CoreState::Failed),
+    ] {
+        let status = health
+            .status_with_states(
+                GatewayState::Listening,
+                auth,
+                chat,
+                CoreState::Failed,
+                Some("config unavailable".into()),
+            )
+            .await;
+        assert!(!status.reachable);
+        assert!(!status.detail.contains("Cookbook"), "{status:?}");
+    }
 }
 
 #[tokio::test]

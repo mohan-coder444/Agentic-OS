@@ -80,13 +80,14 @@ export function composeArgs(project, { files, profiles = [], services = [] }) {
 
 const PASS_THROUGH = ["PATH", "Path", "PATHEXT", "SystemRoot", "windir", "ComSpec", "TEMP", "TMP", "USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA"];
 
-export function childEnv(project, { record = false, caFile, withCa = true } = {}) {
+export function childEnv(project, { record = false, caFile, caSha256, withCa = true } = {}) {
   const env = {};
   for (const key of PASS_THROUGH) if (process.env[key] !== undefined) env[key] = process.env[key];
   env.DOCKER_HOST = DEAD_DOCKER_HOST;
   env.NEXUS_SERVICE_KEY = DUMMY.NEXUS_SERVICE_KEY;
   env.REDIS_PASSWORD = DUMMY.REDIS_PASSWORD;
   if (withCa) env.NEXUS_COOKBOOK_CA_FILE = caFile ?? project.caFile;
+  if (caSha256 !== undefined) env.NEXUS_COOKBOOK_CA_SHA256 = caSha256;
   if (record) {
     env.NEXUS_ENV_ROOT = project.dir.replace(/\\/g, "/");
     env.MONGO_URI_RECORD = DUMMY.MONGO_URI_RECORD;

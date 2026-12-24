@@ -79,6 +79,27 @@ test("all Compose shapes render as the Stage 4 design requires", { skip }, () =>
   assert.deepEqual(problems, []);
 });
 
+test(
+  "the agent-only CA fingerprint label renders from the synthetic child environment",
+  { skip },
+  (t) => {
+    const project = createProject();
+    t.after(project.cleanup);
+    const fingerprint = "a".repeat(64);
+    const config = renderConfig(
+      project,
+      { files: [BASE] },
+      { caSha256: fingerprint },
+    );
+    assert.equal(
+      config.services.agent.labels["com.nexus.cookbook-ca-sha256"],
+      fingerprint,
+    );
+    assert.equal(config.services.redis.labels, undefined);
+    assert.equal(config.services.chromadb.labels, undefined);
+  },
+);
+
 // The evaluators must be able to fail: render one real shape, break it, and
 // expect the named problem. Compose runs once per shape.
 const rendered = {};
@@ -100,8 +121,10 @@ const clone = (value) => JSON.parse(JSON.stringify(value));
 test("a good render of each shape has no problems", { skip }, () => {
   const s = shapes();
   assert.deepEqual(evaluateBaseDefault(s.base, s.project.caFile), []);
+  assert.equal(s.base.services.agent.labels["com.nexus.cookbook-ca-sha256"], "");
   assert.deepEqual(evaluateLegacyProfile(s.legacy, s.project.caFile), []);
   assert.deepEqual(evaluateRecordLegacy(s.recordLegacy), []);
+  assert.equal(s.recordLegacy.services.agent.labels["com.nexus.cookbook-ca-sha256"], "");
   assert.deepEqual(evaluateRecordStage3List(s.stage3), []);
   assert.deepEqual(evaluateRecordTls(s.tls, s.project.caFile), []);
 });

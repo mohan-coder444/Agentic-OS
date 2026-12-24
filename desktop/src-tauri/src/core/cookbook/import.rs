@@ -662,7 +662,7 @@ fn copy_verified(
         .map_err(|_| ImportError::Io)?;
     let mut hash = Sha256::new();
     let mut copied = 0u64;
-    let mut buffer = [0u8; 1024 * 1024];
+    let mut buffer = vec![0u8; 1024 * 1024];
     loop {
         let count = input.read(&mut buffer).map_err(|_| ImportError::Io)?;
         if count == 0 {
@@ -886,6 +886,26 @@ mod tests {
             self.reads += 1;
             self.inner.read(buffer)
         }
+    }
+
+    #[test]
+    fn copy_verified_fits_a_small_thread_stack() {
+        let temp = TempDir::new();
+        let source = temp.path().join("source.bin");
+        let destination = temp.path().join("destination.bin");
+        let bytes = vec![0x5c; 2 * 1024 * 1024 + 3];
+        fs::write(&source, &bytes).unwrap();
+        let digest = sha256(&bytes);
+        let length = bytes.len() as u64;
+        let (from, to) = (source.clone(), destination.clone());
+        let result = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || copy_verified(&from, &to, length, &digest, 0, &mut || u64::MAX))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(result.is_ok());
+        assert_eq!(fs::read(&destination).unwrap(), bytes);
     }
 
     #[test]

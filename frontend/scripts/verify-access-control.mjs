@@ -71,6 +71,11 @@ export function replayEnvironmentRoot() {
   return testRoot();
 }
 
+// The core's key guard (core/key.rs) refuses a missing service key with 403.
+export function vectorKeylessRefused(result) {
+  return !result.error && result.status === 403;
+}
+
 export function sessionPathsAreNotServed(results) {
   return (
     Array.isArray(results) &&
@@ -244,7 +249,7 @@ export async function runAccessChecks({
   const vectorKeyless = await get(
     `http://127.0.0.1:${VECTORS_PORT}/vectors/cortex_docs/count?userId=access-test-a`,
   );
-  mark(ACCESS_CHECK_STEPS[10], !vectorKeyless.error && vectorKeyless.status === 401);
+  mark(ACCESS_CHECK_STEPS[10], vectorKeylessRefused(vectorKeyless));
 
   const loopbackAgent = await get(`http://127.0.0.1:${AGENT_PORT}/api`);
   mark(ACCESS_CHECK_STEPS[11], !loopbackAgent.error && loopbackAgent.status === 200);

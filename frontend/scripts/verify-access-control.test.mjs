@@ -9,6 +9,7 @@ import {
   parseArgs,
   replayEnvironmentRoot,
   sessionPathsAreNotServed,
+  vectorKeylessRefused,
 } from "./verify-access-control.mjs";
 import { assertIsolatedProfile, createTestSession } from "./test-session.mjs";
 
@@ -204,4 +205,10 @@ test("legacy_session_call_without_local_app_data_uses_fake_redis", async () => {
     assert.deepEqual(redisCall.commands[0].slice(3), ["EX", "120"]);
     await session.close();
   });
+});
+
+test("keyless_vector_request_must_get_the_key_guard_403", () => {
+  assert.equal(vectorKeylessRefused({ status: 403 }), true);
+  for (const status of [200, 401, 404, 500]) assert.equal(vectorKeylessRefused({ status }), false);
+  assert.equal(vectorKeylessRefused({ error: "ECONNREFUSED" }), false);
 });

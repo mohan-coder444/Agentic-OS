@@ -188,7 +188,7 @@ Originals already cover `/agent/run`, `/upload`, `/vector/ingest|search|docs`, `
 - Modify: `frontend/scripts/verify-access-control.mjs`, `frontend/scripts/test-session.mjs`
 - Test: `frontend/scripts/verify-access-control.test.mjs` (create if absent)
 
-**Behaviour:** `createTestSession` writes into the session file of an isolated profile given by `--local-app-data <dir>` (refuses the real `%LOCALAPPDATA%`). Steps 1-7 keep meaning; 5a-6b unchanged. Step 8 becomes "8. Vector routes refuse a request without the service key" (401 on 8007); 9a "9a. Agent port 8003 answers on loopback"; 9b "9b. Agent port 8003 and vector port 8007 are closed on the LAN address"; new 9c "9c. No route serves the session file" (GET `/sessions.json`, `/Sessions/sessions.json` on 8001-8007 → not 200).
+**Behaviour:** `createTestSession` writes into the session file of an isolated profile given by `--local-app-data <dir>` (refuses the real `%LOCALAPPDATA%`). Steps 1-7 keep meaning; 5a-6b unchanged. Step 8 becomes "8. Vector routes refuse a request without the service key" (403 on 8007, the core key guard); 9a "9a. Agent port 8003 answers on loopback"; 9b "9b. Agent port 8003 and vector port 8007 are closed on the LAN address"; new 9c "9c. No route serves the session file" (GET `/sessions.json`, `/Sessions/sessions.json` on 8001-8007 → not 200).
 
 - [ ] **Step 1:** Failing tests: `refuses_real_local_app_data`, `step_labels_match_list`, `session_written_to_file`.
 - [ ] **Step 2:** Run; expect FAIL. Implement; expect PASS. Run the script against a replay-port stack; all steps pass.

@@ -10,7 +10,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -19,6 +19,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::core::lifecycle::{CoreHandle, CoreState, PortHolderChecker};
+use crate::core::session_store::{SessionStore, default_sessions_file};
 use crate::gateway::{
     ConfigError, DEFAULT_ORIGINS, Gateway, GatewayConfig, Upstreams, upstream_uri,
 };
@@ -43,7 +44,6 @@ const GATEWAY_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 /// The four services the gate waits for, in the order it names a failure.
 pub const SERVICE_NAMES: [&str; 1] = ["agent"];
 const SERVICE_PORTS: [u16; 1] = [8003];
-const REDIS_PORT: u16 = 6379;
 
 /// The result of a service action, as RC3 returned it to the renderer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -795,14 +795,17 @@ fn existing(folder: &Path) -> bool {
 }
 
 /// Loads the gateway config from a project folder: `JWT_SECRET` from
-/// `backend/gateway/.env`, the service key (and Redis password) from the
-/// root `.env`, Redis on loopback and the four services at 8001–8004.
+/// `backend/gateway/.env`, the service key from the root `.env`, the shared
+/// session store and the four services at 8001–8004.
 /// Errors name the file and the variable, never a value.
-pub fn load_gateway_config(project_folder: &Path) -> Result<GatewayConfig, ConfigError> {
+pub fn load_gateway_config(
+    project_folder: &Path,
+    sessions: Arc<SessionStore>,
+) -> Result<GatewayConfig, ConfigError> {
     GatewayConfig::from_env_files(
         &project_folder.join("backend").join("gateway").join(".env"),
         &project_folder.join(".env"),
-        ("127.0.0.1", REDIS_PORT),
+        sessions,
         Upstreams {
             auth: upstream_uri("127.0.0.1", 8001),
             chat: upstream_uri("127.0.0.1", 8002),
@@ -852,11 +855,30 @@ pub struct DesktopConfigs {
     /// always `None` in production.
     publish_hook: Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
     cookbook_local_app_data: Option<PathBuf>,
+    /// The one session store the core's auth and the gateway share.
+    sessions: Arc<SessionStore>,
+}
+
+/// The session file under `local_app_data`; without a profile folder at
+/// all, a private spot under the temporary directory.
+fn sessions_in(local_app_data: Option<&OsStr>) -> Arc<SessionStore> {
+    let file = default_sessions_file(local_app_data).unwrap_or_else(|| {
+        std::env::temp_dir()
+            .join("Nexus AI")
+            .join("Sessions")
+            .join("sessions.json")
+    });
+    Arc::new(SessionStore::open(file))
 }
 
 impl DesktopConfigs {
     pub fn new() -> Self {
         Self::with_ttl(HEALTH_TTL)
+    }
+
+    /// The shared session store, for the owner that prunes it.
+    pub fn sessions(&self) -> Arc<SessionStore> {
+        self.sessions.clone()
     }
 
     pub fn with_ttl(ttl: Duration) -> Self {
@@ -871,12 +893,16 @@ impl DesktopConfigs {
             }),
             publish_hook: Mutex::new(None),
             cookbook_local_app_data: None,
+            sessions: sessions_in(std::env::var_os("LOCALAPPDATA").as_deref()),
         }
     }
 
-    /// Uses a fixture-local Cookbook state directory instead of the real profile.
+    /// Uses a fixture-local profile directory (Cookbook state and the
+    /// session file) instead of the real profile.
     pub fn cookbook_local_app_data(mut self, path: impl Into<PathBuf>) -> Self {
-        self.cookbook_local_app_data = Some(path.into());
+        let path = path.into();
+        self.sessions = sessions_in(Some(path.as_os_str()));
+        self.cookbook_local_app_data = Some(path);
         self
     }
 
@@ -1109,12 +1135,14 @@ impl DesktopConfigs {
         }
         // File I/O with no lock held; a selection commit meanwhile is
         // caught by the generation recheck inside publish/fail_publish.
-        let gateway_config = load_gateway_config(folder);
+        let gateway_config = load_gateway_config(folder, self.sessions.clone());
         let core_config = match self.cookbook_local_app_data.as_deref() {
-            Some(local_app_data) => {
-                crate::core::config::load_with_local_app_data(folder, local_app_data)
-            }
-            None => crate::core::config::load(folder),
+            Some(local_app_data) => crate::core::config::load_with_local_app_data(
+                folder,
+                local_app_data,
+                self.sessions.clone(),
+            ),
+            None => crate::core::config::load(folder, self.sessions.clone()),
         };
         match (gateway_config, core_config) {
             (Ok(gateway_config), Ok(core_config)) => {
@@ -1431,7 +1459,11 @@ pub async fn start_services_with_local_app_data(
     // Folder-bound Cookbook marker and TLS setup must succeed before the
     // legacy containers are retired. A folder switch during setup also
     // aborts before any Docker effect.
-    let core_config = match crate::core::config::load_with_local_app_data(folder, local_app_data) {
+    let core_config = match crate::core::config::load_with_local_app_data(
+        folder,
+        local_app_data,
+        configs.sessions(),
+    ) {
         Ok(config) => config,
         Err(error) => return Outcome::failed("compose-failed", error.to_string()),
     };
@@ -1493,7 +1525,7 @@ pub async fn start_services_with_local_app_data(
             // is installed, a load failure clears both, and a folder
             // picked while Compose ran wins — this late publish installs
             // nothing (the selection already cleared both handles).
-            match load_gateway_config(folder) {
+            match load_gateway_config(folder, configs.sessions()) {
                 Err(error) => {
                     let detail = error.to_string();
                     if configs.fail_publish(generation, gateway, core, detail.clone()) {

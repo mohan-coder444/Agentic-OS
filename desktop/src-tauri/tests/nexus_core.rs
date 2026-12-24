@@ -2,8 +2,8 @@
 // flag parsing, the config loader, Firebase project-id resolution,
 // the replay database guard, the fake certificate source, and both
 // listeners binding with fake stores. Nothing here needs Docker or
-// Atlas: the auth state carries no client at all, sessions never leave
-// the stub Redis target, and every secret is synthetic.
+// Atlas: the auth state carries no client at all, sessions live in
+// a temp-dir store, and every secret is synthetic.
 
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -25,6 +25,7 @@ use nexus_desktop::core::cookbook::tls::{
 };
 use nexus_desktop::core::cookbook::{CookbookDeps, build_cookbook_context, cookbook_router};
 use nexus_desktop::core::firebase::{GoogleVerifier, IdTokenVerifier, UnavailableCertSource};
+use nexus_desktop::core::session_store::SessionStore;
 use nexus_desktop::core::standalone::{
     CookbookServe, CoreCommand, check_replay_database, cookbook_probe, default_vectors_dir,
     load_core_config, mongo_uri_from_env, parse_core_args, parse_core_command, resolve_project_id,
@@ -32,8 +33,7 @@ use nexus_desktop::core::standalone::{
 };
 use nexus_desktop::core::vectors::VectorStore;
 use nexus_desktop::core::vectors::routes::{COLLECTION, router as vectors_router};
-use nexus_desktop::gateway::config::{RedisTarget, Secret};
-use nexus_desktop::gateway::session::RedisClient;
+use nexus_desktop::gateway::config::Secret;
 
 const SERVICE_KEY: &str = "test-service-key-0123456789abcdef01";
 const PROJECT_ID: &str = "nexus-test-project";
@@ -65,7 +65,7 @@ fn project_folder(name: &str) -> (PathBuf, PathBuf) {
     .unwrap();
     std::fs::write(
         root.join(".env"),
-        "NEXUS_SERVICE_KEY=synthetic-service-key\nREDIS_PASSWORD=synthetic-redis-password\n",
+        "NEXUS_SERVICE_KEY=synthetic-service-key\n",
     )
     .unwrap();
     let key_file = auth_dir.join("serviceAccountKey.json");
@@ -89,8 +89,6 @@ fn valid_args() -> Vec<String> {
         "root.env",
         "--gateway-env",
         "gateway.env",
-        "--redis",
-        "127.0.0.1:16379",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -110,8 +108,8 @@ fn parses_the_full_flag_set() {
     assert_eq!(parsed.port_chat, 18102);
     assert_eq!(parsed.root_env, PathBuf::from("root.env"));
     assert_eq!(parsed.gateway_env, PathBuf::from("gateway.env"));
-    assert_eq!(parsed.redis_host, "127.0.0.1");
-    assert_eq!(parsed.redis_port, 16379);
+    assert_eq!(parsed.gateway_port, None, "no gateway unless asked");
+    assert_eq!(parsed.sessions_file, None);
     assert!(parsed.replay);
     assert_eq!(parsed.project_id.as_deref(), Some("proj-1"));
 }
@@ -214,13 +212,7 @@ async fn serve_vectors_answers_with_the_key_on_both_loopbacks() {
 fn every_missing_flag_is_named() {
     // Remove each required flag (and its value) in turn.
     let full = valid_args();
-    for flag in [
-        "--port-auth",
-        "--port-chat",
-        "--root-env",
-        "--gateway-env",
-        "--redis",
-    ] {
+    for flag in ["--port-auth", "--port-chat", "--root-env", "--gateway-env"] {
         let at = full.iter().position(|arg| arg == flag).unwrap();
         let mut args = full.clone();
         args.drain(at..at + 2);
@@ -306,48 +298,86 @@ fn unknown_arguments_are_refused_without_echoing_their_value() {
 }
 
 #[test]
-fn malformed_redis_targets_name_the_flag() {
-    for bad in [
-        "127.0.0.1",
-        ":16379",
-        "127.0.0.1:notaport",
-        "127.0.0.1:99999",
-        "",
+fn redis_flag_is_gone() {
+    let mut args = valid_args();
+    args.extend(args_of(&["--redis", "127.0.0.1:16379"]));
+    let error = parse_core_args(&args).expect_err("--redis is no longer a flag");
+    assert_eq!(error, "unknown argument");
+}
+
+#[test]
+fn gateway_port_and_sessions_file_flags() {
+    let mut args = valid_args();
+    args.extend(args_of(&[
+        "--gateway-port",
+        "18100",
+        "--sessions-file",
+        "some dir/sessions.json",
+    ]));
+    let parsed = parse_core_args(&args).expect("gateway flags parse");
+    assert_eq!(parsed.gateway_port, Some(18100));
+    assert_eq!(
+        parsed.sessions_file,
+        Some(PathBuf::from("some dir/sessions.json"))
+    );
+
+    for bad in ["TOPSECRET", "99999", "-1", ""] {
+        let mut args = valid_args();
+        args.extend(args_of(&["--gateway-port", bad]));
+        let error = parse_core_args(&args).expect_err("bad gateway port must fail");
+        assert!(error.contains("--gateway-port"), "{error}");
+        assert!(!error.contains("TOPSECRET"), "{error}");
+    }
+    for bad in ["", "--replay"] {
+        let mut args = valid_args();
+        args.extend(args_of(&["--sessions-file", bad]));
+        let error = parse_core_args(&args).expect_err("bad sessions file must fail");
+        assert!(error.contains("--sessions-file"), "{error}");
+    }
+    let mut args = valid_args();
+    args.extend(args_of(&[
+        "--gateway-port",
+        "18100",
+        "--gateway-port",
+        "18101",
+    ]));
+    let error = parse_core_args(&args).expect_err("repeated flag must fail");
+    assert!(error.contains("--gateway-port"), "{error}");
+    let mut args = valid_args();
+    args.extend(args_of(&["--sessions-file", "a", "--sessions-file", "b"]));
+    let error = parse_core_args(&args).expect_err("repeated flag must fail");
+    assert!(error.contains("--sessions-file"), "{error}");
+}
+
+#[test]
+fn the_gateway_port_must_differ_from_every_other_port() {
+    for (flag, other) in [
+        ("--port-auth", "18101"),
+        ("--port-chat", "18102"),
+        ("--vectors-port", "8007"),
     ] {
         let mut args = valid_args();
-        let at = args.iter().position(|a| a == "--redis").unwrap();
-        args[at + 1] = bad.into();
-        let error = parse_core_args(&args).expect_err("bad redis target must fail");
-        assert!(error.contains("--redis"), "{error}");
-        // The rejected value itself (host included) must never be
-        // echoed back, for every row of the table.
-        if !bad.is_empty() {
-            assert!(!error.contains(bad), "{error} echoed {bad:?}");
-        }
+        args.extend(args_of(&["--gateway-port", other]));
+        let error = parse_core_args(&args).expect_err("a shared port must fail");
+        assert!(error.contains("--gateway-port"), "{error}");
+        assert!(error.contains(flag), "{error} must name {flag}");
     }
 }
 
 // ---- config loader ---------------------------------------------------------------
 
 #[test]
-fn config_loads_jwt_key_redis_and_project_id_from_a_path_with_spaces() {
+fn config_loads_jwt_key_and_project_id_from_a_path_with_spaces() {
     let (root, _key_file) = project_folder("config-ok");
     let config = load_core_config(
         &root.join("backend").join("gateway").join(".env"),
         &root.join(".env"),
-        ("127.0.0.1", 16379),
         None,
         None,
     )
     .expect("synthetic project folder loads");
     assert_eq!(config.jwt_secret.as_str(), "synthetic-jwt-secret");
     assert_eq!(config.service_key.as_str(), "synthetic-service-key");
-    assert_eq!(config.redis.host, "127.0.0.1");
-    assert_eq!(config.redis.port, 16379);
-    assert_eq!(
-        config.redis.password.as_ref().map(|p| p.as_str()),
-        Some("synthetic-redis-password")
-    );
     assert_eq!(config.project_id, "proj-from-file");
 
     // Neither the rest of the key file nor any secret may surface in
@@ -356,31 +386,11 @@ fn config_loads_jwt_key_redis_and_project_id_from_a_path_with_spaces() {
         for secret in [
             "synthetic-jwt-secret",
             "synthetic-service-key",
-            "synthetic-redis-password",
             "DO-NOT-LEAK-PRIVATE-KEY",
         ] {
             assert!(!text.contains(secret), "debug leaked {secret}");
         }
     }
-}
-
-#[test]
-fn an_empty_redis_password_means_no_auth() {
-    let (root, _key_file) = project_folder("config-noredispw");
-    std::fs::write(
-        root.join(".env"),
-        "NEXUS_SERVICE_KEY=synthetic-service-key\nREDIS_PASSWORD=\n",
-    )
-    .unwrap();
-    let config = load_core_config(
-        &root.join("backend").join("gateway").join(".env"),
-        &root.join(".env"),
-        ("127.0.0.1", 16379),
-        Some("proj-flag"),
-        None,
-    )
-    .expect("loads without a redis password");
-    assert_eq!(config.redis.password, None);
 }
 
 #[test]
@@ -391,21 +401,15 @@ fn config_errors_name_file_and_variable_only() {
 
     // Missing gateway file.
     let missing = root.join("backend").join("gateway").join("absent.env");
-    let error = load_core_config(&missing, &root_env, ("127.0.0.1", 16379), Some("p"), None)
+    let error = load_core_config(&missing, &root_env, Some("p"), None)
         .expect_err("missing gateway file must fail");
     let shown = format!("{error}");
     assert!(shown.contains("absent.env"), "{shown}");
 
     // Gateway file without JWT_SECRET.
     std::fs::write(&gateway_env, "OTHER=value\n").unwrap();
-    let error = load_core_config(
-        &gateway_env,
-        &root_env,
-        ("127.0.0.1", 16379),
-        Some("p"),
-        None,
-    )
-    .expect_err("missing JWT_SECRET must fail");
+    let error = load_core_config(&gateway_env, &root_env, Some("p"), None)
+        .expect_err("missing JWT_SECRET must fail");
     let shown = format!("{error}");
     assert!(shown.contains("JWT_SECRET"), "{shown}");
     assert!(shown.contains("gateway"), "{shown}");
@@ -413,29 +417,16 @@ fn config_errors_name_file_and_variable_only() {
 
     // Root file without NEXUS_SERVICE_KEY (JWT_SECRET restored).
     std::fs::write(&gateway_env, "JWT_SECRET=synthetic-jwt-secret\n").unwrap();
-    std::fs::write(&root_env, "REDIS_PASSWORD=synthetic-redis-password\n").unwrap();
-    let error = load_core_config(
-        &gateway_env,
-        &root_env,
-        ("127.0.0.1", 16379),
-        Some("p"),
-        None,
-    )
-    .expect_err("missing service key must fail");
+    std::fs::write(&root_env, "OTHER_VALUE=1\n").unwrap();
+    let error = load_core_config(&gateway_env, &root_env, Some("p"), None)
+        .expect_err("missing service key must fail");
     let shown = format!("{error}");
     assert!(shown.contains("NEXUS_SERVICE_KEY"), "{shown}");
     assert!(!shown.contains("synthetic-jwt-secret"), "{shown}");
-    assert!(!shown.contains("synthetic-redis-password"), "{shown}");
 
     // Missing root file.
-    let error = load_core_config(
-        &gateway_env,
-        &root.join("absent-root.env"),
-        ("127.0.0.1", 16379),
-        Some("p"),
-        None,
-    )
-    .expect_err("missing root file must fail");
+    let error = load_core_config(&gateway_env, &root.join("absent-root.env"), Some("p"), None)
+        .expect_err("missing root file must fail");
     assert!(format!("{error}").contains("absent-root.env"), "{error}");
 }
 
@@ -501,7 +492,6 @@ fn project_id_uses_the_auth_env_before_the_key_file() {
     let config = load_core_config(
         &root.join("backend").join("gateway").join(".env"),
         &root_env,
-        ("127.0.0.1", 16379),
         None,
         None,
     )
@@ -689,11 +679,9 @@ fn fake_routers() -> (axum::Router, axum::Router) {
     ));
     let auth_state = AuthState::new(
         Arc::new(InMemoryUserStore::new()),
-        RedisClient::new(RedisTarget {
-            host: "127.0.0.1".into(),
-            port: 1,
-            password: None,
-        }),
+        Arc::new(SessionStore::open(
+            temp_root("fake-routers-sessions").join("sessions.json"),
+        )),
         Secret::new("test-jwt-secret"),
         Secret::new(SERVICE_KEY),
         verifier,
@@ -839,8 +827,8 @@ fn binary_flags(root: &std::path::Path) -> Vec<String> {
             .join(".env")
             .to_str()
             .unwrap(),
-        "--redis",
-        "127.0.0.1:16379",
+        "--sessions-file",
+        root.join("sessions.json").to_str().unwrap(),
         "--replay",
     ])
 }

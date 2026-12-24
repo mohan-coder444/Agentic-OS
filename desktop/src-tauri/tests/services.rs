@@ -39,9 +39,23 @@ fn test_configs_with_ttl(ttl: Duration) -> DesktopConfigs {
         .cookbook_local_app_data(temp_dir(&format!("configs-profile-{id}")))
 }
 
+// A session store in the project's temp dir; no test here signs in.
+fn test_sessions(
+    folder: &Path,
+) -> std::sync::Arc<nexus_desktop::core::session_store::SessionStore> {
+    std::sync::Arc::new(nexus_desktop::core::session_store::SessionStore::open(
+        folder.join(".test-sessions").join("sessions.json"),
+    ))
+}
+
 fn load_test_core_config(folder: &Path) -> nexus_desktop::core::config::CoreConfig {
     let local_app_data = folder.join(".test-local-app-data");
-    nexus_desktop::core::config::load_with_local_app_data(folder, &local_app_data).unwrap()
+    nexus_desktop::core::config::load_with_local_app_data(
+        folder,
+        &local_app_data,
+        test_sessions(folder),
+    )
+    .unwrap()
 }
 // The fake docker, built by cargo as an example of this package.
 // `cargo test` builds the examples into <target>/<profile>/examples.
@@ -290,8 +304,12 @@ fn core_config_loads_optional_redacted_hf_token_and_folder_scoped_tls_paths() {
     std::fs::create_dir_all(&cookbook_env).unwrap();
     std::fs::write(cookbook_env.join(".env"), "HF_TOKEN=hf_synthetic_secret\n").unwrap();
 
-    let config =
-        nexus_desktop::core::config::load_with_local_app_data(&project, &local_app_data).unwrap();
+    let config = nexus_desktop::core::config::load_with_local_app_data(
+        &project,
+        &local_app_data,
+        test_sessions(&project),
+    )
+    .unwrap();
     let cookbook = config.cookbook.as_ref().expect("Cookbook config");
     assert_eq!(
         config.hf_token.as_ref().map(|token| token.as_str()),
@@ -303,8 +321,12 @@ fn core_config_loads_optional_redacted_hf_token_and_folder_scoped_tls_paths() {
     assert!(cookbook.paths.tls_dir().join("cert.pem").is_file());
 
     std::fs::remove_file(cookbook_env.join(".env")).unwrap();
-    let config =
-        nexus_desktop::core::config::load_with_local_app_data(&project, &local_app_data).unwrap();
+    let config = nexus_desktop::core::config::load_with_local_app_data(
+        &project,
+        &local_app_data,
+        test_sessions(&project),
+    )
+    .unwrap();
     assert!(config.hf_token.is_none());
 }
 
@@ -894,14 +916,13 @@ fn load_gateway_config_reads_both_env_files() {
         "REDIS_PASSWORD=redis-test-value\nNEXUS_SERVICE_KEY=key-test-value\n",
     )
     .unwrap();
-    let config = load_gateway_config(&project).unwrap();
+    let sessions = test_sessions(&project);
+    let config = load_gateway_config(&project, sessions.clone()).unwrap();
     assert_eq!(config.jwt_secret.as_str(), "test-jwt-secret");
     assert_eq!(config.service_key.as_str(), "key-test-value");
-    assert_eq!(config.redis.host, "127.0.0.1");
-    assert_eq!(config.redis.port, 6379);
-    assert_eq!(
-        config.redis.password.as_ref().map(|p| p.as_str()),
-        Some("redis-test-value")
+    assert!(
+        std::sync::Arc::ptr_eq(&config.sessions, &sessions),
+        "the gateway reads the session store it was given"
     );
     assert_eq!(config.upstreams.auth.to_string(), "http://127.0.0.1:8001/");
     assert_eq!(config.upstreams.chat.to_string(), "http://127.0.0.1:8002/");
@@ -920,7 +941,7 @@ fn load_gateway_config_reads_both_env_files() {
 fn load_gateway_config_names_a_missing_gateway_file() {
     let project = temp_dir("cfg-nogateway");
     std::fs::write(project.join(".env"), "NEXUS_SERVICE_KEY=key-test-value\n").unwrap();
-    let error = load_gateway_config(&project).unwrap_err();
+    let error = load_gateway_config(&project, test_sessions(&project)).unwrap_err();
     let message = error.to_string();
     let expected = project
         .join("backend")
@@ -940,7 +961,7 @@ fn load_gateway_config_names_a_missing_service_key() {
     let project = temp_dir("cfg-nokey");
     write_gateway_env(&project);
     std::fs::write(project.join(".env"), "REDIS_PASSWORD=redis-test-value\n").unwrap();
-    let error = load_gateway_config(&project).unwrap_err();
+    let error = load_gateway_config(&project, test_sessions(&project)).unwrap_err();
     let message = error.to_string();
     assert!(message.contains("NEXUS_SERVICE_KEY"), "{message}");
     let root = project.join(".env").display().to_string();
@@ -1657,7 +1678,7 @@ fn selection_clears_both_at_once_and_a_stale_publish_cannot_reinstall() {
         &folder_a,
         &gateway,
         &core,
-        load_gateway_config(&folder_a).unwrap(),
+        load_gateway_config(&folder_a, test_sessions(&folder_a)).unwrap(),
         load_test_core_config(&folder_a),
     );
     assert!(!published, "stale publish refused");
@@ -1676,7 +1697,7 @@ fn selection_clears_both_at_once_and_a_stale_publish_cannot_reinstall() {
         &folder_a,
         &gateway,
         &core,
-        load_gateway_config(&folder_a).unwrap(),
+        load_gateway_config(&folder_a, test_sessions(&folder_a)).unwrap(),
         load_test_core_config(&folder_a),
     );
     assert!(!published, "stale publish refused after B loaded");
@@ -2081,7 +2102,7 @@ fn publish_and_selection_commit_serialize() {
             &folder_a_pub,
             &publish_gateway,
             &publish_core,
-            load_gateway_config(&folder_a_pub).unwrap(),
+            load_gateway_config(&folder_a_pub, test_sessions(&folder_a_pub)).unwrap(),
             load_test_core_config(&folder_a_pub),
         )
     });

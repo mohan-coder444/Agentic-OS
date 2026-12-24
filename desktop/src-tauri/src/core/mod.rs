@@ -15,6 +15,7 @@ pub mod http;
 pub mod key;
 pub mod lifecycle;
 pub mod messages;
+pub mod session_store;
 pub mod sessions;
 pub mod standalone;
 pub mod validate;

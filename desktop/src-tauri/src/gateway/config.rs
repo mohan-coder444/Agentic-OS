@@ -1,4 +1,4 @@
-// Gateway configuration: the JWT secret, the Redis target, the local
+// Gateway configuration: the JWT secret, the session store, the local
 // service key, the four upstream URIs and the CORS allowlist. Secrets are
 // read from the project's `.env` files and never logged: `Debug` redacts
 // them, and errors name the file and the variable, never a value.
@@ -6,8 +6,11 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
 
 use axum::http::Uri;
+
+use crate::core::session_store::SessionStore;
 
 /// A secret value. `Debug` prints `[redacted]`; there is deliberately no
 /// `Display`, so a secret cannot land in a log line by formatting.
@@ -46,31 +49,13 @@ pub struct Upstreams {
     pub cookbook: Uri,
 }
 
-/// Where the session store lives. An absent password means no AUTH.
-#[derive(Clone)]
-pub struct RedisTarget {
-    pub host: String,
-    pub port: u16,
-    pub password: Option<Secret>,
-}
-
-impl fmt::Debug for RedisTarget {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RedisTarget")
-            .field("host", &self.host)
-            .field("port", &self.port)
-            .field("password", &self.password)
-            .finish()
-    }
-}
-
 /// Everything the gateway needs once running. Replacing a whole
 /// `GatewayConfig` (via `Gateway::configure`) swaps the running gateway
 /// atomically; there is no partial reconfiguration.
 #[derive(Clone)]
 pub struct GatewayConfig {
     pub jwt_secret: Secret,
-    pub redis: RedisTarget,
+    pub sessions: Arc<SessionStore>,
     pub service_key: Secret,
     pub upstreams: Upstreams,
     pub allowed_origins: Vec<String>,
@@ -80,7 +65,7 @@ impl fmt::Debug for GatewayConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GatewayConfig")
             .field("jwt_secret", &self.jwt_secret)
-            .field("redis", &self.redis)
+            .field("sessions", &self.sessions)
             .field("service_key", &self.service_key)
             .field("upstreams", &self.upstreams)
             .field("allowed_origins", &self.allowed_origins)
@@ -112,14 +97,13 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 impl GatewayConfig {
-    /// Reads `JWT_SECRET` from `gateway_env`, and `REDIS_PASSWORD` and
-    /// `NEXUS_SERVICE_KEY` from `root_env`. A missing or empty required
-    /// variable is an error naming the file and the variable — never the
-    /// value. An empty `REDIS_PASSWORD` means Redis needs no AUTH.
+    /// Reads `JWT_SECRET` from `gateway_env` and `NEXUS_SERVICE_KEY` from
+    /// `root_env`. A missing or empty required variable is an error naming
+    /// the file and the variable — never the value.
     pub fn from_env_files(
         gateway_env: &Path,
         root_env: &Path,
-        redis: (&str, u16),
+        sessions: Arc<SessionStore>,
         upstreams: Upstreams,
         allowed_origins: Vec<String>,
     ) -> Result<Self, ConfigError> {
@@ -127,17 +111,9 @@ impl GatewayConfig {
         let root_values = read_env_file(root_env)?;
         let jwt_secret = required(&gateway_values, "JWT_SECRET", gateway_env)?;
         let service_key = required(&root_values, "NEXUS_SERVICE_KEY", root_env)?;
-        let password = root_values
-            .get("REDIS_PASSWORD")
-            .filter(|value| !value.is_empty())
-            .map(|value| Secret::new(value.clone()));
         Ok(Self {
             jwt_secret: Secret::new(jwt_secret),
-            redis: RedisTarget {
-                host: redis.0.to_string(),
-                port: redis.1,
-                password,
-            },
+            sessions,
             service_key: Secret::new(service_key),
             upstreams,
             allowed_origins,
@@ -218,11 +194,9 @@ mod tests {
     fn debug_redacts_every_secret() {
         let cfg = GatewayConfig {
             jwt_secret: Secret::new("jwt-value"),
-            redis: RedisTarget {
-                host: "127.0.0.1".into(),
-                port: 6379,
-                password: Some(Secret::new("redis-value")),
-            },
+            sessions: Arc::new(SessionStore::open(
+                std::env::temp_dir().join(format!("nexus-gwcfg-{}.json", std::process::id())),
+            )),
             service_key: Secret::new("key-value"),
             upstreams: Upstreams {
                 auth: "http://127.0.0.1:8001".parse().expect("uri"),
@@ -233,7 +207,7 @@ mod tests {
             allowed_origins: vec![],
         };
         let debug = format!("{cfg:?}");
-        for secret in ["jwt-value", "redis-value", "key-value"] {
+        for secret in ["jwt-value", "key-value"] {
             assert!(!debug.contains(secret), "Debug leaked a secret");
         }
     }

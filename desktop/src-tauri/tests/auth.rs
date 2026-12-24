@@ -1,5 +1,5 @@
-use std::collections::HashMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -17,8 +17,7 @@ use rsa::traits::PublicKeyParts;
 use rsa::{Pkcs1v15Sign, RsaPrivateKey};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tower_service::Service;
 
 use nexus_desktop::core::DbError;
@@ -27,9 +26,9 @@ use nexus_desktop::core::db::Db;
 use nexus_desktop::core::firebase::{
     CertFetch, CertSource, GoogleVerifier, IdTokenVerifier, VerifiedToken, VerifyError,
 };
+use nexus_desktop::core::session_store::SessionStore;
 use nexus_desktop::core::{errors, sessions, validate};
-use nexus_desktop::gateway::config::{RedisTarget, Secret};
-use nexus_desktop::gateway::session::RedisClient;
+use nexus_desktop::gateway::config::Secret;
 
 const SERVICE_KEY: &str = "test-service-key-0123456789abcdef01";
 const JWT_SECRET: &str = "test-jwt-secret-0123456789abcdef";
@@ -255,122 +254,89 @@ fn session_token(user_id: &str, sid: &str, expires_delta: i64) -> String {
     )
 }
 
-// ---- stub RESP Redis ----------------------------------------------------
+// ---- session store in a temp dir ------------------------------------------
 
-#[derive(Default)]
-struct StubState {
-    store: HashMap<String, String>,
-    sets: Vec<(String, String, String)>,
-    dels: Vec<String>,
-    commands: Vec<String>,
-    connections: usize,
+// The shared session store over a private temp dir; `entries` reads the file
+// the way the replay starter writes it.
+struct StubSessions {
+    store: Arc<SessionStore>,
+    file: PathBuf,
+    dir: PathBuf,
 }
 
-struct StubRedis {
-    state: Arc<Mutex<StubState>>,
-    port: u16,
-}
-
-async fn start_stub_redis() -> StubRedis {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let state = Arc::new(Mutex::new(StubState::default()));
-    let shared = state.clone();
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let shared = shared.clone();
-            tokio::spawn(async move {
-                shared.lock().unwrap().connections += 1;
-                let _ = serve_conn(stream, shared).await;
-            });
-        }
-    });
-    StubRedis { state, port }
-}
-
-async fn read_command(reader: &mut BufReader<TcpStream>) -> Option<Vec<String>> {
-    let mut line = String::new();
-    if reader.read_line(&mut line).await.ok()? == 0 {
-        return None;
+impl Drop for StubSessions {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
     }
-    let count: usize = line.trim().strip_prefix('*')?.parse().ok()?;
-    let mut args = Vec::new();
-    for _ in 0..count {
-        let mut len_line = String::new();
-        if reader.read_line(&mut len_line).await.ok()? == 0 {
-            return None;
-        }
-        let len: usize = len_line.trim().strip_prefix('$')?.parse().ok()?;
-        let mut buf = vec![0u8; len + 2];
-        reader.read_exact(&mut buf).await.ok()?;
-        args.push(String::from_utf8_lossy(&buf[..len]).into_owned());
-    }
-    Some(args)
 }
 
-async fn serve_conn(stream: TcpStream, state: Arc<Mutex<StubState>>) -> std::io::Result<()> {
-    let mut reader = BufReader::new(stream);
-    loop {
-        let Some(args) = read_command(&mut reader).await else {
-            return Ok(());
+fn new_sessions_dir() -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "nexus-auth-sessions-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn start_stub_sessions() -> StubSessions {
+    let dir = new_sessions_dir();
+    let file = dir.join("sessions.json");
+    let store = Arc::new(SessionStore::open(file.clone()));
+    StubSessions { store, file, dir }
+}
+
+// A store whose file sits under a regular file, so every write fails.
+fn failing_stub_sessions() -> StubSessions {
+    let dir = new_sessions_dir();
+    let blocker = dir.join("blocker");
+    std::fs::write(&blocker, b"not a directory").unwrap();
+    let file = blocker.join("sessions.json");
+    let store = Arc::new(SessionStore::open(file.clone()));
+    StubSessions { store, file, dir }
+}
+
+impl StubSessions {
+    // Every entry in the file as key -> (value, expires_at); empty when
+    // nothing was ever written.
+    fn entries(&self) -> std::collections::BTreeMap<String, (String, u64)> {
+        let Ok(bytes) = std::fs::read(&self.file) else {
+            return Default::default();
         };
-        let cmd = args
-            .first()
-            .cloned()
-            .unwrap_or_default()
-            .to_ascii_uppercase();
-        state.lock().unwrap().commands.push(cmd.clone());
-        let reply: Vec<u8> = match cmd.as_str() {
-            "AUTH" => b"+OK\r\n".to_vec(),
-            "PING" => b"+PONG\r\n".to_vec(),
-            "SET" => {
-                let (key, value, ttl) = (
-                    args.get(1).cloned().unwrap_or_default(),
-                    args.get(2).cloned().unwrap_or_default(),
-                    args.get(4).cloned().unwrap_or_default(),
-                );
-                let mut st = state.lock().unwrap();
-                st.store.insert(key.clone(), value.clone());
-                st.sets.push((key, value, ttl));
-                b"+OK\r\n".to_vec()
-            }
-            "GET" => {
-                let value = state
-                    .lock()
-                    .unwrap()
-                    .store
-                    .get(args.get(1).map(String::as_str).unwrap_or(""))
-                    .cloned();
-                match value {
-                    Some(v) => format!("${}\r\n{}\r\n", v.len(), v).into_bytes(),
-                    None => b"$-1\r\n".to_vec(),
-                }
-            }
-            "DEL" => {
-                let key = args.get(1).cloned().unwrap_or_default();
-                let mut st = state.lock().unwrap();
-                st.dels.push(key.clone());
-                if st.store.remove(&key).is_some() {
-                    b":1\r\n".to_vec()
-                } else {
-                    b":0\r\n".to_vec()
-                }
-            }
-            _ => b"-ERR unknown command\r\n".to_vec(),
-        };
-        reader.get_mut().write_all(&reply).await?;
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+        parsed["entries"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, entry)| {
+                (
+                    key.clone(),
+                    (
+                        entry["value"].as_str().unwrap().to_string(),
+                        entry["expires_at"].as_u64().unwrap(),
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    fn has(&self, key: &str) -> bool {
+        self.entries().contains_key(key)
+    }
+
+    async fn seed(&self, key: &str, value: &str) {
+        self.store.set_ex(key, value, 3600).await.unwrap();
     }
 }
 
-fn redis_client(port: u16) -> RedisClient {
-    RedisClient::new(RedisTarget {
-        host: "127.0.0.1".into(),
-        port,
-        password: None,
-    })
+fn assert_ttl(expires_at: u64, seconds: u64) {
+    let now = now_secs();
+    assert!(
+        expires_at <= now + seconds && expires_at + 30 >= now + seconds,
+        "expires_at {expires_at} is not about {seconds}s from {now}"
+    );
 }
 
 async fn closed_port() -> u16 {
@@ -474,28 +440,24 @@ impl IdTokenVerifier for RecordingVerifier {
 struct Harness {
     app: Router,
     users: Arc<InMemoryUserStore>,
-    redis: StubRedis,
+    sessions: StubSessions,
 }
 
 async fn harness() -> Harness {
-    let stub = start_stub_redis().await;
+    let stub = start_stub_sessions();
     let cert_calls = Arc::new(AtomicUsize::new(0));
     let verifier: Arc<dyn IdTokenVerifier> = Arc::new(GoogleVerifier::new(
         PROJECT_ID,
         Arc::new(FakeCerts::good(cert_calls.clone())),
     ));
-    harness_with(verifier, redis_client(stub.port), stub).await
+    harness_with(verifier, stub).await
 }
 
-async fn harness_with(
-    verifier: Arc<dyn IdTokenVerifier>,
-    redis: RedisClient,
-    stub: StubRedis,
-) -> Harness {
+async fn harness_with(verifier: Arc<dyn IdTokenVerifier>, sessions: StubSessions) -> Harness {
     let users = Arc::new(InMemoryUserStore::new());
     let state = AuthState::new(
         users.clone(),
-        redis,
+        sessions.store.clone(),
         Secret::new(JWT_SECRET),
         Secret::new(SERVICE_KEY),
         verifier,
@@ -504,7 +466,7 @@ async fn harness_with(
     Harness {
         app: auth::auth_router(state),
         users,
-        redis: stub,
+        sessions,
     }
 }
 
@@ -601,7 +563,7 @@ async fn recorded_shapes_and_me_and_logout() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(body, NOT_AUTHENTICATED);
 
-    // GET /me valid cookie (012 shape): JWT only, no Redis access.
+    // GET /me valid cookie (012 shape): JWT only, no session store access.
     let token = session_token("record-a", "rec-session-a", 3600);
     let (status, _, body) = send(
         &mut app,
@@ -619,11 +581,10 @@ async fn recorded_shapes_and_me_and_logout() {
         body,
         r#"{"user":{"_id":"record-a","name":"Record A","email":"a@record.local","avatar":""}}"#
     );
-    {
-        let st = h.redis.state.lock().unwrap();
-        assert_eq!(st.connections, 0, "/me must not touch Redis");
-        assert!(st.commands.is_empty());
-    }
+    assert!(
+        h.sessions.entries().is_empty(),
+        "/me must not touch the session store"
+    );
 
     // Expired token -> 401.
     let expired = session_token("record-a", "rec-session-a", -3600);
@@ -694,12 +655,14 @@ async fn recorded_shapes_and_me_and_logout() {
         CLEAR_COOKIE
     );
 
-    // Logout with a genuine cookie removes the Redis record (021 shape).
+    // Logout with a genuine cookie removes the session record (021 shape).
     let live = session_token("record-logout", "rec-session-logout", 3600);
-    h.redis.state.lock().unwrap().store.insert(
-        "session:rec-session-logout".into(),
-        r#"{"userId":"record-logout","createdAt":"2026-01-01T00:00:00.000Z"}"#.into(),
-    );
+    h.sessions
+        .seed(
+            "session:rec-session-logout",
+            r#"{"userId":"record-logout","createdAt":"2026-01-01T00:00:00.000Z"}"#,
+        )
+        .await;
     let (status, hdrs, body) = send(
         &mut app,
         Method::POST,
@@ -717,11 +680,7 @@ async fn recorded_shapes_and_me_and_logout() {
         hdrs.get(header::SET_COOKIE).unwrap().to_str().unwrap(),
         CLEAR_COOKIE
     );
-    {
-        let st = h.redis.state.lock().unwrap();
-        assert!(!st.store.contains_key("session:rec-session-logout"));
-        assert_eq!(st.dels, vec!["session:rec-session-logout".to_string()]);
-    }
+    assert!(!h.sessions.has("session:rec-session-logout"));
 
     // Forged-signature cookie removes nothing.
     let forged = hs256_token(
@@ -729,12 +688,9 @@ async fn recorded_shapes_and_me_and_logout() {
         &json!({"userId": "victim", "sid": "victim-sid", "exp": now_secs() + 3600}),
         b"attacker-secret",
     );
-    h.redis
-        .state
-        .lock()
-        .unwrap()
-        .store
-        .insert("session:victim-sid".into(), r#"{"userId":"victim"}"#.into());
+    h.sessions
+        .seed("session:victim-sid", r#"{"userId":"victim"}"#)
+        .await;
     let (status, _, body) = send(
         &mut app,
         Method::POST,
@@ -748,20 +704,13 @@ async fn recorded_shapes_and_me_and_logout() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, LOGGED_OUT);
-    {
-        let st = h.redis.state.lock().unwrap();
-        assert!(st.store.contains_key("session:victim-sid"));
-        assert!(!st.dels.iter().any(|k| k == "session:victim-sid"));
-    }
+    assert!(h.sessions.has("session:victim-sid"));
 
     // Expired-but-genuine cookie still ends its session.
     let expired_genuine = session_token("record-a", "old-sid", -3600);
-    h.redis
-        .state
-        .lock()
-        .unwrap()
-        .store
-        .insert("session:old-sid".into(), r#"{"userId":"record-a"}"#.into());
+    h.sessions
+        .seed("session:old-sid", r#"{"userId":"record-a"}"#)
+        .await;
     let (status, _, _) = send(
         &mut app,
         Method::POST,
@@ -774,14 +723,7 @@ async fn recorded_shapes_and_me_and_logout() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        !h.redis
-            .state
-            .lock()
-            .unwrap()
-            .store
-            .contains_key("session:old-sid")
-    );
+    assert!(!h.sessions.has("session:old-sid"));
 }
 
 // ---- POST /google happy paths ----------------------------------------------
@@ -879,14 +821,14 @@ async fn google_login_creates_then_reuses_user_and_sessions() {
     assert_eq!(sid.len(), 36);
     assert_eq!(sid.as_bytes()[14], b'4');
 
-    // Redis record: session:<sid> -> {"userId","createdAt"} with EX 604800.
+    // Session record: session:<sid> -> {"userId","createdAt"}, expiring in 604800 s.
     {
-        let st = h.redis.state.lock().unwrap();
-        assert_eq!(st.sets.len(), 1);
-        assert_eq!(st.sets[0].0, format!("session:{sid}"));
-        assert_eq!(st.sets[0].2, "604800");
-        let record: Value = serde_json::from_str(&st.sets[0].1).unwrap();
-        assert_increasing(&positions(&st.sets[0].1, &["userId", "createdAt"]));
+        let entries = h.sessions.entries();
+        assert_eq!(entries.len(), 1);
+        let (value, expires_at) = &entries[&format!("session:{sid}")];
+        assert_ttl(*expires_at, 604_800);
+        let record: Value = serde_json::from_str(value).unwrap();
+        assert_increasing(&positions(value, &["userId", "createdAt"]));
         assert_eq!(record["userId"], id);
         assert!(record["createdAt"].as_str().unwrap().ends_with('Z'));
     }
@@ -927,13 +869,10 @@ async fn google_login_creates_then_reuses_user_and_sessions() {
     let payload2: Value = serde_json::from_slice(&payload2_bytes).unwrap();
     assert_ne!(payload2["sid"].as_str().unwrap(), sid);
     {
-        let st = h.redis.state.lock().unwrap();
-        assert_eq!(st.sets.len(), 2);
-        assert!(st.store.contains_key(&format!("session:{sid}")));
-        assert!(
-            st.store
-                .contains_key(&format!("session:{}", payload2["sid"].as_str().unwrap()))
-        );
+        let entries = h.sessions.entries();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.contains_key(&format!("session:{sid}")));
+        assert!(entries.contains_key(&format!("session:{}", payload2["sid"].as_str().unwrap())));
     }
 
     // Missing email/name/picture stores "".
@@ -1176,7 +1115,7 @@ async fn google_login_rejections_and_outages() {
         assert_eq!(text, INVALID_TOKEN, "{name}");
         assert!(hdrs.get(header::SET_COOKIE).is_none(), "{name}");
         assert_eq!(h.users.len(), 0, "{name}");
-        assert!(h.redis.state.lock().unwrap().sets.is_empty(), "{name}");
+        assert!(h.sessions.entries().is_empty(), "{name}");
     }
 
     // Accepted despite firebase-admin performing no iat/auth_time
@@ -1214,13 +1153,13 @@ async fn google_login_rejections_and_outages() {
     // Certificate fetch failure -> 401 Invalid or expired token, exactly
     // like firebase-admin's KEY_FETCH_ERROR -> auth/argument-error path.
     {
-        let stub = start_stub_redis().await;
+        let stub = start_stub_sessions();
         let calls = Arc::new(AtomicUsize::new(0));
         let certs = FakeCerts::good(calls);
         certs.set_fail(true);
         let verifier: Arc<dyn IdTokenVerifier> =
             Arc::new(GoogleVerifier::new(PROJECT_ID, Arc::new(certs)));
-        let h = harness_with(verifier, redis_client(stub.port), stub).await;
+        let h = harness_with(verifier, stub).await;
         let mut app = h.app.clone();
         let body = serde_json::to_vec(&json!({"idToken": google_token()})).unwrap();
         let (status, hdrs, text) =
@@ -1233,14 +1172,14 @@ async fn google_login_rejections_and_outages() {
 
     // Garbage certificate body (parse failure) -> 401 as well.
     {
-        let stub = start_stub_redis().await;
+        let stub = start_stub_sessions();
         let calls = Arc::new(AtomicUsize::new(0));
         let mut certs = FakeCerts::good(calls);
         certs.body = json!({KID: "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----"})
             .to_string();
         let verifier: Arc<dyn IdTokenVerifier> =
             Arc::new(GoogleVerifier::new(PROJECT_ID, Arc::new(certs)));
-        let h = harness_with(verifier, redis_client(stub.port), stub).await;
+        let h = harness_with(verifier, stub).await;
         let mut app = h.app.clone();
         let body = serde_json::to_vec(&json!({"idToken": google_token()})).unwrap();
         let (status, _, text) =
@@ -1264,7 +1203,7 @@ async fn google_login_rejections_and_outages() {
             r#"{"message":"Account database unavailable","code":"SERVICE_UNAVAILABLE","retryable":true}"#
         );
         assert!(hdrs.get(header::SET_COOKIE).is_none());
-        assert!(h.redis.state.lock().unwrap().sets.is_empty());
+        assert!(h.sessions.entries().is_empty());
     }
 
     // A failed insert (find misses, create errors — e.g. a duplicate-key
@@ -1283,18 +1222,18 @@ async fn google_login_rejections_and_outages() {
         );
         assert!(hdrs.get(header::SET_COOKIE).is_none());
         assert_eq!(h.users.len(), 0);
-        assert!(h.redis.state.lock().unwrap().sets.is_empty());
+        assert!(h.sessions.entries().is_empty());
     }
 
-    // Redis failure -> 503 Session store unavailable, no cookie.
+    // Session store write failure -> 503 Session store unavailable, no cookie.
     {
-        let stub = start_stub_redis().await;
+        let stub = failing_stub_sessions();
         let calls = Arc::new(AtomicUsize::new(0));
         let verifier: Arc<dyn IdTokenVerifier> = Arc::new(GoogleVerifier::new(
             PROJECT_ID,
             Arc::new(FakeCerts::good(calls)),
         ));
-        let h = harness_with(verifier, redis_client(closed_port().await), stub).await;
+        let h = harness_with(verifier, stub).await;
         let mut app = h.app.clone();
         let body = serde_json::to_vec(&json!({"idToken": google_token()})).unwrap();
         let (status, hdrs, text) =
@@ -1306,7 +1245,7 @@ async fn google_login_rejections_and_outages() {
         );
         assert!(
             hdrs.get(header::SET_COOKIE).is_none(),
-            "no cookie on Redis failure"
+            "no cookie on a session store failure"
         );
         // Node creates the user before the session attempt; mirror that.
         assert_eq!(h.users.len(), 1);
@@ -1349,8 +1288,8 @@ async fn every_auth_oracle_entry_matches_through_the_router() {
         let last = Arc::new(Mutex::new(String::new()));
         let verifier: Arc<dyn IdTokenVerifier> =
             Arc::new(RecordingVerifier::ok(calls.clone(), last.clone()));
-        let stub = start_stub_redis().await;
-        let h = harness_with(verifier, redis_client(stub.port), stub).await;
+        let stub = start_stub_sessions();
+        let h = harness_with(verifier, stub).await;
         let mut app = h.app.clone();
 
         if entry["reachable"] == Value::Bool(false) {
@@ -1443,13 +1382,12 @@ fn tracked_body(polled: Arc<AtomicBool>, payload: &'static [u8]) -> Body {
 
 #[tokio::test]
 async fn every_route_without_the_key_is_403_and_the_handler_never_runs() {
-    let stub = start_stub_redis().await;
-    let redis_port = stub.port;
+    let stub = start_stub_sessions();
     let verifier_calls = Arc::new(AtomicUsize::new(0));
     let last = Arc::new(Mutex::new(String::new()));
     let verifier: Arc<dyn IdTokenVerifier> =
         Arc::new(RecordingVerifier::ok(verifier_calls.clone(), last));
-    let h = harness_with(verifier, redis_client(redis_port), stub).await;
+    let h = harness_with(verifier, stub).await;
     let mut app = h.app.clone();
 
     for (method, path) in auth::ROUTES {
@@ -1482,11 +1420,10 @@ async fn every_route_without_the_key_is_403_and_the_handler_never_runs() {
     }
     assert_eq!(verifier_calls.load(Ordering::SeqCst), 0, "verifier ran");
     assert_eq!(h.users.calls(), 0, "user store ran");
-    {
-        let st = h.redis.state.lock().unwrap();
-        assert_eq!(st.connections, 0, "redis touched without the key");
-        assert!(st.commands.is_empty());
-    }
+    assert!(
+        h.sessions.entries().is_empty(),
+        "session store written without the key"
+    );
     assert_eq!(h.users.len(), 0);
 
     // Wrong key is refused the same way on /google.
@@ -1509,110 +1446,80 @@ async fn every_route_without_the_key_is_403_and_the_handler_never_runs() {
 // ---- sessions + verifier units (through public APIs) ------------------------
 
 #[tokio::test]
-async fn sessions_create_and_end_with_crlf_safety() {
-    let stub = start_stub_redis().await;
-    let redis = redis_client(stub.port);
+async fn sessions_create_and_end_with_json_safe_values() {
+    let stub = start_stub_sessions();
+    let store = stub.store.clone();
 
-    let sid = sessions::create(&redis, "user-42").await.unwrap();
+    let sid = sessions::create(&store, "user-42").await.unwrap();
     assert_eq!(sid.len(), 36);
     assert_eq!(sid.as_bytes()[14], b'4');
     assert!(matches!(sid.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
     {
-        let st = stub.state.lock().unwrap();
-        assert_eq!(st.sets.len(), 1);
-        assert_eq!(st.sets[0].0, format!("session:{sid}"));
-        assert_eq!(st.sets[0].2, "604800");
-        assert_increasing(&positions(&st.sets[0].1, &["userId", "createdAt"]));
-        let record: Value = serde_json::from_str(&st.sets[0].1).unwrap();
+        let entries = stub.entries();
+        assert_eq!(entries.len(), 1);
+        let (value, expires_at) = &entries[&format!("session:{sid}")];
+        assert_ttl(*expires_at, 604_800);
+        assert_increasing(&positions(value, &["userId", "createdAt"]));
+        let record: Value = serde_json::from_str(value).unwrap();
         assert_eq!(record["userId"], "user-42");
     }
 
-    // A userId carrying CRLF cannot inject a second RESP command: the
-    // writer is length-prefixed, so the stub sees exactly one SET whose
-    // value round-trips the string.
+    // A userId carrying CRLF and key-like text is stored as one JSON string:
+    // exactly one more entry, and the first is untouched.
     let evil = "x\r\nDEL session:user-42";
-    let sid2 = sessions::create(&redis, evil).await.unwrap();
+    let sid2 = sessions::create(&store, evil).await.unwrap();
     {
-        let st = stub.state.lock().unwrap();
-        assert_eq!(st.sets.len(), 2);
-        assert!(st.dels.is_empty(), "injected DEL executed: {:?}", st.dels);
-        let record: Value = serde_json::from_str(&st.sets[1].1).unwrap();
+        let entries = stub.entries();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.contains_key(&format!("session:{sid}")));
+        let record: Value = serde_json::from_str(&entries[&format!("session:{sid2}")].0).unwrap();
         assert_eq!(record["userId"], evil);
-        assert!(st.store.contains_key(&format!("session:{sid}")));
-        let _ = sid2;
     }
 
     // remove() deletes by key; empty sid is a no-op like Node's store.
-    sessions::remove(&redis, "").await.unwrap();
-    {
-        let st = stub.state.lock().unwrap();
-        assert!(st.dels.is_empty());
-    }
-    sessions::remove(&redis, &sid).await.unwrap();
-    assert!(
-        !stub
-            .state
-            .lock()
-            .unwrap()
-            .store
-            .contains_key(&format!("session:{sid}"))
-    );
+    sessions::remove(&store, "").await.unwrap();
+    assert_eq!(stub.entries().len(), 2);
+    sessions::remove(&store, &sid).await.unwrap();
+    assert!(!stub.has(&format!("session:{sid}")));
 
     // end_session: forged -> false, nothing removed; expired-genuine -> true.
     let secret = Secret::new(JWT_SECRET);
-    stub.state
-        .lock()
-        .unwrap()
-        .store
-        .insert("session:victim".into(), "{}".into());
+    stub.seed("session:victim", "{}").await;
     let forged = hs256_token(
         &json!({"alg": "HS256", "typ": "JWT"}),
         &json!({"userId": "attacker", "sid": "victim"}),
         b"wrong",
     );
     assert!(
-        !sessions::end_session(&redis, Some(&forged), &secret)
+        !sessions::end_session(&store, Some(&forged), &secret)
             .await
             .unwrap()
     );
-    assert!(
-        stub.state
-            .lock()
-            .unwrap()
-            .store
-            .contains_key("session:victim")
-    );
+    assert!(stub.has("session:victim"));
 
     let expired = session_token("user-42", "victim", -3600);
     assert!(
-        sessions::end_session(&redis, Some(&expired), &secret)
+        sessions::end_session(&store, Some(&expired), &secret)
             .await
             .unwrap()
     );
-    assert!(
-        !stub
-            .state
-            .lock()
-            .unwrap()
-            .store
-            .contains_key("session:victim")
-    );
+    assert!(!stub.has("session:victim"));
 
-    assert!(!sessions::end_session(&redis, None, &secret).await.unwrap());
+    assert!(!sessions::end_session(&store, None, &secret).await.unwrap());
     let no_sid = hs256_token(
         &json!({"alg": "HS256", "typ": "JWT"}),
         &json!({"userId": "user-42"}),
         JWT_SECRET.as_bytes(),
     );
     assert!(
-        !sessions::end_session(&redis, Some(&no_sid), &secret)
+        !sessions::end_session(&store, Some(&no_sid), &secret)
             .await
             .unwrap()
     );
 
-    // Closed store -> Err (the router maps this to its 503s).
-    let dead = redis_client(closed_port().await);
-    assert!(sessions::create(&dead, "user-42").await.is_err());
+    // A store that cannot write -> Err (the router maps this to its 503s).
+    let dead = failing_stub_sessions();
+    assert!(sessions::create(&dead.store, "user-42").await.is_err());
 }
 
 #[tokio::test]

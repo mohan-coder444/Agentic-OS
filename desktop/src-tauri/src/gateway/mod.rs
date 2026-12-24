@@ -15,9 +15,7 @@ pub mod errors;
 pub mod proxy;
 pub mod session;
 
-pub use config::{
-    ConfigError, DEFAULT_ORIGINS, GatewayConfig, RedisTarget, Secret, SecretString, Upstreams,
-};
+pub use config::{ConfigError, DEFAULT_ORIGINS, GatewayConfig, Secret, SecretString, Upstreams};
 
 use std::sync::{Arc, RwLock};
 
@@ -28,7 +26,6 @@ use axum::response::Response;
 use serde_json::Value;
 
 use crate::core::lifecycle::Ownership;
-use session::RedisClient;
 
 /// RC3's exact public set (`requireSession.js`): method + path, no
 /// trailing-slash twins. `/api` is public only as `GET`.
@@ -53,7 +50,6 @@ fn is_api_route(method: &Method, path: &str) -> bool {
 
 struct Runtime {
     config: Arc<GatewayConfig>,
-    redis: Arc<RedisClient>,
     client: proxy::GatewayClient,
 }
 
@@ -109,7 +105,6 @@ impl Gateway {
         }
         let config = Arc::new(config);
         let runtime = Arc::new(Runtime {
-            redis: Arc::new(RedisClient::new(config.redis.clone())),
             client: proxy::build_client(),
             config,
         });
@@ -281,8 +276,8 @@ fn is_mount(path: &str, prefix: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// The session rule: cookie → HS256 JWT → Redis record whose `userId`
-/// string-equals the token's. Redis trouble (including a record that is
+/// The session rule: cookie → HS256 JWT → session record whose `userId`
+/// string-equals the token's. Store trouble (including a record that is
 /// not JSON, which would throw inside RC3's try) is the 503
 /// "Session store unavailable"; every credential problem is 401.
 async fn check_session(
@@ -295,7 +290,12 @@ async fn check_session(
     let Some(claims) = session::verify_token(&token, &runtime.config.jwt_secret) else {
         return Err(errors::not_authenticated());
     };
-    let raw = match runtime.redis.get_session(&claims.sid).await {
+    let raw = match runtime
+        .config
+        .sessions
+        .get(&format!("session:{}", claims.sid))
+        .await
+    {
         Ok(raw) => raw,
         Err(_) => return Err(errors::session_store_unavailable()),
     };

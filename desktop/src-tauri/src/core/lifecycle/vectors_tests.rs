@@ -57,7 +57,7 @@ async fn listens_on_both_loopbacks_only() {
     let dir = TestDir::new("lifecycle-both");
     let port = spare_port();
     let handle = vectors_handle();
-    handle.apply_config(test_config(1, VECTORS_KEY));
+    handle.apply_config(test_config(VECTORS_KEY));
     handle.start_vectors(port, vectors_store(&dir));
     until("vectors listening", || {
         handle.vectors_state() == CoreState::Listening
@@ -119,7 +119,7 @@ async fn vectors_refuse_until_a_folder_is_configured_and_again_after_clear() {
         .expect("answers");
     assert_eq!(status, 403, "no key is configured yet");
 
-    handle.apply_config(test_config(1, VECTORS_KEY));
+    handle.apply_config(test_config(VECTORS_KEY));
     let (status, _) = vectors_get("127.0.0.1", port, VECTORS_COUNT, Some(VECTORS_KEY))
         .await
         .expect("answers");
@@ -145,7 +145,7 @@ async fn a_busy_vectors_port_is_reported_then_recovers() {
     let port = spare_port();
     let occupier = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
     let handle = vectors_handle();
-    handle.apply_config(test_config(1, VECTORS_KEY));
+    handle.apply_config(test_config(VECTORS_KEY));
     handle.start_vectors(port, vectors_store(&dir));
     until("vectors busy", || {
         handle.vectors_state() == CoreState::PortBusy { by_docker: false }

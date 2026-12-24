@@ -2,8 +2,7 @@
 // Task 7): flag parsing, the configuration loader, Firebase
 // project-id resolution, the replay database guard, and serving the
 // auth and chat routers side by side. `bin/nexus-core.rs` is a thin
-// shell over this module, exactly as `bin/nexus-gateway.rs` sits on
-// the gateway module; everything here is testable without Docker or
+// shell over this module; everything here is testable without Docker or
 // Atlas.
 //
 // Secret hygiene mirrors the gateway's: errors name the flag, file
@@ -23,7 +22,8 @@ use super::cookbook::hardware::{HardwareProbe, WindowsProbe, fixed_probe_from_fi
 use super::cookbook::paths::CookbookPaths;
 use super::cookbook::tls::{TlsMaterial, ensure_material};
 use super::db::{REPLAY_DATABASE, database_name};
-use crate::gateway::config::{RedisTarget, Secret, read_env_file, required};
+use crate::gateway::config::{Secret, Upstreams, read_env_file, required};
+use crate::gateway::upstream_uri;
 use crate::server::Server;
 
 /// The Cookbook quartet: the two ports it listens on, the state root the
@@ -38,16 +38,20 @@ pub struct CookbookArgs {
 }
 
 /// The `nexus-core` command line. Secrets are never flags: the JWT
-/// secret and service key come from the env files, the Redis password
-/// from the root env file, and the Atlas URI from `MONGO_URI`.
+/// secret and service key come from the env files and the Atlas URI from
+/// `MONGO_URI`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CoreArgs {
     pub port_auth: u16,
     pub port_chat: u16,
     pub root_env: PathBuf,
     pub gateway_env: PathBuf,
-    pub redis_host: String,
-    pub redis_port: u16,
+    /// The in-process gateway's port (`--gateway-port`); `None` serves no
+    /// gateway.
+    pub gateway_port: Option<u16>,
+    /// Where the session store keeps its file (`--sessions-file`); `None`
+    /// means `default_sessions_file`.
+    pub sessions_file: Option<PathBuf>,
     pub replay: bool,
     pub project_id: Option<String>,
     /// The Cookbook quartet, or `None` when the binary serves only auth
@@ -73,11 +77,36 @@ pub fn default_vectors_dir(local_app_data: Option<&std::ffi::OsStr>) -> Option<P
     Some(PathBuf::from(base).join("Nexus AI").join("Vectors"))
 }
 
+/// The agent service's loopback port the in-process gateway forwards to
+/// (the Docker agent, until it moves into the core).
+pub const GATEWAY_AGENT_PORT: u16 = 8003;
+/// The Cookbook port the gateway forwards to when `--port-cookbook` is absent.
+pub const GATEWAY_COOKBOOK_PORT: u16 = 8004;
+
+/// Where the in-process gateway forwards: auth and chat are this process's
+/// own listeners, Cookbook is `--port-cookbook` (or 8004 without it), and
+/// the agent is the Docker service on 8003.
+pub fn gateway_upstreams(args: &CoreArgs) -> Upstreams {
+    let host = "127.0.0.1";
+    Upstreams {
+        auth: upstream_uri(host, args.port_auth),
+        chat: upstream_uri(host, args.port_chat),
+        agent: upstream_uri(host, GATEWAY_AGENT_PORT),
+        cookbook: upstream_uri(
+            host,
+            args.cookbook
+                .as_ref()
+                .map_or(GATEWAY_COOKBOOK_PORT, |cookbook| cookbook.port),
+        ),
+    }
+}
+
 /// What `nexus-core` was asked to do. `--init-tls` is an early mode: it
 /// creates the Cookbook's certificate material and exits without reading
 /// any env file, touching Mongo or binding a port, so the replay starter
 /// can run it before Compose mounts `cert.pem`.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)] // built once per process, never stored in bulk
 pub enum CoreCommand {
     Serve(CoreArgs),
     InitTls { state_dir: PathBuf },
@@ -170,7 +199,8 @@ pub fn parse_core_args(raw: &[String]) -> Result<CoreArgs, String> {
     let mut port_chat: Option<u16> = None;
     let mut root_env: Option<PathBuf> = None;
     let mut gateway_env: Option<PathBuf> = None;
-    let mut redis: Option<(String, u16)> = None;
+    let mut gateway_port: Option<u16> = None;
+    let mut sessions_file: Option<PathBuf> = None;
     let mut replay = false;
     let mut project_id: Option<String> = None;
     let mut port_cookbook: Option<u16> = None;
@@ -200,7 +230,8 @@ pub fn parse_core_args(raw: &[String]) -> Result<CoreArgs, String> {
                 | "--port-chat"
                 | "--root-env"
                 | "--gateway-env"
-                | "--redis"
+                | "--gateway-port"
+                | "--sessions-file"
                 | "--project-id"
                 | "--port-cookbook"
                 | "--port-cookbook-tls"
@@ -242,17 +273,20 @@ pub fn parse_core_args(raw: &[String]) -> Result<CoreArgs, String> {
                 }
                 gateway_env = Some(PathBuf::from(value));
             }
-            "--redis" => {
-                if redis.is_some() {
+            "--gateway-port" => {
+                if gateway_port.is_some() {
                     return Err(format!("duplicate value for {flag}"));
                 }
-                let Some((host, port_str)) = value.rsplit_once(':') else {
-                    return Err(flag_error(flag));
-                };
-                match port_str.parse::<u16>() {
-                    Ok(p) if !host.is_empty() => redis = Some((host.to_string(), p)),
-                    _ => return Err(flag_error(flag)),
+                gateway_port = Some(value.parse().map_err(|_| flag_error(flag))?);
+            }
+            "--sessions-file" => {
+                if sessions_file.is_some() {
+                    return Err(format!("duplicate value for {flag}"));
                 }
+                if value.is_empty() || value.starts_with("--") {
+                    return Err(flag_error(flag));
+                }
+                sessions_file = Some(PathBuf::from(value));
             }
             "--project-id" => {
                 if project_id.is_some() {
@@ -312,7 +346,6 @@ pub fn parse_core_args(raw: &[String]) -> Result<CoreArgs, String> {
 
     let port_auth = port_auth.ok_or_else(|| flag_error("--port-auth"))?;
     let port_chat = port_chat.ok_or_else(|| flag_error("--port-chat"))?;
-    let (redis_host, redis_port) = redis.ok_or_else(|| flag_error("--redis"))?;
 
     let cookbook = match (
         port_cookbook,
@@ -356,6 +389,9 @@ pub fn parse_core_args(raw: &[String]) -> Result<CoreArgs, String> {
         ("--port-chat", port_chat),
         ("--vectors-port", vectors_port),
     ];
+    if let Some(port) = gateway_port {
+        ports.push(("--gateway-port", port));
+    }
     if let Some(cookbook) = &cookbook {
         ports.push(("--port-cookbook", cookbook.port));
         ports.push(("--port-cookbook-tls", cookbook.port_tls));
@@ -374,8 +410,8 @@ pub fn parse_core_args(raw: &[String]) -> Result<CoreArgs, String> {
         port_chat,
         root_env: root_env.ok_or_else(|| flag_error("--root-env"))?,
         gateway_env: gateway_env.ok_or_else(|| flag_error("--gateway-env"))?,
-        redis_host,
-        redis_port,
+        gateway_port,
+        sessions_file,
         replay,
         project_id,
         cookbook,
@@ -444,7 +480,6 @@ impl std::error::Error for CoreConfigError {}
 pub struct CoreConfig {
     pub jwt_secret: Secret,
     pub service_key: Secret,
-    pub redis: RedisTarget,
     pub project_id: String,
 }
 
@@ -453,21 +488,18 @@ impl fmt::Debug for CoreConfig {
         f.debug_struct("CoreConfig")
             .field("jwt_secret", &self.jwt_secret)
             .field("service_key", &self.service_key)
-            .field("redis", &self.redis)
             .field("project_id", &self.project_id)
             .finish()
     }
 }
 
 /// Loads the shared configuration the same way the gateway does:
-/// `JWT_SECRET` from the gateway env file, `NEXUS_SERVICE_KEY` and
-/// `REDIS_PASSWORD` from the root env file. An empty `REDIS_PASSWORD`
-/// means Redis needs no AUTH. `project_id_flag` and
-/// `project_id_env` feed [`resolve_project_id`].
+/// `JWT_SECRET` from the gateway env file and `NEXUS_SERVICE_KEY` from the
+/// root env file. `project_id_flag` and `project_id_env` feed
+/// [`resolve_project_id`].
 pub fn load_core_config(
     gateway_env: &Path,
     root_env: &Path,
-    redis: (&str, u16),
     project_id_flag: Option<&str>,
     project_id_env: Option<&str>,
 ) -> Result<CoreConfig, CoreConfigError> {
@@ -478,19 +510,10 @@ pub fn load_core_config(
         .map_err(|e| CoreConfigError::new(e.to_string()))?;
     let service_key = required(&root_values, "NEXUS_SERVICE_KEY", root_env)
         .map_err(|e| CoreConfigError::new(e.to_string()))?;
-    let password = root_values
-        .get("REDIS_PASSWORD")
-        .filter(|value| !value.is_empty())
-        .map(|value| Secret::new(value.clone()));
     let project_id = resolve_project_id(project_id_flag, project_id_env, root_env)?;
     Ok(CoreConfig {
         jwt_secret: Secret::new(jwt_secret),
         service_key: Secret::new(service_key),
-        redis: RedisTarget {
-            host: redis.0.to_string(),
-            port: redis.1,
-            password,
-        },
         project_id,
     })
 }

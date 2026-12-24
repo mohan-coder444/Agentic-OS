@@ -30,10 +30,11 @@ use super::errors::{Code, fail};
 use super::firebase::IdTokenVerifier;
 use super::http::{AUTH_JSON_LIMIT, json_response, read_body};
 use super::key;
+use super::session_store::SessionStore;
 use super::sessions;
 use super::validate;
 use crate::gateway::config::Secret;
-use crate::gateway::session::{RedisClient, session_cookie};
+use crate::gateway::session::session_cookie;
 
 /// Every route this router serves, as (method, path). The router is
 /// built from this table, and the no-key test iterates the same table.
@@ -356,7 +357,7 @@ impl UserStore for InMemoryUserStore {
 /// to fill a slot nobody read.
 pub struct AuthState {
     pub users: Arc<dyn UserStore>,
-    pub redis: RedisClient,
+    pub sessions: Arc<SessionStore>,
     pub jwt_secret: Secret,
     pub service_key: Secret,
     pub verifier: Arc<dyn IdTokenVerifier>,
@@ -367,7 +368,7 @@ impl AuthState {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         users: Arc<dyn UserStore>,
-        redis: RedisClient,
+        sessions: Arc<SessionStore>,
         jwt_secret: Secret,
         service_key: Secret,
         verifier: Arc<dyn IdTokenVerifier>,
@@ -375,7 +376,7 @@ impl AuthState {
     ) -> Self {
         Self {
             users,
-            redis,
+            sessions,
             jwt_secret,
             service_key,
             verifier,
@@ -387,20 +388,27 @@ impl AuthState {
     /// pool both services share; the client itself is not retained).
     pub fn with_db(
         db: Db,
-        redis: RedisClient,
+        sessions: Arc<SessionStore>,
         jwt_secret: Secret,
         service_key: Secret,
         verifier: Arc<dyn IdTokenVerifier>,
         project_id: String,
     ) -> Self {
         let users: Arc<dyn UserStore> = Arc::new(MongoUserStore::new(db));
-        Self::new(users, redis, jwt_secret, service_key, verifier, project_id)
+        Self::new(
+            users,
+            sessions,
+            jwt_secret,
+            service_key,
+            verifier,
+            project_id,
+        )
     }
 }
 
 struct Inner {
     users: Arc<dyn UserStore>,
-    redis: Arc<RedisClient>,
+    sessions: Arc<SessionStore>,
     jwt_secret: Secret,
     verifier: Arc<dyn IdTokenVerifier>,
 }
@@ -408,7 +416,7 @@ struct Inner {
 pub fn auth_router(state: AuthState) -> Router {
     let AuthState {
         users,
-        redis,
+        sessions,
         jwt_secret,
         service_key,
         verifier,
@@ -416,7 +424,7 @@ pub fn auth_router(state: AuthState) -> Router {
     } = state;
     let inner = Arc::new(Inner {
         users,
-        redis: Arc::new(redis),
+        sessions,
         jwt_secret,
         verifier,
     });
@@ -497,7 +505,7 @@ async fn google_login(State(inner): State<Arc<Inner>>, headers: HeaderMap, body:
     };
     let user = &entry.user;
 
-    let sid = match sessions::create(&inner.redis, &user.id).await {
+    let sid = match sessions::create(&inner.sessions, &user.id).await {
         Ok(sid) => sid,
         Err(_) => {
             return fail(
@@ -530,7 +538,7 @@ async fn logout(State(inner): State<Arc<Inner>>, headers: HeaderMap, body: Body)
     // Any failure (store down, bad token) still clears the cookie, as
     // RC3's catch-and-continue does.
     let token = session_cookie(&headers);
-    let _ = sessions::end_session(&inner.redis, token.as_deref(), &inner.jwt_secret).await;
+    let _ = sessions::end_session(&inner.sessions, token.as_deref(), &inner.jwt_secret).await;
 
     let mut response = json_response(StatusCode::OK, &json!({"message": "Logged out"}));
     response

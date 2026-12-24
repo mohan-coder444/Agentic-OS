@@ -325,7 +325,7 @@ async fn folder_switch_cancels_cookbook_workers_and_closes_the_old_store() {
     });
     let handle = task12_handle(factory);
 
-    let mut config_a = test_config(spare_port(), "task12-switch-key");
+    let mut config_a = test_config("task12-switch-key");
     test_cookbook_config(&mut config_a, &root_a);
     let job_id = task12_start_blocked_download(
         &handle,
@@ -336,7 +336,7 @@ async fn folder_switch_cancels_cookbook_workers_and_closes_the_old_store() {
     )
     .await;
 
-    let mut config_b = test_config(spare_port(), "task12-switch-key");
+    let mut config_b = test_config("task12-switch-key");
     test_cookbook_config(&mut config_b, &root_b);
     let switched_at = std::time::Instant::now();
     handle.apply_config(config_b);
@@ -411,7 +411,7 @@ async fn stop_cancels_running_downloads_within_the_bounded_shutdown() {
         Arc::new(Mutex::new(Vec::new())),
     ));
 
-    let mut config = test_config(spare_port(), "task12-stop-key");
+    let mut config = test_config("task12-stop-key");
     test_cookbook_config(&mut config, &root);
     let job_id =
         task12_start_blocked_download(&handle, config, "task12-stop-key", http_port, &state)
@@ -474,7 +474,7 @@ async fn cookbook_binds_without_ollama_or_hardware_probe_or_atlas() {
         ollama_port,
         Arc::new(Mutex::new(Vec::new())),
     ));
-    let mut config = test_config(spare_port(), "task12-binds-key");
+    let mut config = test_config("task12-binds-key");
     test_cookbook_config(&mut config, &root);
     handle.apply_config(config);
     handle
@@ -555,7 +555,7 @@ async fn injected_shutdown_false_prevents_replacement() {
     });
     let handle = task12_handle(factory);
 
-    let mut config_a = test_config(spare_port(), "task12-false-key");
+    let mut config_a = test_config("task12-false-key");
     test_cookbook_config(&mut config_a, &root_a);
     let job_id = task12_start_blocked_download(
         &handle,
@@ -582,7 +582,7 @@ async fn injected_shutdown_false_prevents_replacement() {
         .expect("the partial head is sent and then held");
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    let mut config_b = test_config(spare_port(), "task12-false-key");
+    let mut config_b = test_config("task12-false-key");
     test_cookbook_config(&mut config_b, &root_b);
     handle.apply_config(config_b);
     until("Cookbook worker exit after failed shutdown", || {
@@ -689,12 +689,12 @@ async fn cookbook_generation_never_lags_slots_during_config_changes() {
     for i in 0..60 {
         match i % 3 {
             0 => {
-                let mut config = test_config(spare_port(), "task12-gen-key");
+                let mut config = test_config("task12-gen-key");
                 test_cookbook_config(&mut config, &root_a);
                 handle.apply_config(config);
             }
             1 => {
-                let mut config = test_config(spare_port(), "task12-gen-key");
+                let mut config = test_config("task12-gen-key");
                 test_cookbook_config(&mut config, &root_b);
                 handle.apply_config(config);
             }
@@ -753,7 +753,7 @@ async fn cookbook_pair_binds_both_or_neither_when_http_port_held() {
         1,
         builds,
     ));
-    let mut config = test_config(spare_port(), "task12-pair-key");
+    let mut config = test_config("task12-pair-key");
     test_cookbook_config(&mut config, &root);
     handle.apply_config(config);
     handle
@@ -811,7 +811,7 @@ async fn stop_with_held_connection_still_persists_download_cancellation() {
         1,
         builds,
     ));
-    let mut config = test_config(spare_port(), "task12-stopheld-key");
+    let mut config = test_config("task12-stopheld-key");
     test_cookbook_config(&mut config, &root);
     let job_id = task12_start_blocked_download(
         &handle,

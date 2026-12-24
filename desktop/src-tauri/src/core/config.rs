@@ -1,9 +1,9 @@
 // Desktop core configuration (Task 8): everything the in-app auth and
 // chat services need, read from the project folder's env files. The
 // Mongo URI comes from `backend/services/auth/.env`, the JWT secret
-// from `backend/gateway/.env`, and the service key plus the Redis
-// password from the root `.env` — the same root password Compose turns
-// into the containers' `REDIS_URL`, on loopback here. The Firebase
+// from `backend/gateway/.env`, and the service key from the root
+// `.env`. The session store comes from the caller: core and gateway
+// share one. The Firebase
 // project id follows Decision 6 (auth env first, then the key file's
 // `project_id` only), via the standalone resolver with no flag or
 // process-environment override. Errors name the file and variable
@@ -11,14 +11,13 @@
 
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
 
 use super::cookbook::paths::CookbookPaths;
 use super::cookbook::tls::{self, TlsMaterial};
+use super::session_store::SessionStore;
 use super::standalone::resolve_project_id;
-use crate::gateway::config::{RedisTarget, Secret, read_env_file, required};
-
-/// The Redis port on loopback, as Compose publishes it.
-pub const REDIS_PORT: u16 = 6379;
+use crate::gateway::config::{Secret, read_env_file, required};
 
 /// Everything the desktop core needs once loaded. Distinct from the
 /// standalone binary's `standalone::CoreConfig` (no Mongo URI there:
@@ -27,7 +26,7 @@ pub const REDIS_PORT: u16 = 6379;
 pub struct CoreConfig {
     pub mongo_uri: Secret,
     pub jwt_secret: Secret,
-    pub redis: RedisTarget,
+    pub sessions: Arc<SessionStore>,
     pub service_key: Secret,
     pub project_id: String,
     /// Per-selected-folder Cookbook paths and certificate.
@@ -50,7 +49,7 @@ impl fmt::Debug for CoreConfig {
         f.debug_struct("CoreConfig")
             .field("mongo_uri", &self.mongo_uri)
             .field("jwt_secret", &self.jwt_secret)
-            .field("redis", &self.redis)
+            .field("sessions", &self.sessions)
             .field("service_key", &self.service_key)
             .field("project_id", &self.project_id)
             .field("cookbook", &self.cookbook)
@@ -88,11 +87,11 @@ fn map(error: crate::gateway::ConfigError) -> ConfigError {
 
 /// Loads the core configuration from `project_folder`. A missing or
 /// empty required variable is an error naming its file and variable.
-pub fn load(project_folder: &Path) -> Result<CoreConfig, ConfigError> {
+pub fn load(project_folder: &Path, sessions: Arc<SessionStore>) -> Result<CoreConfig, ConfigError> {
     let local_app_data = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
         .ok_or_else(|| ConfigError::new("LOCALAPPDATA is not available for Cookbook state."))?;
-    load_with_local_app_data(project_folder, &local_app_data)
+    load_with_local_app_data(project_folder, &local_app_data, sessions)
 }
 
 /// Loads core configuration and prepares the selected folder's isolated
@@ -101,6 +100,7 @@ pub fn load(project_folder: &Path) -> Result<CoreConfig, ConfigError> {
 pub fn load_with_local_app_data(
     project_folder: &Path,
     local_app_data: &Path,
+    sessions: Arc<SessionStore>,
 ) -> Result<CoreConfig, ConfigError> {
     let root_env = project_folder.join(".env");
     let gateway_env = project_folder.join("backend").join("gateway").join(".env");
@@ -122,12 +122,6 @@ pub fn load_with_local_app_data(
     let jwt_secret = required(&gateway_values, "JWT_SECRET", &gateway_env).map_err(map)?;
     let mongo_uri = required(&auth_values, "MONGO_URI", &auth_env).map_err(map)?;
     let service_key = required(&root_values, "NEXUS_SERVICE_KEY", &root_env).map_err(map)?;
-    // An absent or empty `REDIS_PASSWORD` means Redis needs no AUTH,
-    // exactly as the gateway loader treats it.
-    let password = root_values
-        .get("REDIS_PASSWORD")
-        .filter(|value| !value.is_empty())
-        .map(|value| Secret::new(value.clone()));
 
     // Validate the optional Cookbook env before creating per-folder state.
     // A missing file is supported; a present but unreadable file fails closed.
@@ -153,11 +147,7 @@ pub fn load_with_local_app_data(
     Ok(CoreConfig {
         mongo_uri: Secret::new(mongo_uri),
         jwt_secret: Secret::new(jwt_secret),
-        redis: RedisTarget {
-            host: "127.0.0.1".to_string(),
-            port: REDIS_PORT,
-            password,
-        },
+        sessions,
         service_key: Secret::new(service_key),
         project_id,
         cookbook: Some(CookbookRuntimeConfig { paths, tls }),

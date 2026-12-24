@@ -1,33 +1,22 @@
 // The session rule from RC3's `middleware/requireSession.js`, minus the
 // HTTP plumbing: HS256 JWT verification (hand-written — `jsonwebtoken`'s
-// current releases pull in backends this crate does not want), the
-// `sessionId` cookie, and the Redis `session:<sid>` record. One shared
-// Redis connection, bounded so a dead store answers 503 inside ~4 s and
-// never hangs the request. Secrets and tokens are never logged here.
+// current releases pull in backends this crate does not want) and the
+// `sessionId` cookie. The `session:<sid>` record lives in the core's
+// `SessionStore`. Secrets and tokens are never logged here.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::http::{HeaderMap, header};
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use serde_json::Value;
 use sha2::Sha256;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
-use tokio::net::TcpStream;
-use tokio::sync::Mutex;
 
-use super::config::{RedisTarget, Secret};
-
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-// ioredis allows `connectTimeout: 3000` plus up to two retries per
-// request; a single 3.5 s envelope keeps the gateway's answer inside the
-// ~4 s RC3 shows while never hanging (detail §5).
-const COMMAND_ENVELOPE: Duration = Duration::from_millis(3500);
-const MAX_REDIS_BULK: i64 = 1_048_576;
+use super::config::Secret;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Claims {
-    /// `String(payload.sid)` — the Redis key suffix, exactly as RC3 uses it.
+    /// `String(payload.sid)` — the session key suffix, exactly as RC3 uses it.
     pub sid: String,
     /// `String(payload.userId)` — handed to services as `x-user-id`.
     pub user_id: String,
@@ -208,193 +197,6 @@ fn js_number_string(number: &serde_json::Number) -> String {
         return format!("{}", f as i64);
     }
     number.to_string()
-}
-
-// ---- Redis: a minimal RESP client for AUTH + GET ----------------------
-
-#[derive(Debug)]
-pub struct RedisError;
-
-/// One shared connection (multiplexed behind a mutex — the app is
-/// single-user, and RC3's gateway holds one ioredis client too).
-/// Failures drop the connection; the next request reconnects lazily.
-pub struct RedisClient {
-    target: RedisTarget,
-    conn: Mutex<Option<Conn>>,
-}
-
-struct Conn {
-    reader: BufReader<ReadHalf<TcpStream>>,
-    writer: WriteHalf<TcpStream>,
-}
-
-enum Resp {
-    Simple,
-    Bulk(Option<String>),
-    Int,
-}
-
-impl RedisClient {
-    pub fn new(target: RedisTarget) -> Self {
-        Self {
-            target,
-            conn: Mutex::new(None),
-        }
-    }
-
-    /// `GET session:<sid>` — `Ok(None)` is a miss, `Err` is a store that
-    /// cannot be called a miss: RC3 answers those 503.
-    pub async fn get_session(&self, sid: &str) -> Result<Option<String>, RedisError> {
-        let key = format!("session:{sid}");
-        match tokio::time::timeout(COMMAND_ENVELOPE, self.get_inner(&key)).await {
-            Ok(result) => result,
-            Err(_elapsed) => {
-                // The future was cancelled mid-exchange; the connection's
-                // framing can no longer be trusted.
-                *self.conn.lock().await = None;
-                Err(RedisError)
-            }
-        }
-    }
-
-    async fn get_inner(&self, key: &str) -> Result<Option<String>, RedisError> {
-        let mut guard = self.conn.lock().await;
-        if guard.is_none() {
-            *guard = Some(self.connect().await?);
-        }
-        let conn = guard.as_mut().expect("just connected");
-        let reply = conn_command(conn, &["GET", key]).await;
-        match reply {
-            Ok(Resp::Bulk(value)) => Ok(value),
-            Ok(Resp::Simple | Resp::Int) | Err(()) => {
-                *guard = None;
-                Err(RedisError)
-            }
-        }
-    }
-
-    /// `SET <key> <value> EX <seconds>` (Stage 3 sessions). Same writer,
-    /// timeouts and connection-drop-on-failure as `get_session`: every
-    /// argument is sent as a length-prefixed bulk string, so CR/LF bytes
-    /// inside a key or value are data, never a second command.
-    pub async fn set_ex(&self, key: &str, value: &str, seconds: u64) -> Result<(), RedisError> {
-        let ttl = seconds.to_string();
-        match tokio::time::timeout(COMMAND_ENVELOPE, self.set_inner(key, value, &ttl)).await {
-            Ok(result) => result,
-            Err(_elapsed) => {
-                *self.conn.lock().await = None;
-                Err(RedisError)
-            }
-        }
-    }
-
-    /// `DEL <key>`. `Ok(())` whether or not the key existed (an integer
-    /// reply counts as success, as ioredis resolving `0` does in RC3).
-    pub async fn del(&self, key: &str) -> Result<(), RedisError> {
-        match tokio::time::timeout(COMMAND_ENVELOPE, self.del_inner(key)).await {
-            Ok(result) => result,
-            Err(_elapsed) => {
-                *self.conn.lock().await = None;
-                Err(RedisError)
-            }
-        }
-    }
-
-    async fn set_inner(&self, key: &str, value: &str, ttl: &str) -> Result<(), RedisError> {
-        let mut guard = self.conn.lock().await;
-        if guard.is_none() {
-            *guard = Some(self.connect().await?);
-        }
-        let conn = guard.as_mut().expect("just connected");
-        match conn_command(conn, &["SET", key, value, "EX", ttl]).await {
-            Ok(Resp::Simple) => Ok(()),
-            Ok(Resp::Bulk(_) | Resp::Int) | Err(()) => {
-                *guard = None;
-                Err(RedisError)
-            }
-        }
-    }
-
-    async fn del_inner(&self, key: &str) -> Result<(), RedisError> {
-        let mut guard = self.conn.lock().await;
-        if guard.is_none() {
-            *guard = Some(self.connect().await?);
-        }
-        let conn = guard.as_mut().expect("just connected");
-        match conn_command(conn, &["DEL", key]).await {
-            Ok(Resp::Int) => Ok(()),
-            Ok(Resp::Simple | Resp::Bulk(_)) | Err(()) => {
-                *guard = None;
-                Err(RedisError)
-            }
-        }
-    }
-
-    async fn connect(&self) -> Result<Conn, RedisError> {
-        let stream = tokio::time::timeout(
-            CONNECT_TIMEOUT,
-            TcpStream::connect((self.target.host.as_str(), self.target.port)),
-        )
-        .await
-        .map_err(|_| RedisError)?
-        .map_err(|_| RedisError)?;
-        let (read_half, write_half) = tokio::io::split(stream);
-        let mut conn = Conn {
-            reader: BufReader::new(read_half),
-            writer: write_half,
-        };
-        if let Some(password) = self.target.password.as_ref().filter(|p| !p.is_empty()) {
-            match conn_command(&mut conn, &["AUTH", password.as_str()]).await {
-                Ok(Resp::Simple) => {}
-                _ => return Err(RedisError),
-            }
-        }
-        Ok(conn)
-    }
-}
-
-async fn conn_command(conn: &mut Conn, args: &[&str]) -> Result<Resp, ()> {
-    let mut wire = format!("*{}\r\n", args.len()).into_bytes();
-    for arg in args {
-        wire.extend_from_slice(format!("${}\r\n", arg.len()).as_bytes());
-        wire.extend_from_slice(arg.as_bytes());
-        wire.extend_from_slice(b"\r\n");
-    }
-    conn.writer.write_all(&wire).await.map_err(|_| ())?;
-    read_reply(&mut conn.reader).await
-}
-
-async fn read_reply(reader: &mut BufReader<ReadHalf<TcpStream>>) -> Result<Resp, ()> {
-    let mut line = String::new();
-    let read = reader.read_line(&mut line).await.map_err(|_| ())?;
-    if read == 0 {
-        return Err(());
-    }
-    let line = line.trim_end_matches(['\r', '\n']);
-    let Some((kind, rest)) = line.split_at_checked(1) else {
-        return Err(());
-    };
-    match kind {
-        "+" => Ok(Resp::Simple),
-        "-" => Err(()),
-        ":" => rest.parse::<i64>().map(|_| Resp::Int).map_err(|_| ()),
-        "$" => {
-            let len: i64 = rest.parse().map_err(|_| ())?;
-            if len < 0 {
-                return Ok(Resp::Bulk(None));
-            }
-            // A session record is a few hundred bytes; refuse an absurd
-            // claimed length before allocating for it.
-            if len > MAX_REDIS_BULK {
-                return Err(());
-            }
-            let mut buf = vec![0u8; len as usize + 2];
-            reader.read_exact(&mut buf).await.map_err(|_| ())?;
-            buf.truncate(len as usize);
-            Ok(Resp::Bulk(Some(String::from_utf8_lossy(&buf).into_owned())))
-        }
-        _ => Err(()),
-    }
 }
 
 #[cfg(test)]

@@ -18,6 +18,9 @@
 //
 // Stage 5 adds the keyed vector routes on `--vectors-port` (default 8007),
 // storing in `--vectors-dir` (default `%LOCALAPPDATA%\Nexus AI\Vectors`).
+// Sessions live in `--sessions-file` (default
+// `%LOCALAPPDATA%\Nexus AI\Sessions\sessions.json`); Redis is gone. With
+// `--gateway-port` the gateway is served in this process on the same store.
 // `--init-tls` is an early mode that only writes `<state-dir>\tls` and
 // exits 0 printing nothing, so the replay starter can run it before
 // Compose mounts `cert.pem`.
@@ -35,14 +38,17 @@ use nexus_desktop::core::cookbook::{
 };
 use nexus_desktop::core::db::Db;
 use nexus_desktop::core::firebase::{GoogleVerifier, IdTokenVerifier, UnavailableCertSource};
+use nexus_desktop::core::session_store::{
+    PRUNE_INTERVAL, SessionStore, default_sessions_file, spawn_pruner,
+};
 use nexus_desktop::core::standalone::{
     CookbookServe, CoreArgs, CoreCommand, CoreConfig, check_replay_database, cookbook_probe,
-    default_vectors_dir, init_tls_material, load_core_config, mongo_uri_from_env,
-    parse_core_command, serve_core_with_cookbook, serve_vectors,
+    default_vectors_dir, gateway_upstreams, init_tls_material, load_core_config,
+    mongo_uri_from_env, parse_core_command, serve_core_with_cookbook, serve_vectors,
 };
 use nexus_desktop::core::vectors::VectorStore;
 use nexus_desktop::core::vectors::routes::{COLLECTION, router as vectors_router};
-use nexus_desktop::gateway::session::RedisClient;
+use nexus_desktop::gateway::{DEFAULT_ORIGINS, Gateway, GatewayConfig, serve_gateway};
 
 /// Builds the Cookbook pair when the quartet was given. The hardware probe
 /// is chosen first, so a replay without its profile fails before anything
@@ -113,7 +119,6 @@ async fn main() -> ExitCode {
     let config = match load_core_config(
         &args.gateway_env,
         &args.root_env,
-        (&args.redis_host, args.redis_port),
         args.project_id.as_deref(),
         env_project_id.as_deref(),
     ) {
@@ -172,6 +177,23 @@ async fn main() -> ExitCode {
         }
     };
 
+    // The session file is local too: `--sessions-file` or
+    // `%LOCALAPPDATA%\Nexus AI\Sessions\sessions.json`. This process owns the
+    // store, so it prunes it hourly.
+    let sessions_file = match args
+        .sessions_file
+        .clone()
+        .or_else(|| default_sessions_file(std::env::var_os("LOCALAPPDATA").as_deref()))
+    {
+        Some(path) => path,
+        None => {
+            eprintln!("nexus-core: --sessions-file is required when LOCALAPPDATA is not set");
+            return ExitCode::from(2);
+        }
+    };
+    let sessions = Arc::new(SessionStore::open(sessions_file));
+    let pruner = spawn_pruner(sessions.clone(), PRUNE_INTERVAL);
+
     let db = match Db::connect(&mongo_uri, args.replay).await {
         Ok(db) => db,
         Err(error) => {
@@ -194,13 +216,12 @@ async fn main() -> ExitCode {
     } else {
         Arc::new(GoogleVerifier::with_google_certs(config.project_id.clone()))
     };
-    // One `Db` and one Redis client, shared across the services: `Db`
-    // clones share its client and pool, and only auth talks to Redis
-    // (sessions), so the single client moves into its state.
-    let redis = RedisClient::new(config.redis.clone());
+    // One `Db` and one session store, shared across the services: `Db`
+    // clones share its client and pool; auth writes sessions and the
+    // in-process gateway (when asked for) reads them through the same Arc.
     let auth_state = AuthState::with_db(
         db.clone(),
-        redis,
+        sessions.clone(),
         config.jwt_secret.clone(),
         config.service_key.clone(),
         verifier,
@@ -243,6 +264,33 @@ async fn main() -> ExitCode {
             return ExitCode::from(3);
         }
     };
+    // The gateway, in this process and on the same session store, only when
+    // `--gateway-port` was given.
+    let gateway_server = match args.gateway_port {
+        None => None,
+        Some(port) => {
+            let gateway = Gateway::new();
+            gateway.configure(GatewayConfig {
+                jwt_secret: config.jwt_secret.clone(),
+                sessions: sessions.clone(),
+                service_key: config.service_key.clone(),
+                upstreams: gateway_upstreams(&args),
+                allowed_origins: DEFAULT_ORIGINS.iter().map(|s| s.to_string()).collect(),
+            });
+            match serve_gateway(gateway, port).await {
+                Ok(server) => Some(server),
+                Err(error) => {
+                    eprintln!("nexus-core: {error}");
+                    vectors_server.shutdown().await;
+                    if let Some(context) = cookbook_context {
+                        context.shutdown().await;
+                    }
+                    servers.shutdown().await;
+                    return ExitCode::from(3);
+                }
+            }
+        }
+    };
 
     println!("ready");
     let _ = std::io::stdout().flush();
@@ -268,8 +316,12 @@ async fn main() -> ExitCode {
     } else {
         true
     };
+    if let Some(server) = gateway_server {
+        server.shutdown().await;
+    }
     vectors_server.shutdown().await;
     servers.shutdown().await;
+    pruner.abort();
     if downloads_stopped {
         ExitCode::SUCCESS
     } else {

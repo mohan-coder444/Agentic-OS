@@ -1,10 +1,9 @@
 // The Rust gateway against RC3's Node gateway, over real loopback HTTP.
 //
 // Stubs: four axum upstreams that record what arrived and answer with a
-// configurable status/headers/body, and a tiny RESP responder for Redis.
+// configurable status/headers/body, and a temp-dir session store.
 // Tokens are HS256-signed here with synthetic secrets only.
 
-use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -22,10 +21,8 @@ use nexus_desktop::core::CoreHandle;
 use nexus_desktop::core::auth::{AuthState, InMemoryUserStore, UserStore, auth_router};
 use nexus_desktop::core::chat::{ChatState, ChatStore, FakeChatStore, chat_router};
 use nexus_desktop::core::firebase::{IdTokenVerifier, VerifiedToken, VerifyError};
-use nexus_desktop::gateway::session::RedisClient;
-use nexus_desktop::gateway::{
-    Gateway, GatewayConfig, RedisTarget, Secret, Upstreams, serve_gateway,
-};
+use nexus_desktop::core::session_store::SessionStore;
+use nexus_desktop::gateway::{Gateway, GatewayConfig, Secret, Upstreams, serve_gateway};
 use nexus_desktop::server::Server;
 use nexus_desktop::services::DesktopConfigs;
 use sha2::Sha256;
@@ -34,7 +31,6 @@ use tokio::net::{TcpListener, TcpStream};
 
 const JWT_SECRET: &str = "test-jwt-secret";
 const SERVICE_KEY: &str = "test-service-key";
-const REDIS_PASSWORD: &str = "test-redis-password";
 
 const BODY_API: &str = r#"{"msg":"gateway"}"#;
 const BODY_401: &str =
@@ -390,151 +386,39 @@ async fn start_stub_delayed(
     (addr, recorded)
 }
 
-// ---- stub Redis (RESP) -----------------------------------------------
+// ---- session store (temp dir) ------------------------------------------
 
-#[derive(Clone)]
-enum RedisMode {
-    Map(Arc<StdMutex<HashMap<String, String>>>),
-    Hang,
-    // Answers AUTH with an error, like a wrong password.
-    RejectAuth,
-    // Answers GET with a bulk header claiming 2 MiB, then stalls.
-    Oversized,
+fn session_dir() -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("nexus-gw-sessions-{}-{id}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("session dir");
+    dir
 }
 
-async fn read_command<R: tokio::io::AsyncRead + Unpin>(
-    reader: &mut BufReader<R>,
-) -> Option<Vec<Vec<u8>>> {
-    let mut line = String::new();
-    if reader.read_line(&mut line).await.ok()? == 0 {
-        return None;
+// A store in its own temp dir holding the given `key -> value` records, each
+// with a one-hour expiry.
+fn session_store(entries: &[(&str, &str)]) -> Arc<SessionStore> {
+    let store = Arc::new(SessionStore::open(session_dir().join("sessions.json")));
+    for (key, value) in entries {
+        seed_session(&store, key, value);
     }
-    let count: usize = line.trim().trim_start_matches('*').parse().ok()?;
-    let mut parts = Vec::new();
-    for _ in 0..count {
-        let mut len_line = String::new();
-        reader.read_line(&mut len_line).await.ok()?;
-        let len: i64 = len_line.trim().trim_start_matches('$').parse().ok()?;
-        if len < 0 {
-            parts.push(Vec::new());
-            continue;
-        }
-        let mut buf = vec![0u8; len as usize + 2];
-        reader.read_exact(&mut buf).await.ok()?;
-        buf.truncate(len as usize);
-        parts.push(buf);
-    }
-    Some(parts)
+    store
 }
 
-fn resp_bulk(value: &str) -> Vec<u8> {
-    format!("${}\r\n{}\r\n", value.len(), value).into_bytes()
-}
-
-type CommandLog = Arc<StdMutex<Vec<Vec<Vec<u8>>>>>;
-
-async fn start_redis(mode: RedisMode) -> SocketAddr {
-    start_redis_inner(mode, None).await.0
-}
-
-// Like start_redis, but records every parsed command for assertions.
-async fn start_redis_logged(mode: RedisMode) -> (SocketAddr, CommandLog) {
-    let log: CommandLog = Arc::new(StdMutex::new(Vec::new()));
-    let addr = start_redis_inner(mode, Some(log.clone())).await.0;
-    (addr, log)
-}
-
-async fn start_redis_inner(
-    mode: RedisMode,
-    log: Option<CommandLog>,
-) -> (SocketAddr, Option<CommandLog>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind redis");
-    let addr = listener.local_addr().expect("redis addr");
-    let task_log = log.clone();
-    tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let mode = mode.clone();
-            let log = task_log.clone();
-            tokio::spawn(async move {
-                let (read_half, mut write_half) = stream.into_split();
-                let mut reader = BufReader::new(read_half);
-                match mode {
-                    RedisMode::Hang => {
-                        // Swallow every command, answer nothing.
-                        loop {
-                            if read_command(&mut reader).await.is_none() {
-                                break;
-                            }
-                        }
-                    }
-                    RedisMode::RejectAuth | RedisMode::Oversized => {
-                        while let Some(parts) = read_command(&mut reader).await {
-                            if let Some(log) = &log {
-                                log.lock().expect("command log").push(parts.clone());
-                            }
-                            let cmd = parts.first().map(|p| p.to_ascii_uppercase());
-                            match (mode.clone(), cmd.as_deref()) {
-                                (RedisMode::RejectAuth, Some(b"AUTH")) => {
-                                    let _ = write_half
-                                        .write_all(b"-WRONGPASS invalid password\r\n")
-                                        .await;
-                                }
-                                (RedisMode::Oversized, Some(b"GET")) => {
-                                    // Claim 2 MiB, send a few bytes, then stall:
-                                    // an uncapped client blocks allocating/reading.
-                                    let _ = write_half.write_all(b"$2097152\r\nabc").await;
-                                    loop {
-                                        if read_command(&mut reader).await.is_none() {
-                                            break;
-                                        }
-                                    }
-                                    break;
-                                }
-                                _ => {
-                                    let _ = write_half.write_all(b"+OK\r\n").await;
-                                }
-                            }
-                        }
-                    }
-                    RedisMode::Map(map) => {
-                        while let Some(parts) = read_command(&mut reader).await {
-                            if let Some(log) = &log {
-                                log.lock().expect("command log").push(parts.clone());
-                            }
-                            let cmd = parts.first().map(|p| p.to_ascii_uppercase());
-                            let reply: Vec<u8> = match cmd.as_deref() {
-                                Some(b"AUTH") => b"+OK\r\n".to_vec(),
-                                Some(b"GET") if parts.len() > 1 => {
-                                    let key = String::from_utf8_lossy(&parts[1]).into_owned();
-                                    match map.lock().expect("redis map").get(&key) {
-                                        Some(v) => resp_bulk(v),
-                                        None => b"$-1\r\n".to_vec(),
-                                    }
-                                }
-                                _ => b"-ERR unknown command\r\n".to_vec(),
-                            };
-                            if write_half.write_all(&reply).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
-        }
-    });
-    (addr, log)
-}
-
-fn session_map(entries: &[(&str, &str)]) -> Arc<StdMutex<HashMap<String, String>>> {
-    Arc::new(StdMutex::new(
-        entries
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect(),
-    ))
+fn seed_session(store: &Arc<SessionStore>, key: &str, value: &str) {
+    let store = store.clone();
+    let (key, value) = (key.to_string(), value.to_string());
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime")
+            .block_on(store.set_ex(&key, &value, 3600))
+            .expect("seed session");
+    })
+    .join()
+    .expect("seed thread");
 }
 
 // ---- harness ---------------------------------------------------------
@@ -552,7 +436,7 @@ fn uri_for(addr: SocketAddr) -> Uri {
     format!("http://{addr}").parse().expect("upstream uri")
 }
 
-async fn harness(redis: SocketAddr, origins: Vec<String>) -> Harness {
+async fn harness(sessions: Arc<SessionStore>, origins: Vec<String>) -> Harness {
     let (auth_addr, auth) = start_stub(
         200,
         vec![("content-type".into(), "application/json".into())],
@@ -579,11 +463,7 @@ async fn harness(redis: SocketAddr, origins: Vec<String>) -> Harness {
     .await;
     let cfg = GatewayConfig {
         jwt_secret: Secret::new(JWT_SECRET),
-        redis: RedisTarget {
-            host: "127.0.0.1".into(),
-            port: redis.port(),
-            password: Some(Secret::new(REDIS_PASSWORD)),
-        },
+        sessions: sessions.clone(),
         service_key: Secret::new(SERVICE_KEY),
         upstreams: Upstreams {
             auth: uri_for(auth_addr),
@@ -609,21 +489,17 @@ async fn harness(redis: SocketAddr, origins: Vec<String>) -> Harness {
     }
 }
 
-async fn default_harness() -> (Harness, SocketAddr) {
-    let redis = start_redis(RedisMode::Map(session_map(&[(
-        "session:sid-1",
-        r#"{"userId":"user-1"}"#,
-    )])))
-    .await;
+async fn default_harness() -> (Harness, Arc<SessionStore>) {
+    let sessions = session_store(&[("session:sid-1", r#"{"userId":"user-1"}"#)]);
     let h = harness(
-        redis,
+        sessions.clone(),
         vec![
             "http://localhost:5173".into(),
             "http://localhost:4321".into(),
         ],
     )
     .await;
-    (h, redis)
+    (h, sessions)
 }
 
 fn last(recorded: &Arc<StdMutex<Vec<Recorded>>>) -> Recorded {
@@ -650,7 +526,7 @@ async fn closed_port() -> u16 {
 
 #[tokio::test]
 async fn api_ok_with_exact_etag_and_cors() {
-    let (h, _redis) = default_harness().await;
+    let (h, _sessions) = default_harness().await;
     let resp = call(h.addr, "GET", "/api", &[], &[]).await;
     assert_eq!(resp.status, 200);
     assert_eq!(resp.text(), BODY_API);
@@ -671,7 +547,7 @@ async fn api_ok_with_exact_etag_and_cors() {
 
 #[tokio::test]
 async fn unknown_signed_out_is_401() {
-    let (h, _redis) = default_harness().await;
+    let (h, _sessions) = default_harness().await;
     let resp = call(h.addr, "GET", "/nope", &[], &[]).await;
     assert_eq!(resp.status, 401);
     assert_eq!(resp.text(), BODY_401);
@@ -690,7 +566,7 @@ async fn unknown_signed_out_is_401() {
 
 #[tokio::test]
 async fn public_routes_forward_without_cookie() {
-    let (h, _redis) = default_harness().await;
+    let (h, _sessions) = default_harness().await;
     // POST /auth/google
     let resp = call(
         h.addr,
@@ -736,7 +612,7 @@ async fn public_routes_forward_without_cookie() {
 
 #[tokio::test]
 async fn valid_session_forwarded_with_identity_and_clean_headers() {
-    let (h, _redis) = default_harness().await;
+    let (h, _sessions) = default_harness().await;
     let tok = valid_token();
     let cookie_hdr = cookie(&tok);
     let resp = call(
@@ -768,7 +644,7 @@ async fn valid_session_forwarded_with_identity_and_clean_headers() {
 
 #[tokio::test]
 async fn prefix_stripping_edge_paths() {
-    let (h, _redis) = default_harness().await;
+    let (h, _sessions) = default_harness().await;
     let tok = valid_token();
     let ck = cookie(&tok);
     for (target, _want) in [
@@ -791,7 +667,7 @@ async fn prefix_stripping_edge_paths() {
 
 #[tokio::test]
 async fn auth_failures_are_401() {
-    let (h, _redis) = default_harness().await;
+    let (h, _sessions) = default_harness().await;
     let now = now_secs();
     let cases: Vec<(String, String)> = vec![
         (
@@ -835,7 +711,7 @@ async fn auth_failures_are_401() {
             token(serde_json::json!({"userId": "user-1", "sid": "sid-1", "nbf": now + 3600})),
         ),
         (
-            "redis-miss".into(),
+            "store-miss".into(),
             token(serde_json::json!({"userId": "user-1", "sid": "no-such"})),
         ),
         ("garbage".into(), "not-a-token".into()),
@@ -853,7 +729,7 @@ async fn auth_failures_are_401() {
         assert_eq!(resp.status, 401, "{name}");
         assert_eq!(resp.text(), BODY_401, "{name}");
     }
-    // Redis record belongs to someone else.
+    // The stored record belongs to someone else.
     let other = token(serde_json::json!({"userId": "someone-else", "sid": "sid-1"}));
     let ck = cookie(&other);
     let resp = call(
@@ -864,14 +740,14 @@ async fn auth_failures_are_401() {
         &[],
     )
     .await;
-    assert_eq!(resp.status, 401, "redis userId mismatch");
+    assert_eq!(resp.status, 401, "stored userId mismatch");
     h.server.shutdown().await;
 }
 
 #[tokio::test]
 async fn hs512_token_is_401() {
     use sha2::Sha512;
-    let (h, _redis) = default_harness().await;
+    let (h, _sessions) = default_harness().await;
     let input = format!(
         "{}.{}",
         b64url(br#"{"alg":"HS512","typ":"JWT"}"#),
@@ -894,66 +770,9 @@ async fn hs512_token_is_401() {
 }
 
 #[tokio::test]
-async fn redis_down_is_503_within_4s() {
-    let redis_port = closed_port().await;
-    let redis = SocketAddr::from(([127, 0, 0, 1], redis_port));
-    let h = harness(redis, vec!["http://localhost:5173".into()]).await;
-    let ck = cookie(&valid_token());
-    let start = Instant::now();
-    let resp = call(
-        h.addr,
-        "GET",
-        "/chat/conversations",
-        &[("cookie", ck.as_str())],
-        &[],
-    )
-    .await;
-    assert!(
-        start.elapsed() < Duration::from_secs(4),
-        "took {:?}",
-        start.elapsed()
-    );
-    assert_eq!(resp.status, 503);
-    assert_eq!(resp.text(), BODY_503_SESSION);
-    assert_eq!(
-        resp.get("etag"),
-        Some(expected_etag(BODY_503_SESSION.as_bytes()).as_str())
-    );
-    h.server.shutdown().await;
-}
-
-#[tokio::test]
-async fn redis_hang_is_503_within_4s() {
-    let redis = start_redis(RedisMode::Hang).await;
-    let h = harness(redis, vec!["http://localhost:5173".into()]).await;
-    let ck = cookie(&valid_token());
-    let start = Instant::now();
-    let resp = call(
-        h.addr,
-        "GET",
-        "/chat/conversations",
-        &[("cookie", ck.as_str())],
-        &[],
-    )
-    .await;
-    assert!(
-        start.elapsed() < Duration::from_secs(4),
-        "took {:?}",
-        start.elapsed()
-    );
-    assert_eq!(resp.status, 503);
-    assert_eq!(resp.text(), BODY_503_SESSION);
-    h.server.shutdown().await;
-}
-
-#[tokio::test]
-async fn redis_bad_json_is_503() {
-    let redis = start_redis(RedisMode::Map(session_map(&[(
-        "session:sid-1",
-        "<not-json>",
-    )])))
-    .await;
-    let h = harness(redis, vec!["http://localhost:5173".into()]).await;
+async fn bad_json_session_record_is_503() {
+    let sessions = session_store(&[("session:sid-1", "<not-json>")]);
+    let h = harness(sessions, vec!["http://localhost:5173".into()]).await;
     let ck = cookie(&valid_token());
     let resp = call(
         h.addr,
@@ -970,7 +789,7 @@ async fn redis_bad_json_is_503() {
 
 #[tokio::test]
 async fn cors_allowed_unknown_and_absent_origins() {
-    let (h, _redis) = default_harness().await;
+    let (h, _sessions) = default_harness().await;
     // Allowed origin echoed.
     let resp = call(
         h.addr,
@@ -1019,7 +838,7 @@ async fn cors_allowed_unknown_and_absent_origins() {
 
 #[tokio::test]
 async fn cors_preflight_exact() {
-    let (h, _redis) = default_harness().await;
+    let (h, _sessions) = default_harness().await;
     let resp = call(
         h.addr,
         "OPTIONS",
@@ -1074,7 +893,7 @@ async fn cors_preflight_exact() {
 
 #[tokio::test]
 async fn cors_preflight_disallowed_origin_bare_204() {
-    let (h, _redis) = default_harness().await;
+    let (h, _sessions) = default_harness().await;
     // Controller ruling (deviation): RC3's cors calls next() here and the
     // request reached the proxy unauthenticated; the Rust gateway answers
     // a bare 204 with no CORS headers and forwards nothing.
@@ -1107,7 +926,7 @@ async fn cors_preflight_disallowed_origin_bare_204() {
 
 #[tokio::test]
 async fn non_numeric_exp_nbf_rejected() {
-    let (h, _redis) = default_harness().await;
+    let (h, _sessions) = default_harness().await;
     let now = now_secs();
     let cases: Vec<(String, serde_json::Value)> = vec![
         (
@@ -1165,7 +984,7 @@ async fn non_numeric_exp_nbf_rejected() {
 
 #[tokio::test]
 async fn signed_out_lookalike_paths_401() {
-    let (h, _redis) = default_harness().await;
+    let (h, _sessions) = default_harness().await;
     for path in ["/Auth/api", "/auth/%61pi", "//auth/api", "/auth/api/"] {
         let resp = call(h.addr, "GET", path, &[], &[]).await;
         assert_eq!(resp.status, 401, "{path}");
@@ -1180,7 +999,7 @@ async fn signed_out_lookalike_paths_401() {
 
 #[tokio::test]
 async fn chunked_request_body_forwarded() {
-    let (h, _redis) = default_harness().await;
+    let (h, _sessions) = default_harness().await;
     let ck = cookie(&valid_token());
     let resp = call_chunked(
         h.addr,
@@ -1197,10 +1016,12 @@ async fn chunked_request_body_forwarded() {
 }
 
 #[tokio::test]
-async fn sid_with_crlf_is_one_redis_command() {
-    let (redis, log) = start_redis_logged(RedisMode::Map(session_map(&[]))).await;
-    let h = harness(redis, vec!["http://localhost:5173".into()]).await;
+async fn sid_with_crlf_is_looked_up_as_one_literal_key() {
+    // The record for the literal key exists only if the sid is used verbatim
+    // (a split or trimmed key would miss it and answer 401).
     let sid = "a\r\nGET session:victim";
+    let sessions = session_store(&[("session:a\r\nGET session:victim", r#"{"userId":"user-1"}"#)]);
+    let h = harness(sessions, vec!["http://localhost:5173".into()]).await;
     let tok = token(serde_json::json!({"userId": "user-1", "sid": sid}));
     let ck = cookie(&tok);
     let resp = call(
@@ -1211,24 +1032,9 @@ async fn sid_with_crlf_is_one_redis_command() {
         &[],
     )
     .await;
-    assert_eq!(resp.status, 401, "record for that sid does not exist");
-    let commands = log.lock().expect("command log").clone();
-    let gets: Vec<&Vec<Vec<u8>>> = commands
-        .iter()
-        .filter(|parts| parts.first().is_some_and(|p| p == b"GET"))
-        .collect();
-    assert_eq!(gets.len(), 1, "exactly one GET reached Redis: {commands:?}");
-    assert_eq!(gets[0].len(), 2, "single argument, no injected command");
-    let want = format!("session:{sid}");
-    assert_eq!(gets[0][1].as_slice(), want.as_bytes());
-    h.server.shutdown().await;
-}
-
-#[tokio::test]
-async fn redis_auth_rejected_is_503() {
-    let redis = start_redis(RedisMode::RejectAuth).await;
-    let h = harness(redis, vec!["http://localhost:5173".into()]).await;
-    let ck = cookie(&valid_token());
+    assert_eq!(resp.status, 200, "the literal key matched");
+    let victim = token(serde_json::json!({"userId": "user-1", "sid": "victim"}));
+    let ck = cookie(&victim);
     let resp = call(
         h.addr,
         "GET",
@@ -1237,53 +1043,59 @@ async fn redis_auth_rejected_is_503() {
         &[],
     )
     .await;
-    assert_eq!(resp.status, 503);
-    assert_eq!(resp.text(), BODY_503_SESSION);
+    assert_eq!(resp.status, 401, "no record for the injected key");
     h.server.shutdown().await;
 }
 
 #[tokio::test]
-async fn redis_oversized_bulk_is_503_quickly() {
-    let redis = start_redis(RedisMode::Oversized).await;
-    let h = harness(redis, vec!["http://localhost:5173".into()]).await;
-    let ck = cookie(&valid_token());
-    let start = Instant::now();
-    let resp = call(
-        h.addr,
-        "GET",
-        "/chat/conversations",
-        &[("cookie", ck.as_str())],
-        &[],
-    )
-    .await;
-    assert_eq!(resp.status, 503);
-    assert_eq!(resp.text(), BODY_503_SESSION);
-    assert!(
-        start.elapsed() < Duration::from_secs(2),
-        "oversized bulk rejected without reading it, took {:?}",
-        start.elapsed()
-    );
+async fn a_session_created_by_the_core_is_accepted_by_the_gateway_until_removed() {
+    use nexus_desktop::core::sessions;
+    let path = session_dir().join("sessions.json");
+    let store = Arc::new(SessionStore::open(&path));
+    let h = harness(store.clone(), vec!["http://localhost:5173".into()]).await;
+    let sid = sessions::create(&store, "user-1").await.expect("create");
+    let tok = sessions::issue_session_token("user-1", "", "", "", &sid, &Secret::new(JWT_SECRET));
+    let ck = cookie(&tok);
+    let resp = call(h.addr, "GET", "/chat/x", &[("cookie", ck.as_str())], &[]).await;
+    assert_eq!(resp.status, 200, "one shared store, no restart needed");
+    assert_eq!(last(&h.chat).header("x-user-id"), Some("user-1"));
+    h.server.shutdown().await;
+
+    // A restart reads the same record back from the file.
+    let reopened = Arc::new(SessionStore::open(&path));
+    let h = harness(reopened.clone(), vec!["http://localhost:5173".into()]).await;
+    let resp = call(h.addr, "GET", "/chat/x", &[("cookie", ck.as_str())], &[]).await;
+    assert_eq!(resp.status, 200, "the session survives a restart");
+
+    sessions::remove(&reopened, &sid).await.expect("remove");
+    let resp = call(h.addr, "GET", "/chat/x", &[("cookie", ck.as_str())], &[]).await;
+    assert_eq!(resp.status, 401, "logout takes effect on the next request");
     h.server.shutdown().await;
 }
 
+#[tokio::test]
+async fn an_expired_session_is_refused_by_the_gateway() {
+    let store = session_store(&[]);
+    let h = harness(store.clone(), vec!["http://localhost:5173".into()]).await;
+    store
+        .set_ex("session:sid-1", r#"{"userId":"user-1"}"#, 0)
+        .await
+        .expect("seed");
+    let ck = cookie(&valid_token());
+    let resp = call(h.addr, "GET", "/chat/x", &[("cookie", ck.as_str())], &[]).await;
+    assert_eq!(resp.status, 401, "an expired record is a miss");
+    h.server.shutdown().await;
+}
 #[tokio::test]
 async fn configure_refuses_empty_secrets() {
-    let redis = start_redis(RedisMode::Map(session_map(&[(
-        "session:sid-1",
-        r#"{"userId":"user-1"}"#,
-    )])))
-    .await;
+    let sessions = session_store(&[("session:sid-1", r#"{"userId":"user-1"}"#)]);
     let (auth_addr, _a) = start_stub(200, vec![], b"a".to_vec()).await;
     let (chat_addr, _c) = start_stub(200, vec![], b"c".to_vec()).await;
     let (agent_addr, _g) = start_stub(200, vec![], b"g".to_vec()).await;
     let (cook_addr, _k) = start_stub(200, vec![], b"k".to_vec()).await;
     let make_cfg = |jwt: &str, key: &str| GatewayConfig {
         jwt_secret: Secret::new(jwt),
-        redis: RedisTarget {
-            host: "127.0.0.1".into(),
-            port: redis.port(),
-            password: None,
-        },
+        sessions: sessions.clone(),
         service_key: Secret::new(key),
         upstreams: Upstreams {
             auth: uri_for(auth_addr),
@@ -1320,11 +1132,7 @@ async fn configure_refuses_empty_secrets() {
 
 #[tokio::test]
 async fn upstream_response_passes_through() {
-    let redis = start_redis(RedisMode::Map(session_map(&[(
-        "session:sid-1",
-        r#"{"userId":"user-1"}"#,
-    )])))
-    .await;
+    let sessions = session_store(&[("session:sid-1", r#"{"userId":"user-1"}"#)]);
     let (chat_addr, _chat) = start_stub(
         201,
         vec![
@@ -1341,11 +1149,7 @@ async fn upstream_response_passes_through() {
     let (cook_addr, _c) = start_stub(200, vec![], b"c".to_vec()).await;
     let cfg = GatewayConfig {
         jwt_secret: Secret::new(JWT_SECRET),
-        redis: RedisTarget {
-            host: "127.0.0.1".into(),
-            port: redis.port(),
-            password: None,
-        },
+        sessions: sessions.clone(),
         service_key: Secret::new(SERVICE_KEY),
         upstreams: Upstreams {
             auth: uri_for(auth_addr),
@@ -1384,11 +1188,7 @@ async fn upstream_bare_content_type_gets_express_charset() {
             "application/json; charset=latin1",
         ),
     ] {
-        let redis = start_redis(RedisMode::Map(session_map(&[(
-            "session:sid-1",
-            r#"{"userId":"user-1"}"#,
-        )])))
-        .await;
+        let sessions = session_store(&[("session:sid-1", r#"{"userId":"user-1"}"#)]);
         let (chat_addr, _chat) = start_stub(
             200,
             vec![("content-type".into(), upstream_type.into())],
@@ -1400,11 +1200,7 @@ async fn upstream_bare_content_type_gets_express_charset() {
         let (cook_addr, _c) = start_stub(200, vec![], b"c".to_vec()).await;
         let cfg = GatewayConfig {
             jwt_secret: Secret::new(JWT_SECRET),
-            redis: RedisTarget {
-                host: "127.0.0.1".into(),
-                port: redis.port(),
-                password: None,
-            },
+            sessions: sessions.clone(),
             service_key: Secret::new(SERVICE_KEY),
             upstreams: Upstreams {
                 auth: uri_for(auth_addr),
@@ -1432,11 +1228,7 @@ async fn upstream_bare_content_type_gets_express_charset() {
 
 #[tokio::test]
 async fn upstream_vary_replaces_gateway_vary() {
-    let redis = start_redis(RedisMode::Map(session_map(&[(
-        "session:sid-1",
-        r#"{"userId":"user-1"}"#,
-    )])))
-    .await;
+    let sessions = session_store(&[("session:sid-1", r#"{"userId":"user-1"}"#)]);
     let (chat_addr, _chat) = start_stub(
         200,
         vec![("vary".into(), "Accept-Encoding".into())],
@@ -1448,11 +1240,7 @@ async fn upstream_vary_replaces_gateway_vary() {
     let (cook_addr, _c) = start_stub(200, vec![], b"c".to_vec()).await;
     let cfg = GatewayConfig {
         jwt_secret: Secret::new(JWT_SECRET),
-        redis: RedisTarget {
-            host: "127.0.0.1".into(),
-            port: redis.port(),
-            password: None,
-        },
+        sessions: sessions.clone(),
         service_key: Secret::new(SERVICE_KEY),
         upstreams: Upstreams {
             auth: uri_for(auth_addr),
@@ -1476,7 +1264,7 @@ async fn upstream_vary_replaces_gateway_vary() {
 #[tokio::test]
 async fn ten_mb_body_streams_intact() {
     use sha2::Digest as _;
-    let (h, _redis) = default_harness().await;
+    let (h, _sessions) = default_harness().await;
     let mut payload = vec![0u8; 10 * 1024 * 1024];
     for (i, b) in payload.iter_mut().enumerate() {
         *b = (i % 251) as u8;
@@ -1503,7 +1291,7 @@ async fn ten_mb_body_streams_intact() {
 
 #[tokio::test]
 async fn not_found_page_exact_bytes() {
-    let (h, _redis) = default_harness().await;
+    let (h, _sessions) = default_harness().await;
     let ck = cookie(&valid_token());
     let resp = call(h.addr, "GET", "/nope", &[("cookie", ck.as_str())], &[]).await;
     assert_eq!(resp.status, 404);
@@ -1531,7 +1319,7 @@ async fn not_found_page_exact_bytes() {
 
 #[tokio::test]
 async fn authx_is_not_proxied() {
-    let (h, _redis) = default_harness().await;
+    let (h, _sessions) = default_harness().await;
     let ck = cookie(&valid_token());
     let resp = call(h.addr, "GET", "/authx", &[("cookie", ck.as_str())], &[]).await;
     assert_eq!(resp.status, 404);
@@ -1545,7 +1333,7 @@ async fn authx_is_not_proxied() {
 
 #[tokio::test]
 async fn trailing_slash_public_lookalike_is_401() {
-    let (h, _redis) = default_harness().await;
+    let (h, _sessions) = default_harness().await;
     let resp = call(h.addr, "GET", "/auth/api/", &[], &[]).await;
     assert_eq!(resp.status, 401);
     assert_eq!(resp.text(), BODY_401);
@@ -1568,19 +1356,18 @@ async fn trailing_slash_public_lookalike_is_401() {
 
 #[tokio::test]
 async fn numeric_userid_and_sid_match_string_forms() {
-    let redis = start_redis(RedisMode::Map(session_map(&[
+    let sessions = session_store(&[
         ("session:sid-1", r#"{"userId":"42"}"#),
         ("session:777", r#"{"userId":"user-1"}"#),
-    ])))
-    .await;
-    let h = harness(redis, vec!["http://localhost:5173".into()]).await;
-    // Numeric userId in token, string in Redis.
+    ]);
+    let h = harness(sessions, vec!["http://localhost:5173".into()]).await;
+    // Numeric userId in token, string in the store.
     let tok = token(serde_json::json!({"userId": 42, "sid": "sid-1"}));
     let ck = cookie(&tok);
     let resp = call(h.addr, "GET", "/chat/x", &[("cookie", ck.as_str())], &[]).await;
     assert_eq!(resp.status, 200);
     assert_eq!(last(&h.chat).header("x-user-id"), Some("42"));
-    // Numeric sid: Redis key is its JS string form.
+    // Numeric sid: the store key is its JS string form.
     let tok = token(serde_json::json!({"userId": "user-1", "sid": 777}));
     let ck = cookie(&tok);
     let resp = call(h.addr, "GET", "/chat/x", &[("cookie", ck.as_str())], &[]).await;
@@ -1590,7 +1377,7 @@ async fn numeric_userid_and_sid_match_string_forms() {
 
 #[tokio::test]
 async fn cookie_first_occurrence_and_quotes() {
-    let (h, _redis) = default_harness().await;
+    let (h, _sessions) = default_harness().await;
     let tok = valid_token();
     // Quoted value.
     let ck = format!(r#"other=1; sessionId="{tok}""#);
@@ -1651,18 +1438,14 @@ async fn unconfigured_gateway_answers_api_and_503() {
         Some("http://localhost:5173")
     );
     // Configuring later flips behaviour atomically.
-    let redis = start_redis(RedisMode::Map(session_map(&[]))).await;
+    let sessions = session_store(&[]);
     let (auth_addr, _a) = start_stub(200, vec![], b"a".to_vec()).await;
     let (chat_addr, _c) = start_stub(200, vec![], b"c".to_vec()).await;
     let (agent_addr, _g) = start_stub(200, vec![], b"g".to_vec()).await;
     let (cook_addr, _k) = start_stub(200, vec![], b"k".to_vec()).await;
     gateway.configure(GatewayConfig {
         jwt_secret: Secret::new(JWT_SECRET),
-        redis: RedisTarget {
-            host: "127.0.0.1".into(),
-            port: redis.port(),
-            password: None,
-        },
+        sessions: sessions.clone(),
         service_key: Secret::new(SERVICE_KEY),
         upstreams: Upstreams {
             auth: uri_for(auth_addr),
@@ -1680,22 +1463,14 @@ async fn unconfigured_gateway_answers_api_and_503() {
 
 #[tokio::test]
 async fn upstream_refused_is_503_json() {
-    let redis = start_redis(RedisMode::Map(session_map(&[(
-        "session:sid-1",
-        r#"{"userId":"user-1"}"#,
-    )])))
-    .await;
+    let sessions = session_store(&[("session:sid-1", r#"{"userId":"user-1"}"#)]);
     let dead = closed_port().await;
     let (auth_addr, _a) = start_stub(200, vec![], b"a".to_vec()).await;
     let (agent_addr, _g) = start_stub(200, vec![], b"g".to_vec()).await;
     let (cook_addr, _k) = start_stub(200, vec![], b"k".to_vec()).await;
     let cfg = GatewayConfig {
         jwt_secret: Secret::new(JWT_SECRET),
-        redis: RedisTarget {
-            host: "127.0.0.1".into(),
-            port: redis.port(),
-            password: None,
-        },
+        sessions: sessions.clone(),
         service_key: Secret::new(SERVICE_KEY),
         upstreams: Upstreams {
             auth: uri_for(auth_addr),
@@ -1722,11 +1497,7 @@ async fn upstream_refused_is_503_json() {
 
 #[tokio::test]
 async fn upstream_reset_is_504() {
-    let redis = start_redis(RedisMode::Map(session_map(&[(
-        "session:sid-1",
-        r#"{"userId":"user-1"}"#,
-    )])))
-    .await;
+    let sessions = session_store(&[("session:sid-1", r#"{"userId":"user-1"}"#)]);
     // A raw listener that accepts and immediately drops the connection.
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -1745,11 +1516,7 @@ async fn upstream_reset_is_504() {
     let (cook_addr, _k) = start_stub(200, vec![], b"k".to_vec()).await;
     let cfg = GatewayConfig {
         jwt_secret: Secret::new(JWT_SECRET),
-        redis: RedisTarget {
-            host: "127.0.0.1".into(),
-            port: redis.port(),
-            password: None,
-        },
+        sessions: sessions.clone(),
         service_key: Secret::new(SERVICE_KEY),
         upstreams: Upstreams {
             auth: uri_for(auth_addr),
@@ -1777,8 +1544,8 @@ async fn upstream_reset_is_504() {
 
 #[tokio::test]
 async fn origin_trailing_slash_normalized() {
-    let redis = start_redis(RedisMode::Map(session_map(&[]))).await;
-    let h = harness(redis, vec!["http://localhost:5173/".into()]).await;
+    let sessions = session_store(&[]);
+    let h = harness(sessions, vec!["http://localhost:5173/".into()]).await;
     let resp = call(
         h.addr,
         "GET",
@@ -1808,7 +1575,7 @@ async fn origin_trailing_slash_normalized() {
 
 #[tokio::test]
 async fn host_header_rewritten_to_upstream() {
-    let (h, _redis) = default_harness().await;
+    let (h, _sessions) = default_harness().await;
     let ck = cookie(&valid_token());
     let resp = call(h.addr, "GET", "/chat/x", &[("cookie", ck.as_str())], &[]).await;
     assert_eq!(resp.status, 200);
@@ -1832,11 +1599,8 @@ async fn config_from_env_files_reads_and_redacts() {
         "# comment\r\nexport JWT_SECRET=\"synthetic-jwt\"\r\nOTHER=1\r\n",
     )
     .expect("write gateway env");
-    std::fs::write(
-        &root_env,
-        "REDIS_PASSWORD='synthetic-pw'\nNEXUS_SERVICE_KEY=synthetic-key\n",
-    )
-    .expect("write root env");
+    std::fs::write(&root_env, "NEXUS_SERVICE_KEY=synthetic-key\n").expect("write root env");
+    let sessions = session_store(&[]);
     let upstreams = Upstreams {
         auth: "http://127.0.0.1:8001".parse().expect("uri"),
         chat: "http://127.0.0.1:8002".parse().expect("uri"),
@@ -1846,21 +1610,16 @@ async fn config_from_env_files_reads_and_redacts() {
     let cfg = GatewayConfig::from_env_files(
         &gateway_env,
         &root_env,
-        ("127.0.0.1", 6379),
+        sessions.clone(),
         upstreams,
         vec!["http://localhost:5173".into()],
     )
     .expect("config loads");
     assert_eq!(cfg.jwt_secret.as_str(), "synthetic-jwt");
     assert_eq!(cfg.service_key.as_str(), "synthetic-key");
-    assert_eq!(
-        cfg.redis.password.as_ref().map(|p| p.as_str()),
-        Some("synthetic-pw")
-    );
-    assert_eq!(cfg.redis.host, "127.0.0.1");
-    assert_eq!(cfg.redis.port, 6379);
+    assert!(Arc::ptr_eq(&cfg.sessions, &sessions));
     let debug = format!("{cfg:?}");
-    for secret in ["synthetic-jwt", "synthetic-key", "synthetic-pw"] {
+    for secret in ["synthetic-jwt", "synthetic-key"] {
         assert!(!debug.contains(secret), "Debug must redact secrets");
     }
     // Missing JWT_SECRET: error names the variable and file, never a value.
@@ -1868,7 +1627,7 @@ async fn config_from_env_files_reads_and_redacts() {
     let err = GatewayConfig::from_env_files(
         &gateway_env,
         &root_env,
-        ("127.0.0.1", 6379),
+        sessions.clone(),
         Upstreams {
             auth: "http://127.0.0.1:8001".parse().expect("uri"),
             chat: "http://127.0.0.1:8002".parse().expect("uri"),
@@ -1888,27 +1647,6 @@ async fn config_from_env_files_reads_and_redacts() {
         !msg.contains("synthetic"),
         "error must not leak values: {msg}"
     );
-    // Empty REDIS_PASSWORD means no AUTH.
-    std::fs::write(&gateway_env, "JWT_SECRET=synthetic-jwt\n").expect("rewrite");
-    std::fs::write(
-        &root_env,
-        "REDIS_PASSWORD=\nNEXUS_SERVICE_KEY=synthetic-key\n",
-    )
-    .expect("rewrite root");
-    let cfg = GatewayConfig::from_env_files(
-        &gateway_env,
-        &root_env,
-        ("127.0.0.1", 6379),
-        Upstreams {
-            auth: "http://127.0.0.1:8001".parse().expect("uri"),
-            chat: "http://127.0.0.1:8002".parse().expect("uri"),
-            agent: "http://127.0.0.1:8003".parse().expect("uri"),
-            cookbook: "http://127.0.0.1:8004".parse().expect("uri"),
-        },
-        vec![],
-    )
-    .expect("config loads with empty redis password");
-    assert!(cfg.redis.password.is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1936,7 +1674,7 @@ fn gateway_project(name: &str, jwt_secret: &str, service_key: &str) -> PathBuf {
     .expect("auth env");
     std::fs::write(
         dir.join(".env"),
-        format!("REDIS_PASSWORD=synthetic-wrong-password\nNEXUS_SERVICE_KEY={service_key}\n"),
+        format!("NEXUS_SERVICE_KEY={service_key}\n"),
     )
     .expect("root env");
     dir
@@ -1952,7 +1690,7 @@ fn signed_token(secret: &str) -> String {
 
 // Session acceptance is observable without touching any upstream: a token
 // the configured JWT secret verifies proceeds to the session store (503
-// here — the folder's synthetic Redis password never authenticates),
+// here — the folder's seeded record is not JSON),
 // while a token from the previous folder's secret is refused at the
 // signature check (401) before any store or upstream is reached.
 #[tokio::test]
@@ -1967,6 +1705,7 @@ async fn gateway_reloads_config_when_the_project_folder_changes() {
         .cookbook_local_app_data(folder_a.with_file_name("local-app-data"));
     let gateway = Gateway::new();
     let core = CoreHandle::new();
+    seed_session(&loader.sessions(), "session:sid-1", "<not-json>");
     loader.try_configure(&gateway, &core, Some(&folder_a), loader.generation());
     assert!(gateway.is_configured());
     assert_eq!(loader.loaded_folder(), Some(folder_a.clone()));
@@ -2069,11 +1808,7 @@ async fn gateway_reloads_config_when_the_project_folder_changes() {
 
 #[tokio::test]
 async fn slow_upstream_headers_are_not_timed_out_by_the_gateway() {
-    let redis = start_redis(RedisMode::Map(session_map(&[(
-        "session:sid-1",
-        r#"{"userId":"user-1"}"#,
-    )])))
-    .await;
+    let sessions = session_store(&[("session:sid-1", r#"{"userId":"user-1"}"#)]);
     let (auth_addr, _a) = start_stub(200, vec![], b"a".to_vec()).await;
     let (chat_addr, _c) = start_stub_delayed(
         200,
@@ -2086,11 +1821,7 @@ async fn slow_upstream_headers_are_not_timed_out_by_the_gateway() {
     let (cook_addr, _k) = start_stub(200, vec![], b"k".to_vec()).await;
     let cfg = GatewayConfig {
         jwt_secret: Secret::new(JWT_SECRET),
-        redis: RedisTarget {
-            host: "127.0.0.1".into(),
-            port: redis.port(),
-            password: None,
-        },
+        sessions: sessions.clone(),
         service_key: Secret::new(SERVICE_KEY),
         upstreams: Upstreams {
             auth: uri_for(auth_addr),
@@ -2157,15 +1888,11 @@ async fn start_real_chat() -> SocketAddr {
     serve_on_loopback(app).await
 }
 
-async fn start_real_auth(redis_port: u16) -> SocketAddr {
+async fn start_real_auth(sessions: Arc<SessionStore>) -> SocketAddr {
     let users = Arc::new(InMemoryUserStore::new());
     let state = AuthState::new(
         users as Arc<dyn UserStore>,
-        RedisClient::new(RedisTarget {
-            host: "127.0.0.1".into(),
-            port: redis_port,
-            password: None,
-        }),
+        sessions,
         Secret::new("test-auth-jwt-secret"),
         Secret::new(SERVICE_KEY),
         Arc::new(RejectingVerifier),
@@ -2175,22 +1902,14 @@ async fn start_real_auth(redis_port: u16) -> SocketAddr {
 }
 
 async fn real_gateway() -> (Server, SocketAddr) {
-    let redis = start_redis(RedisMode::Map(session_map(&[(
-        "session:sid-1",
-        r#"{"userId":"user-1"}"#,
-    )])))
-    .await;
+    let sessions = session_store(&[("session:sid-1", r#"{"userId":"user-1"}"#)]);
     let chat_addr = start_real_chat().await;
-    let auth_addr = start_real_auth(redis.port()).await;
+    let auth_addr = start_real_auth(sessions.clone()).await;
     let (agent_addr, _g) = start_stub(200, vec![], b"g".to_vec()).await;
     let (cook_addr, _c) = start_stub(200, vec![], b"c".to_vec()).await;
     let cfg = GatewayConfig {
         jwt_secret: Secret::new(JWT_SECRET),
-        redis: RedisTarget {
-            host: "127.0.0.1".into(),
-            port: redis.port(),
-            password: Some(Secret::new(REDIS_PASSWORD)),
-        },
+        sessions: sessions.clone(),
         service_key: Secret::new(SERVICE_KEY),
         upstreams: Upstreams {
             auth: uri_for(auth_addr),
@@ -2489,13 +2208,10 @@ async fn core_forwarding_is_gated_on_known_ownership() {
     let (chat_addr, chat_hits) = start_stub(200, vec![], b"chat".to_vec()).await;
     let (agent_addr, agent_hits) = start_stub(200, vec![], b"agent".to_vec()).await;
     let (cook_addr, _cook_hits) = start_stub(200, vec![], b"cook".to_vec()).await;
+    let sessions = session_store(&[]);
     let cfg = GatewayConfig {
         jwt_secret: Secret::new(JWT_SECRET),
-        redis: RedisTarget {
-            host: "127.0.0.1".into(),
-            port: 1,
-            password: Some(Secret::new(REDIS_PASSWORD)),
-        },
+        sessions: sessions.clone(),
         service_key: Secret::new(SERVICE_KEY),
         upstreams: Upstreams {
             auth: uri_for(auth_addr),
@@ -2560,17 +2276,13 @@ async fn core_forwarding_is_gated_on_known_ownership() {
 async fn cookbook_is_gated_when_ownership_unknown_and_agent_is_not() {
     // Simulate the desktop's startup state, where Cookbook ownership has
     // not yet been established. Agent remains an external, ungated service.
-    let redis = start_redis(RedisMode::Map(session_map(&[]))).await;
+    let sessions = session_store(&[]);
     let (agent_addr, agent_hits) = start_stub(200, vec![], b"agent".to_vec()).await;
     let (cook_addr, cook_hits) = start_stub(200, vec![], b"cookbook".to_vec()).await;
     let gateway = Gateway::new();
     gateway.configure(GatewayConfig {
         jwt_secret: Secret::new(JWT_SECRET),
-        redis: RedisTarget {
-            host: "127.0.0.1".into(),
-            port: redis.port(),
-            password: None,
-        },
+        sessions: sessions.clone(),
         service_key: Secret::new(SERVICE_KEY),
         upstreams: Upstreams {
             auth: "http://127.0.0.1:1".parse().unwrap(),

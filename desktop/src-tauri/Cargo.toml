@@ -11,10 +11,6 @@ name = "nexus_desktop"
 path = "src/lib.rs"
 
 [[bin]]
-name = "nexus-gateway"
-path = "src/bin/nexus-gateway.rs"
-
-[[bin]]
 name = "nexus-core"
 path = "src/bin/nexus-core.rs"
 

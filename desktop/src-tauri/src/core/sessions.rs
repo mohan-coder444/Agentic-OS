@@ -1,6 +1,6 @@
 // Revocable sessions (RC3 `backend/shared/redis/sessions.js` +
 // `config/sessionToken.js`): sign-in writes `session:<sid>` =
-// `{"userId","createdAt"}` to Redis with a 7-day TTL, then issues an
+// `{"userId","createdAt"}` to the session store with a 7-day TTL, then issues an
 // HS256 JWT naming the sid with claims in the order
 // userId,name,email,avatar,sid,iat,exp. Logout verifies the signature
 // (expiry ignored) before deleting, so a forged token cannot end
@@ -15,8 +15,9 @@ use hmac::{Hmac, Mac};
 use serde_json::{Map, Value, json};
 use sha2::{Sha256, Sha384, Sha512};
 
+use super::session_store::{SessionStore, StoreError};
 use crate::gateway::config::Secret;
-use crate::gateway::session::{RedisClient, RedisError, js_string, js_truthy};
+use crate::gateway::session::{js_string, js_truthy};
 
 pub const SESSION_TTL_SECONDS: u64 = 7 * 24 * 60 * 60;
 
@@ -76,10 +77,10 @@ fn uuid_v4() -> String {
 }
 
 /// Node's `store.create(userId)`: throws on a falsy userId (mapped to
-/// `RedisError` here so the router answers its session-store 503).
-pub async fn create(redis: &RedisClient, user_id: &str) -> Result<String, RedisError> {
+/// `StoreError` here so the router answers its session-store 503).
+pub async fn create(store: &SessionStore, user_id: &str) -> Result<String, StoreError> {
     if user_id.is_empty() {
-        return Err(RedisError);
+        return Err(StoreError);
     }
     let sid = uuid_v4();
     let record = serde_json::to_string(&json!({
@@ -87,18 +88,18 @@ pub async fn create(redis: &RedisClient, user_id: &str) -> Result<String, RedisE
         "createdAt": iso_millis(SystemTime::now()),
     }))
     .expect("session record serializes");
-    redis
+    store
         .set_ex(&format!("session:{sid}"), &record, SESSION_TTL_SECONDS)
         .await?;
     Ok(sid)
 }
 
 /// Node's `store.remove(sid)`: a falsy sid deletes nothing.
-pub async fn remove(redis: &RedisClient, sid: &str) -> Result<(), RedisError> {
+pub async fn remove(store: &SessionStore, sid: &str) -> Result<(), StoreError> {
     if sid.is_empty() {
         return Ok(());
     }
-    redis.del(&format!("session:{sid}")).await
+    store.del(&format!("session:{sid}")).await
 }
 
 fn b64url_encode(bytes: &[u8]) -> String {
@@ -258,10 +259,10 @@ pub fn verify_token(
 /// falsy `sid` ends nothing (`Ok(false)`); a genuine (even expired)
 /// token deletes its record. A store failure propagates as `Err`.
 pub async fn end_session(
-    redis: &RedisClient,
+    store: &SessionStore,
     token: Option<&str>,
     secret: &Secret,
-) -> Result<bool, RedisError> {
+) -> Result<bool, StoreError> {
     let Some(token) = token.filter(|t| !t.is_empty()) else {
         return Ok(false);
     };
@@ -271,6 +272,6 @@ pub async fn end_session(
     let Some(sid) = claims.sid.as_ref().filter(|v| js_truthy(v)) else {
         return Ok(false);
     };
-    remove(redis, &js_string(sid)).await?;
+    remove(store, &js_string(sid)).await?;
     Ok(true)
 }

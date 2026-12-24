@@ -1,13 +1,15 @@
 // The desktop core config loader (Task 8): `core::config::load` reads the
 // Mongo URI from the auth service's `.env`, the JWT secret from the gateway's
-// `.env`, the service key and the Redis password from the root `.env`, and
+// `.env`, the service key from the root `.env` (the shared session store is passed in), and
 // the Firebase project id (auth env first, then the service-account file's
 // `project_id` only). Errors and `Debug` name the file and variable only —
 // never a value.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use nexus_desktop::core::config::{CoreConfig, load_with_local_app_data};
+use nexus_desktop::core::session_store::SessionStore;
 
 const MONGO: &str =
     "mongodb+srv://user:MONGO-SENTINEL-PASS@cluster.example/nexus-test-db?retryWrites=true";
@@ -90,9 +92,19 @@ fn project(name: &str, fixture: &Fixture) -> PathBuf {
     root
 }
 
+// Never written: no test here signs in.
+fn fixture_sessions(root: &Path) -> Arc<SessionStore> {
+    Arc::new(SessionStore::open(
+        root.parent()
+            .unwrap()
+            .join("fixture-sessions")
+            .join("sessions.json"),
+    ))
+}
+
 fn load_fixture(root: &Path) -> Result<CoreConfig, nexus_desktop::core::config::ConfigError> {
     let local_app_data = root.parent().unwrap().join("fixture-local-app-data");
-    load_with_local_app_data(root, &local_app_data)
+    load_with_local_app_data(root, &local_app_data, fixture_sessions(root))
 }
 
 fn assert_no_secrets(text: &str) {
@@ -115,7 +127,8 @@ fn unreadable_optional_cookbook_env_fails_before_provisioning_state() {
     std::fs::create_dir_all(&cookbook_env).unwrap();
     let local_app_data = root.parent().unwrap().join("must-not-be-created");
 
-    let error = load_with_local_app_data(&root, &local_app_data).unwrap_err();
+    let error =
+        load_with_local_app_data(&root, &local_app_data, fixture_sessions(&root)).unwrap_err();
     assert!(error.to_string().contains(".env"));
     assert!(
         !local_app_data.exists(),
@@ -125,16 +138,16 @@ fn unreadable_optional_cookbook_env_fails_before_provisioning_state() {
 #[test]
 fn loads_from_a_folder_with_spaces() {
     let root = project("ok", &full(true, true, true, true));
-    let config = load_fixture(&root).expect("full fixture loads");
+    let sessions = fixture_sessions(&root);
+    let local_app_data = root.parent().unwrap().join("fixture-local-app-data");
+    let config = load_with_local_app_data(&root, &local_app_data, sessions.clone())
+        .expect("full fixture loads");
     assert_eq!(config.mongo_uri.as_str(), MONGO);
     assert_eq!(config.jwt_secret.as_str(), JWT);
     assert_eq!(config.service_key.as_str(), KEY);
-    assert_eq!(config.redis.host, "127.0.0.1");
-    assert_eq!(config.redis.port, 6379);
-    assert_eq!(
-        config.redis.password.as_ref().map(|p| p.as_str()),
-        Some(REDIS_PW),
-        "the shared root Redis password, on loopback"
+    assert!(
+        Arc::ptr_eq(&config.sessions, &sessions),
+        "the config carries the shared session store it was given"
     );
     assert_eq!(config.project_id, "env-project");
 }

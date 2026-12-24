@@ -141,7 +141,7 @@ fn ownership_cookbook_config(label: &str, service_key: &str) -> CoreConfig {
         "nexus-ownership-{label}-{}-{nanos}",
         std::process::id()
     ));
-    let mut config = test_config(spare_port(), service_key);
+    let mut config = test_config(service_key);
     test_cookbook_config(&mut config, &root);
     config
 }

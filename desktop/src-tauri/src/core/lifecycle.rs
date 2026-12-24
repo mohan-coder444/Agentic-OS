@@ -48,11 +48,7 @@ use super::http::json_response;
 use super::vectors::VectorStore;
 use super::vectors::routes::router as vectors_router;
 use crate::gateway::config::Secret;
-use crate::gateway::session::RedisClient;
 use crate::server::Server;
-
-#[cfg(test)]
-use crate::gateway::config::RedisTarget;
 
 /// How often the bind loop retries a failed pair bind.
 const BIND_RETRY: Duration = Duration::from_secs(2);
@@ -527,7 +523,7 @@ fn build_routers(
 ) -> (Router, Router) {
     let auth = auth_router(AuthState::new(
         users,
-        RedisClient::new(config.redis.clone()),
+        config.sessions.clone(),
         config.jwt_secret.clone(),
         config.service_key.clone(),
         verifier,
@@ -1560,17 +1556,6 @@ impl Default for CoreHandle {
     }
 }
 
-/// A `RedisTarget` on loopback for tests and the placeholder handle:
-/// the password is whatever the configuration carried.
-#[cfg(test)]
-fn loopback_redis(port: u16) -> RedisTarget {
-    RedisTarget {
-        host: "127.0.0.1".to_string(),
-        port,
-        password: None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     include!("lifecycle/ownership_tests.rs");
@@ -1630,6 +1615,7 @@ mod tests {
     use crate::core::chat::FakeChatStore;
     use crate::core::conversations::ConversationRecord;
     use crate::core::firebase::{VerifiedToken, VerifyError};
+    use crate::core::session_store::SessionStore;
     use axum::body::{Body, to_bytes};
     use std::collections::VecDeque;
     use std::io::Write as _;
@@ -1735,11 +1721,19 @@ mod tests {
         })
     }
 
-    fn test_config(redis_port: u16, service_key: &str) -> CoreConfig {
+    // For tests that never sign in: the store's file is never written.
+    fn test_config(service_key: &str) -> CoreConfig {
+        let file = std::env::temp_dir()
+            .join(format!("nexus-lifecycle-unwritten-{}", std::process::id()))
+            .join("sessions.json");
+        test_config_with(Arc::new(SessionStore::open(file)), service_key)
+    }
+
+    fn test_config_with(sessions: Arc<SessionStore>, service_key: &str) -> CoreConfig {
         CoreConfig {
             mongo_uri: Secret::new("mongodb://127.0.0.1:1/nexus-test-db"),
             jwt_secret: Secret::new("jwt-test-secret"),
-            redis: loopback_redis(redis_port),
+            sessions,
             service_key: Secret::new(service_key),
             project_id: "proj-test".to_string(),
             cookbook: None,
@@ -1856,7 +1850,7 @@ mod tests {
 
         let root =
             std::env::temp_dir().join(format!("nexus-cookbook-late-config-{}", std::process::id()));
-        let mut config = test_config(spare_port(), "late-key");
+        let mut config = test_config("late-key");
         test_cookbook_config(&mut config, &root);
         handle.apply_config(config);
 
@@ -1877,7 +1871,7 @@ mod tests {
 
     #[tokio::test]
     async fn cookbook_route_survives_auth_database_connection() {
-        let redis_port = start_stub_redis().await;
+        let (_sessions_dir, sessions) = super::super::session_store::tests::temp_store("lifecycle");
         let auth_port = spare_port();
         let chat_port = spare_port();
         let cookbook_port = spare_port();
@@ -1889,7 +1883,7 @@ mod tests {
         );
         let root =
             std::env::temp_dir().join(format!("nexus-cookbook-after-auth-{}", std::process::id()));
-        let mut config = test_config(redis_port, "route-key");
+        let mut config = test_config_with(sessions.clone(), "route-key");
         test_cookbook_config(&mut config, &root);
         handle.apply_config(config);
         handle
@@ -1933,7 +1927,7 @@ mod tests {
         );
         let root =
             std::env::temp_dir().join(format!("nexus-cookbook-retry-{}", std::process::id()));
-        let mut config = test_config(spare_port(), "retry-key");
+        let mut config = test_config("retry-key");
         test_cookbook_config(&mut config, &root);
         handle.apply_config(config);
         handle
@@ -1976,10 +1970,10 @@ mod tests {
             std::env::temp_dir().join(format!("nexus-cookbook-tls-a-{}", std::process::id()));
         let root_b =
             std::env::temp_dir().join(format!("nexus-cookbook-tls-b-{}", std::process::id()));
-        let mut config_a = test_config(spare_port(), "tls-key-a");
+        let mut config_a = test_config("tls-key-a");
         test_cookbook_config(&mut config_a, &root_a);
         let old_cert = config_a.cookbook.as_ref().unwrap().tls.cert_pem.clone();
-        let mut config_b = test_config(spare_port(), "tls-key-b");
+        let mut config_b = test_config("tls-key-b");
         test_cookbook_config(&mut config_b, &root_b);
         let new_cert = config_b.cookbook.as_ref().unwrap().tls.cert_pem.clone();
         assert_ne!(old_cert, new_cert, "folder roots get distinct TLS pins");
@@ -2043,55 +2037,6 @@ mod tests {
             .await;
     }
 
-    // A stub RESP Redis (the pattern tests/auth.rs uses) so a recovered
-    // sign-in can complete its session create for real.
-    async fn start_stub_redis() -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
-                    break;
-                };
-                tokio::spawn(async move {
-                    let mut buf = Vec::new();
-                    let mut chunk = [0u8; 4096];
-                    loop {
-                        match stream.read(&mut chunk).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                buf.extend_from_slice(&chunk[..n]);
-                                // One command per read in these tests (the
-                                // client sends one command and waits).
-                                let text = String::from_utf8_lossy(&buf).into_owned();
-                                let reply = resp_reply(&text);
-                                if stream.write_all(reply.as_bytes()).await.is_err() {
-                                    break;
-                                }
-                                buf.clear();
-                            }
-                        }
-                    }
-                });
-            }
-        });
-        port
-    }
-
-    fn resp_reply(command: &str) -> String {
-        let upper = command.to_ascii_uppercase();
-        if upper.contains("AUTH") || upper.contains("PING") || upper.contains("SET") {
-            "+OK\r\n".to_string()
-        } else if upper.contains("DEL") {
-            ":1\r\n".to_string()
-        } else if upper.contains("GET") {
-            // A miss is fine here: sign-in only SETs.
-            "$-1\r\n".to_string()
-        } else {
-            "-ERR unknown\r\n".to_string()
-        }
-    }
-
     // ---- router calls -----------------------------------------------------
 
     fn request(method: Method, path: &str, headers: &[(&str, &str)], body: &str) -> Request<Body> {
@@ -2133,11 +2078,11 @@ mod tests {
     #[test]
     fn stale_cookbook_failure_cannot_overwrite_new_generation_listening() {
         let handle = CoreHandle::new();
-        let mut first = test_config(spare_port(), "first");
+        let mut first = test_config("first");
         first.cookbook = None;
         handle.apply_config(first);
         let old_generation = handle.generation();
-        let mut second = test_config(spare_port(), "second");
+        let mut second = test_config("second");
         let root =
             std::env::temp_dir().join(format!("nexus-cookbook-selection-{}", std::process::id()));
         test_cookbook_config(&mut second, &root);
@@ -2190,7 +2135,7 @@ mod tests {
 
     #[tokio::test]
     async fn pending_init_degrades_without_hiding_health_key_order_or_secrets() {
-        let redis_port = start_stub_redis().await;
+        let (_sessions_dir, sessions) = super::super::session_store::tests::temp_store("lifecycle");
         let gate = Arc::new(tokio::sync::Notify::new());
         let script = Script::new(vec![Step::Gated(
             gate.clone(),
@@ -2202,7 +2147,7 @@ mod tests {
             Duration::from_millis(50),
             Duration::from_millis(100),
         );
-        handle.apply_config(test_config(redis_port, "key-test"));
+        handle.apply_config(test_config_with(sessions.clone(), "key-test"));
         assert!(handle.is_configured());
 
         // Health answers while the database is still connecting.
@@ -2296,7 +2241,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_connect_retries_until_the_database_answers() {
-        let redis_port = start_stub_redis().await;
+        let (_sessions_dir, sessions) = super::super::session_store::tests::temp_store("lifecycle");
         let script = Script::new(vec![
             Step::Fail,
             Step::Fail,
@@ -2308,7 +2253,7 @@ mod tests {
             Duration::from_millis(50),
             Duration::from_millis(100),
         );
-        handle.apply_config(test_config(redis_port, "key-test"));
+        handle.apply_config(test_config_with(sessions.clone(), "key-test"));
         until_chat_contains(&handle, "After retries", "key-test").await;
         assert_eq!(script.calls.load(AtomicOrdering::SeqCst), 3);
         handle.stop();
@@ -2316,7 +2261,7 @@ mod tests {
 
     #[tokio::test]
     async fn folder_switch_during_delayed_init_discards_the_late_result() {
-        let redis_port = start_stub_redis().await;
+        let (_sessions_dir, sessions) = super::super::session_store::tests::temp_store("lifecycle");
         let gate_a = Arc::new(tokio::sync::Notify::new());
         let core_a = working_core("A-stale").await;
         let core_b = working_core("B-current").await;
@@ -2347,9 +2292,9 @@ mod tests {
             Duration::from_millis(100),
         );
         // Folder A: init blocked at the gate.
-        handle.apply_config(test_config(redis_port, "key-a"));
+        handle.apply_config(test_config_with(sessions.clone(), "key-a"));
         // Folder B takes over and connects at once.
-        handle.apply_config(test_config(redis_port, "key-b"));
+        handle.apply_config(test_config_with(sessions.clone(), "key-b"));
         until_chat_contains(&handle, "B-current", "key-b").await;
 
         // A's late connection completes now — and must be discarded.
@@ -2369,7 +2314,7 @@ mod tests {
 
     #[tokio::test]
     async fn clear_during_pending_init_leaves_no_old_database() {
-        let redis_port = start_stub_redis().await;
+        let (_sessions_dir, sessions) = super::super::session_store::tests::temp_store("lifecycle");
         let gate = Arc::new(tokio::sync::Notify::new());
         let script = Script::new(vec![Step::Gated(
             gate.clone(),
@@ -2381,7 +2326,7 @@ mod tests {
             Duration::from_millis(50),
             Duration::from_millis(100),
         );
-        handle.apply_config(test_config(redis_port, "key-test"));
+        handle.apply_config(test_config_with(sessions.clone(), "key-test"));
         assert!(handle.is_configured());
         handle.clear();
         assert!(!handle.is_configured());
@@ -2608,7 +2553,7 @@ mod tests {
 
     #[tokio::test]
     async fn superseded_init_is_cancelled_before_its_index_phase() {
-        let redis_port = start_stub_redis().await;
+        let (_sessions_dir, sessions) = super::super::session_store::tests::temp_store("lifecycle");
         let gate_a = Arc::new(tokio::sync::Notify::new());
         let a_index_phase = Arc::new(AtomicUsize::new(0));
         let b_index_phase = Arc::new(AtomicUsize::new(0));
@@ -2652,10 +2597,10 @@ mod tests {
             Duration::from_millis(50),
             Duration::from_millis(100),
         );
-        handle.apply_config(test_config(redis_port, "key-a"));
+        handle.apply_config(test_config_with(sessions.clone(), "key-a"));
         // Folder B replaces A while A's connector is still gated: A's
         // token is cancelled and its task aborted.
-        handle.apply_config(test_config(redis_port, "key-b"));
+        handle.apply_config(test_config_with(sessions.clone(), "key-b"));
         until_chat_contains(&handle, "B-current", "key-b").await;
         assert_eq!(
             b_index_phase.load(AtomicOrdering::SeqCst),

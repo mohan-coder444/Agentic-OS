@@ -24,6 +24,7 @@ use nexus_desktop::attendance::store::{Store, attendance_root};
 use nexus_desktop::attendance::worker::{BoxFut, PinnedWorker};
 use nexus_desktop::core::lifecycle::OwnershipSink;
 use nexus_desktop::core::lifecycle::{CoreHandle, Ownership, PortHolderChecker};
+use nexus_desktop::core::session_store::{PRUNE_INTERVAL, prune_loop};
 use nexus_desktop::gateway::{Gateway, serve_gateway};
 use nexus_desktop::policy::{
     APP_DOCUMENT, APP_ORIGIN, Leases, MAIN, WindowLease, WindowOpen, is_allowed_navigation,
@@ -451,6 +452,10 @@ pub fn run(
             );
             listener_core.set_ownership_sink(Arc::new(GatewayOwnership(listener_ownership)));
             spawn_core_listener(listener_core, Compose::docker());
+            // The app owns the one session store (shared by the core's auth
+            // and the gateway), so it prunes it hourly.
+            let desktop_configs = DesktopConfigs::new();
+            tauri::async_runtime::spawn(prune_loop(desktop_configs.sessions(), PRUNE_INTERVAL));
             app.manage(Shell {
                 leases: leases.clone(),
                 settings: Settings::new(&profile.settings),
@@ -460,7 +465,7 @@ pub fn run(
                 gateway_server: listener_server,
                 gateway_state: listener_state,
                 gateway_stop: listener_stop,
-                desktop_configs: DesktopConfigs::new(),
+                desktop_configs,
                 core,
                 sign_in: sign_in.clone(),
                 attendance_store: Store::new(attendance_root_path),

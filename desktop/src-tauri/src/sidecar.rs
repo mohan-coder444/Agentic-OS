@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
+use tokio_util::sync::CancellationToken;
 
 /// The agent's fixed loopback port.
 pub const AGENT_PORT: u16 = 8003;
@@ -44,8 +45,12 @@ const ROOT_KEYS: [&str; 1] = ["NEXUS_SERVICE_KEY"];
 // Windows needs SystemRoot to load system DLLs (Node's crypto among them).
 // It is a path, never a secret, and the only variable taken from the app.
 const SYSTEM_KEYS: [&str; 1] = ["SystemRoot"];
+// Tells the agent it runs as the app's sidecar (exit on stdin EOF).
+const DESKTOP_FLAG: &str = "NEXUS_AGENT_DESKTOP";
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
 
 /// A sidecar failure, shown to the user by its fixed label only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +60,8 @@ pub enum SidecarError {
     Unhealthy,
     Exited,
     Failed,
+    /// Stop, app exit or a folder change superseded this start.
+    Cancelled,
 }
 
 impl SidecarError {
@@ -65,6 +72,7 @@ impl SidecarError {
             Self::Unhealthy => "Agent did not become healthy",
             Self::Exited => "Agent stopped unexpectedly",
             Self::Failed => "Agent could not be started",
+            Self::Cancelled => "Agent start was cancelled",
         }
     }
 
@@ -75,6 +83,7 @@ impl SidecarError {
             Self::Unhealthy => "agent-unhealthy",
             Self::Exited => "agent-exited",
             Self::Failed => "agent-failed",
+            Self::Cancelled => "agent-cancelled",
         }
     }
 }
@@ -171,10 +180,9 @@ pub fn agent_env(
             env.insert(key.to_string(), value.clone());
         }
     }
-    let upload_dir = local_app_data
-        .join("Nexus AI")
-        .join("Agent")
-        .join("uploads");
+    let agent_dir = local_app_data.join("Nexus AI").join("Agent");
+    let upload_dir = agent_dir.join("uploads");
+    let tmp_dir = agent_dir.join("tmp").to_string_lossy().into_owned();
     let fixed = [
         ("PORT", AGENT_PORT.to_string()),
         ("HOST", "127.0.0.1,::1".to_string()),
@@ -187,6 +195,8 @@ pub fn agent_env(
             "AGENT_UPLOAD_DIR",
             upload_dir.to_string_lossy().into_owned(),
         ),
+        ("TEMP", tmp_dir.clone()),
+        ("TMP", tmp_dir),
     ];
     for (key, value) in fixed {
         env.insert(key.to_string(), value);
@@ -274,7 +284,30 @@ pub async fn start_with(
     if port_in_use(options.port).await {
         return Err(SidecarError::PortInUse);
     }
+    let handle = spawn(paths, env, log).await?;
+    match wait_healthy(&handle, options, &CancellationToken::new()).await {
+        Ok(()) => Ok(handle),
+        Err(error) => {
+            handle.stop(Duration::from_secs(2)).await;
+            Err(error)
+        }
+    }
+}
+
+// Starts the child suspended, places it in a new Job Object, and only then
+// lets it run, so neither Node nor anything it starts ever runs outside the
+// job. The handle owns the job: dropping it ends the whole tree.
+async fn spawn(
+    paths: &SidecarPaths,
+    env: &AgentEnv,
+    log: &Path,
+) -> Result<SidecarHandle, SidecarError> {
     let log = CappedLog::open(log, LOG_CAP).map_err(|_| SidecarError::Failed)?;
+    for key in ["TEMP", "TMP"] {
+        if let Some(dir) = env.get(key) {
+            std::fs::create_dir_all(dir).map_err(|_| SidecarError::Failed)?;
+        }
+    }
     let job = job::Job::new().map_err(|_| SidecarError::Failed)?;
 
     let mut command = Command::new(&paths.node);
@@ -294,8 +327,11 @@ pub async fn start_with(
     for (key, value) in env.iter() {
         command.env(key, value);
     }
+    // Set last so no .env entry can clear it: the agent exits on stdin EOF
+    // only when this is set, which leaves Docker and CLI runs unchanged.
+    command.env(DESKTOP_FLAG, "1");
     #[cfg(windows)]
-    command.creation_flags(CREATE_NO_WINDOW);
+    command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
     let mut child = command.spawn().map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             SidecarError::Missing
@@ -303,9 +339,14 @@ pub async fn start_with(
             SidecarError::Failed
         }
     })?;
-    // Assigned at once, before Node can start a process of its own. If it
-    // fails, the child is killed here: it must never run outside the job.
-    if job.assign(&child).is_err() {
+    // The child has not run a single instruction yet. If it cannot join the
+    // job, or cannot be resumed inside it, it is ended here and never runs.
+    if job
+        .assign(&child)
+        .and_then(|()| job.resume(&child))
+        .is_err()
+    {
+        job.terminate();
         let _ = child.start_kill();
         let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
         return Err(SidecarError::Failed);
@@ -317,26 +358,38 @@ pub async fn start_with(
     if let Some(stderr) = child.stderr.take() {
         tokio::spawn(copy_to_log(stderr, log));
     }
-    let handle = SidecarHandle {
+    Ok(SidecarHandle {
         child: Mutex::new(child),
         job,
-    };
+    })
+}
 
-    // A drop of this future (cancel) drops the handle and so the tree.
+// Waits for the health route until the deadline, the child exits, or
+// `cancel` fires; a cancel ends the wait at once, mid-probe included.
+async fn wait_healthy(
+    handle: &SidecarHandle,
+    options: StartOptions,
+    cancel: &CancellationToken,
+) -> Result<(), SidecarError> {
     let deadline = Instant::now() + options.health_timeout;
-    loop {
-        if handle.exited() {
-            handle.stop(Duration::from_secs(2)).await;
-            return Err(SidecarError::Exited);
+    let probe = async {
+        loop {
+            if handle.exited() {
+                return Err(SidecarError::Exited);
+            }
+            if healthy(options.port).await {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(SidecarError::Unhealthy);
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        if healthy(options.port).await {
-            return Ok(handle);
-        }
-        if Instant::now() >= deadline {
-            handle.stop(Duration::from_secs(2)).await;
-            return Err(SidecarError::Unhealthy);
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(SidecarError::Cancelled),
+        result = probe => result,
     }
 }
 
@@ -350,14 +403,16 @@ impl SidecarHandle {
         !matches!(child.try_wait(), Ok(None))
     }
 
-    /// Stops the sidecar within `bound`: closes its stdin and gives it a
-    /// short grace period, then ends every process in its Job Object. The
-    /// handle is dropped at the end in any case, which closes the job.
+    /// Stops the sidecar within `bound`: closes its stdin and gives it up to
+    /// half the bound (at most 5 s) to drain and exit, then ends every
+    /// process in its Job Object. The handle is dropped at the end in any
+    /// case, which closes the job.
     pub async fn stop(self, bound: Duration) {
         let deadline = Instant::now() + bound;
-        let grace = (bound / 4).min(Duration::from_secs(2));
-        // Closing stdin is the only request to exit: nothing is written to
-        // the agent, and there are no console signals without a console.
+        let grace = (bound / 2).min(Duration::from_secs(5));
+        // Closing stdin is the only request to exit (the agent honours it
+        // under the desktop flag): nothing is written to the agent, and
+        // there are no console signals without a console.
         drop(
             self.child
                 .lock()
@@ -523,12 +578,16 @@ impl CappedLog {
 mod job {
     use std::io;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
         SetInformationJobObject, TerminateJobObject,
     };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
 
     /// An unnamed Job Object with kill-on-close. Only processes the app
     /// assigned are in it, so terminating it never touches anything else.
@@ -581,6 +640,61 @@ mod job {
             }
         }
 
+        /// Resumes the threads of a child created suspended. A new process
+        /// has one thread; its id is found through a ToolHelp snapshot,
+        /// since std does not expose the primary thread handle. The child is
+        /// alive (held suspended by its open handle), so its id is not reused.
+        pub(super) fn resume(&self, child: &tokio::process::Child) -> io::Result<()> {
+            let pid = child
+                .id()
+                .ok_or_else(|| io::Error::other("the child has exited"))?;
+            // SAFETY: a thread snapshot takes no pointers; the result is
+            // checked and closed below.
+            let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+            if snapshot == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: the struct is plain data, so all-zero is valid.
+            let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+            entry.dwSize = size_of::<THREADENTRY32>() as u32;
+            let mut resumed = 0;
+            let mut failed = false;
+            // SAFETY: the snapshot is open and `entry` is a live struct
+            // whose dwSize is set, as Thread32First/Next require.
+            let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+            while more {
+                if entry.th32OwnerProcessID == pid {
+                    // SAFETY: plain call; the result is checked.
+                    let thread =
+                        unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+                    if thread.is_null() {
+                        failed = true;
+                    } else {
+                        // SAFETY: the thread handle is open and closed once.
+                        unsafe {
+                            if ResumeThread(thread) == u32::MAX {
+                                failed = true;
+                            } else {
+                                resumed += 1;
+                            }
+                            CloseHandle(thread);
+                        }
+                    }
+                }
+                // SAFETY: as for Thread32First.
+                more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+            }
+            // SAFETY: the snapshot handle is open and closed only here.
+            unsafe {
+                CloseHandle(snapshot);
+            }
+            if failed || resumed == 0 {
+                Err(io::Error::other("the child could not be resumed"))
+            } else {
+                Ok(())
+            }
+        }
+
         pub(super) fn terminate(&self) {
             // SAFETY: the handle is open; it ends only this job's processes.
             unsafe {
@@ -615,16 +729,92 @@ mod job {
             Ok(())
         }
 
+        pub(super) fn resume(&self, _child: &tokio::process::Child) -> io::Result<()> {
+            Ok(())
+        }
+
         pub(super) fn terminate(&self) {}
     }
 }
 
-/// The app's one sidecar: started with the services, stopped with them and
-/// at exit. A crash is reported and never restarted on its own.
+/// What one start runs: the folder it belongs to, the files, the
+/// environment (redacted in `Debug`), the log and the port.
+#[derive(Debug, Clone)]
+pub struct LaunchSpec {
+    pub folder: PathBuf,
+    pub paths: SidecarPaths,
+    pub env: AgentEnv,
+    pub log: PathBuf,
+    pub options: StartOptions,
+}
+
+/// A start's claim, taken at the start of the command that asked for it.
+/// Stop, app exit and a folder change invalidate every earlier ticket: its
+/// start is cancelled (health wait included) and can never publish.
+#[derive(Debug, Clone)]
+pub struct Ticket {
+    epoch: u64,
+    cancel: CancellationToken,
+}
+
+struct Running {
+    handle: SidecarHandle,
+    folder: PathBuf,
+    paths: SidecarPaths,
+    env: AgentEnv,
+    // The ticket that started or last reused it. A teardown for an older
+    // epoch never touches it.
+    epoch: u64,
+}
+
+/// The app's one sidecar: started with the services, stopped with them, on
+/// a folder change and at exit. A crash is reported and never restarted on
+/// its own.
 #[derive(Default)]
 pub struct Sidecar {
-    running: tokio::sync::Mutex<Option<SidecarHandle>>,
-    last: Mutex<Option<SidecarError>>,
+    // The current epoch and the token every ticket of that epoch shares.
+    tickets: Mutex<(u64, CancellationToken)>,
+    // Serializes starts; never held by a stop.
+    starting: tokio::sync::Mutex<()>,
+    // Locked briefly only, never across an await.
+    running: Mutex<Option<Running>>,
+    // Starts in progress per ticket epoch, so a stop can wait for the
+    // cancelled ones to end their child.
+    in_flight: Mutex<BTreeMap<u64, usize>>,
+    settled: tokio::sync::Notify,
+    last: Mutex<Option<(u64, SidecarError)>>,
+}
+
+fn guard<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+struct Flight<'a> {
+    sidecar: &'a Sidecar,
+    epoch: u64,
+}
+
+impl<'a> Flight<'a> {
+    fn new(sidecar: &'a Sidecar, epoch: u64) -> Self {
+        *guard(&sidecar.in_flight).entry(epoch).or_default() += 1;
+        Self { sidecar, epoch }
+    }
+}
+
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        let mut flights = guard(&self.sidecar.in_flight);
+        if let Some(count) = flights.get_mut(&self.epoch) {
+            *count -= 1;
+            if *count == 0 {
+                flights.remove(&self.epoch);
+            }
+        }
+        drop(flights);
+        self.sidecar.settled.notify_waiters();
+    }
 }
 
 impl Sidecar {
@@ -632,71 +822,254 @@ impl Sidecar {
         Self::default()
     }
 
-    /// Starts the sidecar for `folder` unless one is already running.
+    /// Takes a ticket for a start. Call it when the command begins, before
+    /// anything it awaits, so a Stop issued meanwhile supersedes it.
+    pub fn ticket(&self) -> Ticket {
+        let tickets = guard(&self.tickets);
+        Ticket {
+            epoch: tickets.0,
+            cancel: tickets.1.clone(),
+        }
+    }
+
+    /// Supersedes every ticket taken so far and cancels their starts.
+    /// Returns the new epoch; tickets taken from now on carry it.
+    pub fn invalidate(&self) -> u64 {
+        let mut tickets = guard(&self.tickets);
+        tickets.0 += 1;
+        tickets.1.cancel();
+        tickets.1 = CancellationToken::new();
+        tickets.0
+    }
+
+    /// Starts the sidecar for `folder` from the bundled files and the
+    /// folder's .env files, unless the same one is already running.
     pub async fn start(
         &self,
+        ticket: &Ticket,
         exe_dir: &Path,
         folder: &Path,
         local_app_data: &Path,
     ) -> Result<(), SidecarError> {
-        let mut running = self.running.lock().await;
-        if let Some(handle) = running.as_ref()
-            && !handle.exited()
-        {
-            return Ok(());
-        }
-        if let Some(old) = running.take() {
-            old.stop(Duration::from_secs(2)).await;
-        }
-        let result = async {
-            let paths = locate(exe_dir)?;
-            let env = agent_env_for_folder(folder, local_app_data)?;
-            start(&paths, &env, &log_path(local_app_data)).await
-        }
-        .await;
-        let outcome = match result {
-            Ok(handle) => {
-                *running = Some(handle);
-                Ok(())
+        let spec = locate(exe_dir).and_then(|paths| {
+            Ok(LaunchSpec {
+                folder: folder.to_path_buf(),
+                paths,
+                env: agent_env_for_folder(folder, local_app_data)?,
+                log: log_path(local_app_data),
+                options: StartOptions::default(),
+            })
+        });
+        match spec {
+            Ok(spec) => self.launch(ticket, spec).await,
+            Err(error) => {
+                self.record(ticket, Some(error));
+                Err(error)
             }
-            Err(error) => Err(error),
-        };
-        *self
-            .last
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = outcome.err();
-        outcome
+        }
     }
 
-    /// Stops the sidecar, if any, within `bound`.
-    pub async fn stop(&self, bound: Duration) {
-        let deadline = Instant::now() + bound;
-        let Ok(mut running) = tokio::time::timeout(bound, self.running.lock()).await else {
-            return;
-        };
-        if let Some(handle) = running.take() {
-            handle
-                .stop(deadline.saturating_duration_since(Instant::now()))
-                .await;
+    /// Runs `spec` for `ticket`. A running sidecar is reused only when its
+    /// folder, files and environment are the same; otherwise it is stopped
+    /// first. Returns `Cancelled` once the ticket is superseded.
+    pub async fn launch(&self, ticket: &Ticket, spec: LaunchSpec) -> Result<(), SidecarError> {
+        let _flight = Flight::new(self, ticket.epoch);
+        let result = self.launch_serialized(ticket, spec).await;
+        if result != Err(SidecarError::Cancelled) {
+            self.record(ticket, result.err());
         }
-        *self
-            .last
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        result
+    }
+
+    async fn launch_serialized(
+        &self,
+        ticket: &Ticket,
+        spec: LaunchSpec,
+    ) -> Result<(), SidecarError> {
+        let _serial = tokio::select! {
+            biased;
+            () = ticket.cancel.cancelled() => return Err(SidecarError::Cancelled),
+            serial = self.starting.lock() => serial,
+        };
+        let old = {
+            let tickets = guard(&self.tickets);
+            if tickets.0 != ticket.epoch {
+                return Err(SidecarError::Cancelled);
+            }
+            let mut running = guard(&self.running);
+            if let Some(current) = running.as_mut()
+                && !current.handle.exited()
+                && current.folder == spec.folder
+                && current.paths == spec.paths
+                && current.env == spec.env
+            {
+                current.epoch = ticket.epoch;
+                return Ok(());
+            }
+            running.take()
+        };
+        if let Some(old) = old {
+            old.handle.stop(Duration::from_secs(2)).await;
+        }
+        if port_in_use(spec.options.port).await {
+            return Err(SidecarError::PortInUse);
+        }
+        if ticket.cancel.is_cancelled() {
+            return Err(SidecarError::Cancelled);
+        }
+        let handle = spawn(&spec.paths, &spec.env, &spec.log).await?;
+        if let Err(error) = wait_healthy(&handle, spec.options, &ticket.cancel).await {
+            handle.stop(Duration::from_secs(2)).await;
+            return Err(error);
+        }
+        let running = Running {
+            handle,
+            folder: spec.folder,
+            paths: spec.paths,
+            env: spec.env,
+            epoch: ticket.epoch,
+        };
+        match self.publish(ticket, running) {
+            Ok(()) => Ok(()),
+            Err(refused) => {
+                let (refused, error) = *refused;
+                refused.handle.stop(Duration::from_secs(2)).await;
+                Err(error)
+            }
+        }
+    }
+
+    // Publishes a healthy sidecar only while its ticket is current and the
+    // child is still alive. The check and the store happen under the
+    // ticket lock, so a Stop either sees the published sidecar or refuses
+    // this one.
+    fn publish(
+        &self,
+        ticket: &Ticket,
+        running: Running,
+    ) -> Result<(), Box<(Running, SidecarError)>> {
+        let tickets = guard(&self.tickets);
+        if tickets.0 != ticket.epoch {
+            return Err(Box::new((running, SidecarError::Cancelled)));
+        }
+        if running.handle.exited() {
+            return Err(Box::new((running, SidecarError::Exited)));
+        }
+        *guard(&self.running) = Some(running);
+        Ok(())
+    }
+
+    fn record(&self, ticket: &Ticket, error: Option<SidecarError>) {
+        let tickets = guard(&self.tickets);
+        if tickets.0 == ticket.epoch {
+            *guard(&self.last) = error.map(|error| (ticket.epoch, error));
+        }
+    }
+
+    /// Stops the sidecar, if any, within `bound`: supersedes every pending
+    /// start, waits for them to end their child, and stops the running one.
+    pub async fn stop(&self, bound: Duration) {
+        let epoch = self.invalidate();
+        self.stop_before(epoch, bound).await;
+    }
+
+    /// The teardown half of [`stop`](Self::stop) for an epoch returned by
+    /// [`invalidate`](Self::invalidate): only a sidecar started (or reused)
+    /// by an older ticket is stopped, so a later start is never touched.
+    pub async fn stop_before(&self, epoch: u64, bound: Duration) {
+        let deadline = Instant::now() + bound;
+        let stale = {
+            let mut running = guard(&self.running);
+            if running
+                .as_ref()
+                .is_some_and(|current| current.epoch < epoch)
+            {
+                running.take()
+            } else {
+                None
+            }
+        };
+        let stop_stale = async {
+            if let Some(stale) = stale {
+                stale
+                    .handle
+                    .stop(deadline.saturating_duration_since(Instant::now()))
+                    .await;
+            }
+        };
+        tokio::join!(stop_stale, self.wait_settled(epoch, deadline));
+        let mut last = guard(&self.last);
+        if last.is_some_and(|(at, _)| at < epoch) {
+            *last = None;
+        }
+    }
+
+    async fn wait_settled(&self, epoch: u64, deadline: Instant) {
+        loop {
+            let notified = self.settled.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !guard(&self.in_flight).range(..epoch).any(|(_, n)| *n > 0) {
+                return;
+            }
+            let until = tokio::time::Instant::from_std(deadline);
+            if tokio::time::timeout_at(until, notified).await.is_err() {
+                return;
+            }
+        }
     }
 
     /// The failure to show, if any: a crash of the running sidecar or the
-    /// last start's error.
+    /// last current start's error.
     pub fn failure(&self) -> Option<SidecarError> {
-        if let Ok(running) = self.running.try_lock()
-            && let Some(handle) = running.as_ref()
-            && handle.exited()
+        if guard(&self.running)
+            .as_ref()
+            .is_some_and(|current| current.handle.exited())
         {
             return Some(SidecarError::Exited);
         }
-        *self
-            .last
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        guard(&self.last).map(|(_, error)| error)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    // A child that exits between the health answer and the publish is
+    // refused with Exited, and nothing is published.
+    #[tokio::test]
+    async fn publish_rechecks_that_the_child_is_still_running() {
+        let mut child = Command::new("cmd")
+            .args(["/c", "exit", "0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let _ = child.wait().await;
+        let handle = SidecarHandle {
+            child: Mutex::new(child),
+            job: job::Job::new().unwrap(),
+        };
+        assert!(handle.exited());
+        let sidecar = Sidecar::new();
+        let ticket = sidecar.ticket();
+        let running = Running {
+            handle,
+            folder: PathBuf::from("folder"),
+            paths: SidecarPaths {
+                node: PathBuf::from("node.exe"),
+                agent_dir: PathBuf::from("agent"),
+            },
+            env: AgentEnv::default(),
+            epoch: ticket.epoch,
+        };
+        let Err(refused) = sidecar.publish(&ticket, running) else {
+            panic!("an exited child was published");
+        };
+        let (_, error) = *refused;
+        assert_eq!(error, SidecarError::Exited);
+        assert!(guard(&sidecar.running).is_none());
     }
 }

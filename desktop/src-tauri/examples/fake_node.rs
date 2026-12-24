@@ -9,6 +9,10 @@
 // grandchild       start a copy in `beacon` mode, then serve
 // beacon           only listen on FAKE_NODE_BEACON_PORT
 //
+// FAKE_NODE_GRACEFUL=<file> makes any mode exit 0 on stdin EOF after writing
+// "drained" to the file; without it stdin is ignored (the forced case).
+// FAKE_NODE_STARTS=<file> gets one line per process start.
+//
 // FAKE_NODE_BEACON_PORT, when set, is also listened on by the serving modes
 // so a test can tell whether this process is still alive. FAKE_NODE_RECORD
 // names a file that receives the presence (never the value) of a few
@@ -19,9 +23,33 @@ use std::net::{Ipv4Addr, TcpListener};
 use std::time::Duration;
 
 fn main() {
+    // First, before anything else runs: is this process already in a job?
+    let in_job = in_job();
     let mode = std::env::var("FAKE_NODE_MODE").unwrap_or_else(|_| "serve".into());
+    if let Ok(starts) = std::env::var("FAKE_NODE_STARTS") {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(starts)
+            .expect("starts");
+        writeln!(file, "start").expect("starts");
+    }
+    if let Ok(marker) = std::env::var("FAKE_NODE_GRACEFUL") {
+        // Like the agent under NEXUS_AGENT_DESKTOP: exit once stdin ends.
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            std::fs::write(marker, "drained").expect("marker");
+            std::process::exit(0);
+        });
+    }
     if let Ok(record) = std::env::var("FAKE_NODE_RECORD") {
-        let mut lines = Vec::new();
+        let mut lines = vec![
+            format!("IN_JOB={}", if in_job { "yes" } else { "no" }),
+            format!(
+                "NEXUS_AGENT_DESKTOP={}",
+                std::env::var("NEXUS_AGENT_DESKTOP").unwrap_or_else(|_| "absent".into())
+            ),
+        ];
         for key in [
             "PATH",
             "USERPROFILE",
@@ -102,6 +130,22 @@ fn main() {
         let _ = stream
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
     }
+}
+
+#[cfg(windows)]
+fn in_job() -> bool {
+    use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut result = 0;
+    // SAFETY: the pseudo handle needs no closing; a null job asks about any
+    // job, and `result` is a live BOOL.
+    let ok = unsafe { IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut result) };
+    ok != 0 && result != 0
+}
+
+#[cfg(not(windows))]
+fn in_job() -> bool {
+    false
 }
 
 fn beacon() {

@@ -824,6 +824,20 @@ impl CoreHandle {
         }));
     }
 
+    /// Marks the vector service failed when it cannot start at all (no
+    /// LOCALAPPDATA, or the store would not open), so the gate reports it
+    /// instead of waiting on Starting forever. A running service is kept.
+    pub fn fail_vectors(&self) {
+        let worker = self
+            .inner
+            .vectors_worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if worker.is_none() {
+            self.set_vectors_state(CoreState::Failed);
+        }
+    }
+
     pub fn vectors_state(&self) -> CoreState {
         *self
             .inner

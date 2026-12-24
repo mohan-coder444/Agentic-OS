@@ -8,7 +8,7 @@ import http from "node:http";
 import { fileURLToPath } from "node:url";
 import { addMessage, getMemory } from "./config/memory.js";
 import { checkAgentLimit } from "./config/agentLimits.js";
-import { getAgentHosts, listenOnHosts } from "./config/host-listen.js";
+import { closeOnInputEnd, getAgentHosts, listenOnHosts } from "./config/host-listen.js";
 
 const servicePath = fileURLToPath(new URL("./index.js", import.meta.url));
 const bindFixturePath = fileURLToPath(new URL("./fixtures/listen-agent.fixture.js", import.meta.url));
@@ -206,4 +206,76 @@ test("memory_and_limits_work_without_redis_url", async () => {
   } finally {
     console.warn = originalWarn;
   }
+});
+
+function startDesktopAgent(t, port, desktop) {
+  const child = spawn(process.execPath, [servicePath], {
+    env: childEnv({
+      PORT: String(port),
+      HOST: "",
+      NEXUS_SERVICE_KEY: "test-service-key",
+      REDIS_URL: "",
+      ...(desktop ? { NEXUS_AGENT_DESKTOP: "1" } : {}),
+    }),
+    stdio: ["pipe", "ignore", "ignore"],
+  });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      const closed = once(child, "close");
+      child.kill();
+      await closed;
+    }
+  });
+  return child;
+}
+
+test("the desktop sidecar exits 0 and closes its port when stdin ends", async (t) => {
+  const port = await freePort();
+  const child = startDesktopAgent(t, port, true);
+  await waitForConnect(child, port, "127.0.0.1");
+  const closed = once(child, "close");
+  child.stdin.end();
+  const [code] = await closed;
+  assert.equal(code, 0);
+  await assert.rejects(new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host: "127.0.0.1", port });
+    socket.once("connect", () => { socket.destroy(); resolve(); });
+    socket.once("error", reject);
+  }));
+});
+
+test("without the desktop flag the agent ignores the end of stdin", async (t) => {
+  const port = await freePort();
+  const child = startDesktopAgent(t, port, false);
+  await waitForConnect(child, port, "127.0.0.1");
+  child.stdin.end();
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  assert.equal(child.exitCode, null);
+  await waitForConnect(child, port, "127.0.0.1", 2000);
+});
+
+test("closeOnInputEnd waits for an open request before exiting", async () => {
+  const { PassThrough } = await import("node:stream");
+  let release;
+  const server = http.createServer((req, res) => { release = () => res.end("done"); });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const response = new Promise((resolve, reject) => {
+    http.get({ host: "127.0.0.1", port, agent: false }, (res) => {
+      let body = "";
+      res.on("data", (chunk) => { body += chunk; });
+      res.on("end", () => resolve(body));
+    }).once("error", reject);
+  });
+  while (!release) await new Promise((resolve) => setTimeout(resolve, 10));
+  const input = new PassThrough();
+  const exits = [];
+  closeOnInputEnd([server], { input, exit: (code) => exits.push(code), graceMs: 5000 });
+  input.end();
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual(exits, [], "the open request holds the exit");
+  release();
+  assert.equal(await response, "done");
+  while (!exits.length) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(exits, [0]);
 });

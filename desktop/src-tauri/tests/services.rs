@@ -2453,3 +2453,55 @@ async fn overlapping_start_fails_cleanly_without_a_second_rm() {
         second_env_before
     );
 }
+
+#[test]
+fn the_sidecar_label_replaces_the_agent_sentence_and_keeps_a_cookbook_warning() {
+    use nexus_desktop::services::{AGENT_NOT_RUNNING, Status, with_agent_details};
+    let plain = Status {
+        reachable: false,
+        detail: AGENT_NOT_RUNNING.to_string(),
+    };
+    assert_eq!(
+        with_agent_details(plain, Some("Agent port 8003 is in use"), None).detail,
+        "Agent port 8003 is in use."
+    );
+    let warned = Status {
+        reachable: false,
+        detail: format!("{AGENT_NOT_RUNNING} Cookbook forwarding is disabled: busy."),
+    };
+    assert_eq!(
+        with_agent_details(warned, Some("Agent stopped unexpectedly"), None).detail,
+        "Agent stopped unexpectedly. Cookbook forwarding is disabled: busy."
+    );
+    let other = Status {
+        reachable: false,
+        detail: "The auth service could not start.".to_string(),
+    };
+    assert_eq!(
+        with_agent_details(other, Some("Agent stopped unexpectedly"), None).detail,
+        "The auth service could not start."
+    );
+}
+
+#[tokio::test]
+async fn a_vector_service_that_cannot_start_fails_the_gate_instead_of_starting_forever() {
+    use nexus_desktop::services::{Status, with_agent_details};
+    let core = CoreHandle::new();
+    assert_eq!(core.vectors_state(), CoreState::Starting);
+    core.fail_vectors();
+    assert_eq!(core.vectors_state(), CoreState::Failed);
+    let open = Status {
+        reachable: true,
+        detail: "Gateway is running.".to_string(),
+    };
+    let gated = with_agent_details(
+        open,
+        None,
+        core.vectors_state().unavailable_detail(
+            "vector",
+            nexus_desktop::core::standalone::DEFAULT_VECTORS_PORT,
+        ),
+    );
+    assert!(!gated.reachable);
+    assert_eq!(gated.detail, "The vector service could not start.");
+}

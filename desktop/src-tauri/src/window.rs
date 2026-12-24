@@ -36,9 +36,9 @@ use nexus_desktop::policy::{
 use nexus_desktop::server::Server;
 use nexus_desktop::services::{
     AUTH_PORT, CHAT_PORT, COOKBOOK_PORT, COOKBOOK_TLS_PORT, Compose, DesktopConfigs, GATEWAY_PORT,
-    GatewayState, Health, Outcome, Settings, start_services, stop_services,
+    GatewayState, Health, Outcome, Settings, start_services, stop_services, with_agent_details,
 };
-use nexus_desktop::sidecar::{STOP_BOUND, Sidecar, SidecarError};
+use nexus_desktop::sidecar::{STOP_BOUND, Sidecar, SidecarError, Ticket};
 use nexus_desktop::signin::SignIn;
 
 const DENIED: &str = "The desktop bridge is not available in this window.";
@@ -63,8 +63,6 @@ pub struct Shell {
     sidecar: Arc<Sidecar>,
 }
 
-const AGENT_NOT_RUNNING: &str = "The agent service is not running.";
-
 // The app's own folder, where the bundled sidecar lives.
 fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe()
@@ -78,11 +76,18 @@ fn local_app_data() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-async fn start_sidecar(shell: &Shell, folder: &std::path::Path) -> Result<(), SidecarError> {
+async fn start_sidecar(
+    shell: &Shell,
+    ticket: &Ticket,
+    folder: &std::path::Path,
+) -> Result<(), SidecarError> {
     let (Some(exe_dir), Some(local_app_data)) = (exe_dir(), local_app_data()) else {
         return Err(SidecarError::Missing);
     };
-    shell.sidecar.start(&exe_dir, folder, &local_app_data).await
+    shell
+        .sidecar
+        .start(ticket, &exe_dir, folder, &local_app_data)
+        .await
 }
 
 /// The bind loop's forwarding-ownership sink: the lifecycle computes
@@ -159,28 +164,17 @@ async fn nexus_status(
             .status_with_states(state, auth, chat, cookbook, config_detail)
             .await;
         if shell.desktop_configs.generation() == generation {
-            let mut reachable = health.reachable;
-            let mut detail = health.detail;
-            // The sidecar's fixed label explains why 8003 is not answering.
-            if !reachable
-                && detail == AGENT_NOT_RUNNING
-                && let Some(error) = shell.sidecar.failure()
-            {
-                detail = error.label().to_string();
-            }
-            // The agent's memory needs the core's vector service on 8007.
-            if reachable
-                && let Some(vectors) = shell.core.vectors_state().unavailable_detail(
-                    "vector",
-                    nexus_desktop::core::standalone::DEFAULT_VECTORS_PORT,
-                )
-            {
-                reachable = false;
-                detail = vectors;
-            }
+            let health = with_agent_details(
+                health,
+                shell.sidecar.failure().map(SidecarError::label),
+                shell
+                    .core
+                    .vectors_state()
+                    .unavailable_detail("vector", DEFAULT_VECTORS_PORT),
+            );
             return Ok(json!({
-                "reachable": reachable,
-                "detail": detail,
+                "reachable": health.reachable,
+                "detail": health.detail,
                 "projectFolder": folder.map(|f| f.to_string_lossy().into_owned()),
             }));
         }
@@ -211,6 +205,9 @@ async fn nexus_start_services(
     lease: String,
 ) -> Result<Outcome, String> {
     check(&webview, &shell, &lease)?;
+    // The sidecar ticket is taken first: a Stop, folder pick or exit from
+    // here on supersedes this attempt's agent start, even mid-health-wait.
+    let ticket = shell.sidecar.ticket();
     // Pin this attempt to a consistent (folder, generation) snapshot:
     // a folder picked while Compose runs supersedes it, and the
     // coordinator then refuses the late publish (both configs stay
@@ -231,7 +228,7 @@ async fn nexus_start_services(
     // are up and only for the folder this attempt selected.
     let outcome = match folder.as_deref() {
         Some(folder) if outcome.ok && shell.desktop_configs.generation() == generation => {
-            match start_sidecar(&shell, folder).await {
+            match start_sidecar(&shell, &ticket, folder).await {
                 Ok(()) => outcome,
                 Err(error) => Outcome::failed(error.code(), error.label()),
             }
@@ -291,6 +288,12 @@ async fn nexus_pick_project_folder(
             shell.settings.set_project_folder(&folder)
         })
         .map_err(|error| error.to_string())?;
+    // The old folder's agent (running or still starting) goes with it. The
+    // epoch is taken right after the commit, so the teardown ends only what
+    // started before; a Start for the new folder is never touched.
+    let epoch = shell.sidecar.invalidate();
+    shell.sidecar.stop_before(epoch, STOP_BOUND).await;
+    shell.health.invalidate();
     let mut outcome = Outcome::succeeded("project-folder-selected", "Project folder selected.");
     outcome.project_folder = Some(folder.to_string_lossy().into_owned());
     Ok(outcome)
@@ -514,18 +517,22 @@ pub fn run(
             tauri::async_runtime::spawn(prune_loop(desktop_configs.sessions(), PRUNE_INTERVAL));
             // The vector service starts once, inside the runtime, on the
             // store under %LOCALAPPDATA%\Nexus AI\Vectors. Without
-            // LOCALAPPDATA (or if the store cannot open) it stays off and
-            // status reports it; there is no fallback folder.
+            // LOCALAPPDATA (or if the store cannot open) it is marked failed
+            // and status reports it; there is no fallback folder.
             let vectors_core = core.clone();
             tauri::async_runtime::spawn(async move {
                 let Some(dir) = default_vectors_dir(std::env::var_os("LOCALAPPDATA").as_deref())
                 else {
+                    vectors_core.fail_vectors();
                     return;
                 };
                 let opened =
                     tokio::task::spawn_blocking(move || VectorStore::open(&dir, COLLECTION)).await;
-                if let Ok(Ok(store)) = opened {
-                    vectors_core.start_vectors(DEFAULT_VECTORS_PORT, Arc::new(store));
+                match opened {
+                    Ok(Ok(store)) => {
+                        vectors_core.start_vectors(DEFAULT_VECTORS_PORT, Arc::new(store));
+                    }
+                    _ => vectors_core.fail_vectors(),
                 }
             });
             app.manage(Shell {
@@ -563,6 +570,7 @@ pub fn run(
             // spawning `docker ps` (and hold the runtime) past exit.
             if let Some(shell) = app.try_state::<Shell>() {
                 shell.gateway_stop.store(true, Ordering::SeqCst);
+                shell.sidecar.invalidate();
                 shell.core.stop();
             }
             if let Some(server) = server.take() {

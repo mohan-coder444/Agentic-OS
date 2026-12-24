@@ -249,7 +249,11 @@ impl Health {
             },
             Some(name) => Status {
                 reachable: false,
-                detail: format!("The {name} service is not running."),
+                detail: if name == "agent" {
+                    AGENT_NOT_RUNNING.to_string()
+                } else {
+                    format!("The {name} service is not running.")
+                },
             },
         };
         *self.lock() = Some((Instant::now(), status.clone()));
@@ -334,6 +338,33 @@ impl Health {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
+
+/// The gate's answer when 8003 does not answer.
+pub const AGENT_NOT_RUNNING: &str = "The agent service is not running.";
+
+/// Adds what only the app knows to a gate answer: the sidecar's fixed
+/// label replaces the generic agent sentence (a Cookbook warning after it
+/// is kept), and an unavailable vector service closes an otherwise open
+/// gate, since the agent's memory needs it.
+pub fn with_agent_details(
+    mut status: Status,
+    sidecar_label: Option<&str>,
+    vectors_detail: Option<String>,
+) -> Status {
+    if !status.reachable
+        && let Some(label) = sidecar_label
+        && let Some(rest) = status.detail.strip_prefix(AGENT_NOT_RUNNING)
+    {
+        status.detail = format!("{label}.{rest}");
+    }
+    if status.reachable
+        && let Some(detail) = vectors_detail
+    {
+        status.reachable = false;
+        status.detail = detail;
+    }
+    status
 }
 
 fn append_cookbook_warning(mut detail: String, warning: Option<&str>) -> String {

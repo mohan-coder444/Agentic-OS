@@ -9,10 +9,12 @@
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nexus_desktop::sidecar::{
-    AgentEnv, SidecarError, SidecarPaths, StartOptions, agent_env, locate_in, start_with,
+    AgentEnv, LaunchSpec, Sidecar, SidecarError, SidecarPaths, StartOptions, agent_env, locate_in,
+    start_with,
 };
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -179,6 +181,19 @@ fn env_drops_redis_and_chroma_and_sets_loopback_urls() {
     assert_eq!(
         env.get("AGENT_UPLOAD_DIR").map(PathBuf::from),
         Some(lad.join("Nexus AI").join("Agent").join("uploads"))
+    );
+    // Node's temp folder is the app's own, never the user's TEMP.
+    for key in ["TEMP", "TMP"] {
+        assert_eq!(
+            env.get(key).map(PathBuf::from),
+            Some(lad.join("Nexus AI").join("Agent").join("tmp")),
+            "{key}"
+        );
+    }
+    assert_eq!(
+        env.get("NEXUS_AGENT_DESKTOP"),
+        None,
+        "the desktop flag is set by the spawn, not read from files"
     );
 }
 
@@ -378,6 +393,10 @@ async fn child_gets_only_the_given_environment() {
         "USERPROFILE=absent",
         "PORT=present",
         "OPENAI_API_KEY=present",
+        "NEXUS_AGENT_DESKTOP=1",
+        // Checked as the child's first action: it was created suspended
+        // and resumed only after joining the Job Object.
+        "IN_JOB=yes",
     ] {
         assert!(text.lines().any(|l| l == line), "{line}: {text}");
     }
@@ -412,4 +431,272 @@ async fn log_is_capped_with_one_rotation() {
     assert!(rotated <= cap && rotated > 0, "{rotated}");
     let files: Vec<_> = std::fs::read_dir(dir.join("Agent")).unwrap().collect();
     assert_eq!(files.len(), 2, "one rotation only");
+}
+
+fn spec(name: &str, folder: &Path, port: u16, pairs: &[(&str, String)]) -> LaunchSpec {
+    LaunchSpec {
+        folder: folder.to_path_buf(),
+        paths: fake_paths(name),
+        env: env(port, pairs),
+        log: temp_dir(&format!("{name}-log")).join("agent.log"),
+        options: options(port, Duration::from_secs(30)),
+    }
+}
+
+// Async so a spawned start keeps running on the test's runtime.
+async fn wait_for(port: u16, within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    while Instant::now() < deadline {
+        if answers(port) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+fn starts(file: &Path) -> usize {
+    std::fs::read_to_string(file)
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+#[tokio::test]
+async fn stop_during_start_cancels_the_health_wait_and_ends_the_child() {
+    let port = free_port();
+    let beacon = free_port();
+    let folder = temp_dir("stop-during-start-folder");
+    let sidecar = Arc::new(Sidecar::new());
+    let ticket = sidecar.ticket();
+    let launch = spec(
+        "stop-during-start",
+        &folder,
+        port,
+        &[
+            ("FAKE_NODE_MODE", "never-healthy".to_string()),
+            ("FAKE_NODE_BEACON_PORT", beacon.to_string()),
+        ],
+    );
+    let task = tokio::spawn({
+        let sidecar = sidecar.clone();
+        async move { sidecar.launch(&ticket, launch).await }
+    });
+    assert!(
+        wait_for(beacon, Duration::from_secs(10)).await,
+        "child started"
+    );
+
+    let started = Instant::now();
+    sidecar.stop(Duration::from_secs(5)).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    let result = tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("the start ends with the stop")
+        .unwrap();
+    assert_eq!(result, Err(SidecarError::Cancelled));
+    assert!(
+        wait_until_closed(beacon, Duration::from_secs(3)),
+        "child ended"
+    );
+    assert_eq!(sidecar.failure(), None, "a cancel is not a failure");
+
+    // A later Start takes a fresh ticket and works.
+    let again = spec("stop-during-start-again", &folder, port, &[]);
+    assert_eq!(sidecar.launch(&sidecar.ticket(), again).await, Ok(()));
+    assert!(answers(port));
+    sidecar.stop(Duration::from_secs(3)).await;
+    assert!(wait_until_closed(port, Duration::from_secs(3)));
+}
+
+#[tokio::test]
+async fn a_ticket_taken_before_stop_never_starts_a_child() {
+    let port = free_port();
+    let dir = temp_dir("stale-ticket");
+    let record = dir.join("starts.txt");
+    let sidecar = Sidecar::new();
+    // The command took its ticket, then Stop (or exit, or a folder
+    // switch) ran before the start reached the sidecar.
+    let ticket = sidecar.ticket();
+    sidecar.invalidate();
+    let launch = spec(
+        "stale-ticket",
+        &dir,
+        port,
+        &[("FAKE_NODE_STARTS", record.display().to_string())],
+    );
+    assert_eq!(
+        sidecar.launch(&ticket, launch).await,
+        Err(SidecarError::Cancelled)
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(starts(&record), 0);
+    assert!(!answers(port));
+    assert_eq!(sidecar.failure(), None);
+}
+
+#[tokio::test]
+async fn running_agent_is_reused_only_for_the_same_folder_and_environment() {
+    let port = free_port();
+    let dir = temp_dir("reuse");
+    let record = dir.join("starts.txt");
+    let first = dir.join("first");
+    let second = dir.join("second");
+    let pairs = [("FAKE_NODE_STARTS", record.display().to_string())];
+    let sidecar = Sidecar::new();
+
+    let launch = spec("reuse", &first, port, &pairs);
+    assert_eq!(
+        sidecar.launch(&sidecar.ticket(), launch.clone()).await,
+        Ok(())
+    );
+    assert_eq!(
+        sidecar.launch(&sidecar.ticket(), launch.clone()).await,
+        Ok(())
+    );
+    assert_eq!(starts(&record), 1, "same folder and env: reused");
+
+    let mut changed = launch.clone();
+    changed.env = env(
+        port,
+        &[
+            ("FAKE_NODE_STARTS", record.display().to_string()),
+            ("OPENAI_API_KEY", "sk-rotated".to_string()),
+        ],
+    );
+    assert_eq!(sidecar.launch(&sidecar.ticket(), changed).await, Ok(()));
+    assert_eq!(starts(&record), 2, "changed env: restarted");
+
+    let mut moved = launch;
+    moved.folder = second;
+    assert_eq!(sidecar.launch(&sidecar.ticket(), moved).await, Ok(()));
+    assert_eq!(starts(&record), 3, "other folder: restarted");
+    sidecar.stop(Duration::from_secs(3)).await;
+    assert!(wait_until_closed(port, Duration::from_secs(3)));
+}
+
+#[tokio::test]
+async fn crash_after_start_is_reported_and_a_new_start_replaces_it() {
+    let port = free_port();
+    let dir = temp_dir("sidecar-crash");
+    let sidecar = Sidecar::new();
+    let crashing = spec(
+        "sidecar-crash",
+        &dir,
+        port,
+        &[("FAKE_NODE_MODE", "exit-after-ms=600".to_string())],
+    );
+    assert_eq!(
+        sidecar.launch(&sidecar.ticket(), crashing.clone()).await,
+        Ok(())
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while sidecar.failure().is_none() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(sidecar.failure(), Some(SidecarError::Exited));
+    let mut healthy = crashing;
+    healthy.env = env(port, &[]);
+    assert_eq!(sidecar.launch(&sidecar.ticket(), healthy).await, Ok(()));
+    assert_eq!(sidecar.failure(), None);
+    sidecar.stop(Duration::from_secs(3)).await;
+}
+
+#[tokio::test]
+async fn stop_asks_the_agent_to_exit_on_input_end_before_forcing() {
+    let port = free_port();
+    let dir = temp_dir("graceful");
+    let marker = dir.join("graceful.txt");
+    let handle = start_with(
+        &fake_paths("graceful"),
+        &env(
+            port,
+            &[("FAKE_NODE_GRACEFUL", marker.display().to_string())],
+        ),
+        &dir.join("agent.log"),
+        options(port, Duration::from_secs(20)),
+    )
+    .await
+    .expect("healthy");
+    let started = Instant::now();
+    handle.stop(Duration::from_secs(10)).await;
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap(),
+        "drained",
+        "the agent exited on its own"
+    );
+}
+// A folder change while A is still starting: A is cancelled and ended, B
+// starts with its own environment, and the teardown issued for the change
+// (which runs after B has started) leaves B running.
+#[tokio::test]
+async fn folder_change_during_start_ends_a_and_its_teardown_spares_b() {
+    let port_a = free_port();
+    let port_b = free_port();
+    let beacon_a = free_port();
+    let dir = temp_dir("folder-change");
+    let record = dir.join("b-record.txt");
+    let sidecar = Arc::new(Sidecar::new());
+
+    let ticket_a = sidecar.ticket();
+    let a = spec(
+        "folder-change-a",
+        &dir.join("A"),
+        port_a,
+        &[
+            ("FAKE_NODE_MODE", "never-healthy".to_string()),
+            ("FAKE_NODE_BEACON_PORT", beacon_a.to_string()),
+            ("NEXUS_SERVICE_KEY", "key-of-a".to_string()),
+        ],
+    );
+    let task_a = tokio::spawn({
+        let sidecar = sidecar.clone();
+        async move { sidecar.launch(&ticket_a, a).await }
+    });
+    assert!(
+        wait_for(beacon_a, Duration::from_secs(10)).await,
+        "A started"
+    );
+
+    // The pick commits B, then invalidates; Start(B) takes its ticket after.
+    let changed = sidecar.invalidate();
+    let b = spec(
+        "folder-change-b",
+        &dir.join("B"),
+        port_b,
+        &[
+            ("FAKE_NODE_RECORD", record.display().to_string()),
+            ("NEXUS_SERVICE_KEY", "key-of-b".to_string()),
+        ],
+    );
+    assert_eq!(sidecar.launch(&sidecar.ticket(), b).await, Ok(()));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), task_a)
+            .await
+            .expect("A ends")
+            .unwrap(),
+        Err(SidecarError::Cancelled),
+        "A never reports a stale success"
+    );
+    assert!(
+        wait_until_closed(beacon_a, Duration::from_secs(3)),
+        "A ended"
+    );
+
+    // The change's teardown arrives late: it must not touch B.
+    sidecar.stop_before(changed, Duration::from_secs(3)).await;
+    assert!(answers(port_b), "B survives the stale teardown");
+    assert_eq!(sidecar.failure(), None);
+
+    sidecar.stop(Duration::from_secs(3)).await;
+    assert!(wait_until_closed(port_b, Duration::from_secs(3)));
 }

@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile, readFile, rm, mkdir, truncate } from 'node:fs/promises';
+import { mkdtemp, writeFile, readFile, rm, mkdir, truncate, readdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const script = path.join(here, 'export-legacy-cookbook.ps1');
@@ -86,12 +87,12 @@ async function makeFake(t, inspectObj) {
     outDir: path.join(dir, 'export-out'),
   };
 }
-function runPwsh(fake, args = [], env = {}) {
+function runPwsh(fake, args = [], env = {}, scriptPath = script) {
   const fullEnv = { ...process.env, FAKE_LOG: fake.log, FAKE_INSPECT: fake.inspectFile };
   for (const k of Object.keys(env)) {
     if (env[k] === undefined) delete fullEnv[k]; else fullEnv[k] = env[k];
   }
-  return spawnSync('pwsh', ['-NoProfile', '-File', script, '-ExpectedImageId', IMAGE, '-OutDir', fake.outDir, '-Docker', fake.docker, ...args],
+  return spawnSync('pwsh', ['-NoProfile', '-File', scriptPath, '-ExpectedImageId', IMAGE, '-OutDir', fake.outDir, '-Docker', fake.docker, ...args],
     { encoding: 'utf8', env: fullEnv, timeout: 180000 });
 }
 async function readLog(fake) {
@@ -211,6 +212,40 @@ test('permitted export sequence operates only on the inspected id', async t => {
   assert.ok(log.includes('stop ' + ID_A), 'stop uses inspected id');
   assert.ok(log.includes(ID_A + ':/app/data/serve_registry.json'), 'cp json source uses id');
   assert.ok(log.includes(ID_A + ':/root/.cache/huggingface/hub/blobs/ce/ceb66461488e24efd61e2e7975aa71743457ac6a7b27a100694cbf90550dbe1f'), 'cp blob source uses id and pinned path');
+  assertClean(r);
+});
+test('successful export copies approved files and verifies the pinned blob', async t => {
+  const fake = await makeFake(t, identity({ Mounts: [...baseMounts(), ollamaBind()] }));
+  const blobBytes = Buffer.from('synthetic-qwen-blob-proof-for-success-test\n');
+  const blob = path.join(fake.dir, 'blob-template.bin');
+  await writeFile(blob, blobBytes);
+  const sha = createHash('sha256').update(blobBytes).digest('hex');
+  const sourcePs1 = await readFile(script, 'utf8');
+  const lenLiteral = `$pinnedLength = ${PINNED_LENGTH}`;
+  const shaLiteral = `$pinnedSha = '${PINNED_SHA}'`;
+  assert.equal(sourcePs1.split(lenLiteral).length - 1, 1, 'pinned length literal occurs exactly once');
+  assert.equal(sourcePs1.split(shaLiteral).length - 1, 1, 'pinned sha literal occurs exactly once');
+  const substituted = sourcePs1
+    .replace(lenLiteral, `$pinnedLength = ${blobBytes.length}`)
+    .replace(shaLiteral, `$pinnedSha = '${sha}'`);
+  assert.ok(!substituted.includes(String(PINNED_LENGTH)), 'original pinned length absent from substituted copy');
+  assert.ok(!substituted.includes(PINNED_SHA), 'original pinned sha absent from substituted copy');
+  const copyPath = path.join(fake.dir, 'export-legacy-cookbook.ps1');
+  await writeFile(copyPath, substituted, 'utf8');
+  const r = runPwsh(fake, [], { FAKE_EXEC_OUT: '0', FAKE_BLOB_FILE: blob }, copyPath);
+  assert.equal(r.status, 0, 'export failed: ' + r.stderr);
+  assert.equal(r.stderr, '', 'error stream must be clean on success');
+  assert.deepEqual(subcommands(await readLog(fake)), ['inspect', 'exec', 'stop', 'cp', 'cp', 'cp', 'cp']);
+  assert.deepEqual((await readdir(fake.outDir)).sort(), ['active_model.json', 'blobs', 'download_jobs.json', 'serve_registry.json']);
+  assert.deepEqual(await readdir(path.join(fake.outDir, 'blobs')), ['qwen.gguf']);
+  const copiedBlob = await readFile(path.join(fake.outDir, 'blobs', 'qwen.gguf'));
+  assert.ok(copiedBlob.equals(blobBytes), 'copied blob bytes match fixture');
+  for (const n of ['serve_registry.json', 'active_model.json', 'download_jobs.json']) {
+    const txt = await readFile(path.join(fake.outDir, n), 'utf8');
+    assert.equal(txt.trim(), '{"jobs":[]}');
+    assert.ok(r.stdout.includes(n + ' copied: ' + Buffer.byteLength(txt) + ' bytes'), 'stdout reports size for ' + n);
+  }
+  assert.ok(r.stdout.includes('qwen.gguf verified: ' + blobBytes.length + ' bytes'), 'stdout reports verified blob size');
   assertClean(r);
 });
 test('a blob with the wrong length is refused after copying', async t => {

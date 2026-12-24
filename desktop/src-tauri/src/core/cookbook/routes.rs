@@ -885,6 +885,19 @@ fn entry_text(entry: Option<&Value>, field: &str) -> Value {
         .unwrap_or_else(|| Value::from(""))
 }
 
+/// One registry field, read from `entry` first and from `fallback` only when
+/// `entry` carries no (string) value for it. A config-only full-tag entry
+/// therefore does not shadow a uniquely associated legacy short entry's
+/// `repo_id`/`gguf`, while a field the full entry does carry still wins.
+fn entry_field(entry: Option<&Value>, fallback: Option<&Value>, field: &str) -> Value {
+    let value = entry_text(entry, field);
+    if value.as_str() == Some("") {
+        entry_text(fallback, field)
+    } else {
+        value
+    }
+}
+
 async fn serve_models(State(context): State<CookbookContext>) -> Response {
     let registry = context.store.registry().await;
     match context.ollama.tags().await {
@@ -895,17 +908,17 @@ async fn serve_models(State(context): State<CookbookContext>) -> Response {
                 let base = base_name(&model.name);
                 // A legacy short registry key is attributed only while exactly
                 // one live tag has that base: with siblings it must not be
-                // copied onto each of them.
+                // copied onto each of them. The attribution is per field: a
+                // config-only full entry falls back to the short entry for
+                // the fields it does not carry, never the other way round.
                 let unique = shown == base;
-                let entry = registry
-                    .0
-                    .get(&model.name)
-                    .or_else(|| if unique { registry.0.get(base) } else { None });
+                let entry = registry.0.get(&model.name);
+                let short = if unique { registry.0.get(base) } else { None };
                 list.push(json!({
                     "name": shown,
                     "size_bytes": model.size,
-                    "repo_id": entry_text(entry, "repo_id"),
-                    "gguf": entry_text(entry, "gguf"),
+                    "repo_id": entry_field(entry, short, "repo_id"),
+                    "gguf": entry_field(entry, short, "gguf"),
                     "managed": registry.0.contains_key(&model.name)
                         || (unique && registry.0.contains_key(base)),
                 }));
@@ -1288,11 +1301,21 @@ async fn serve_command(
     )
 }
 
+/// A model name is one or more `/`-separated segments (a namespaced Ollama
+/// name such as `hf.co/a/b:Q4_K_M`, percent-encoded by the client) over the
+/// registry alphabet. Empty segments (a leading, trailing or doubled `/`),
+/// `.`/`..` segments, backslashes and any other character refuse the name
+/// before live resolution is attempted.
 fn valid_model_name(name: &str) -> bool {
     !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
+        && name.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment != "."
+                && segment != ".."
+                && segment
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
+        })
 }
 
 async fn delete_served(
@@ -1556,12 +1579,21 @@ mod tests {
     }
 
     #[test]
-    fn model_names_allow_the_registry_alphabet_only() {
+    fn model_names_allow_namespaced_segments_over_the_registry_alphabet_only() {
         assert!(valid_model_name("qwen2.5-coder:3b"));
         assert!(valid_model_name("cb-demo_q4"));
+        assert!(valid_model_name("hf.co/a/b:Q4_K_M"));
+        assert!(valid_model_name("hf.co/a/b"));
         assert!(!valid_model_name("bad name"));
         assert!(!valid_model_name(""));
-        assert!(!valid_model_name("a/b"));
+        assert!(!valid_model_name("."));
+        assert!(!valid_model_name(".."));
+        assert!(!valid_model_name("a/./b"));
+        assert!(!valid_model_name("a/../b"));
+        assert!(!valid_model_name("a\\b"));
+        assert!(!valid_model_name("/a"));
+        assert!(!valid_model_name("a/"));
+        assert!(!valid_model_name("a//b"));
     }
 
     #[test]

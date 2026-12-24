@@ -96,6 +96,7 @@ struct StubOllama {
     ps: Mutex<Result<Vec<Loaded>, OllamaError>>,
     tags_calls: AtomicUsize,
     ps_calls: AtomicUsize,
+    deleted: Mutex<Vec<String>>,
 }
 
 impl StubOllama {
@@ -112,6 +113,7 @@ impl StubOllama {
             ps: Mutex::new(ps),
             tags_calls: AtomicUsize::new(0),
             ps_calls: AtomicUsize::new(0),
+            deleted: Mutex::new(Vec::new()),
         }
     }
 
@@ -156,6 +158,10 @@ impl StubOllama {
     fn ps_calls(&self) -> usize {
         self.ps_calls.load(Ordering::SeqCst)
     }
+
+    fn deleted(&self) -> Vec<String> {
+        self.deleted.lock().expect("deleted lock").clone()
+    }
 }
 
 impl OllamaApi for StubOllama {
@@ -176,9 +182,13 @@ impl OllamaApi for StubOllama {
         Box::pin(async move { reachable })
     }
 
-    // The read-route stub never mutates; Task 9's write tests use their own
-    // recording stub in `cookbook_serve.rs`.
-    fn delete(&self, _name: &str) -> BoxFut<'_, Result<(), OllamaError>> {
+    // Deletes are recorded (not acted on); Task 9's fuller write tests use
+    // their own recording stub in `cookbook_serve.rs`.
+    fn delete(&self, name: &str) -> BoxFut<'_, Result<(), OllamaError>> {
+        self.deleted
+            .lock()
+            .expect("deleted lock")
+            .push(name.to_string());
         Box::pin(async { Ok(()) })
     }
 
@@ -2224,4 +2234,195 @@ async fn serve_models_do_not_copy_a_legacy_short_entry_onto_siblings() {
         assert_eq!(model["gguf"], "", "{model}");
         assert_eq!(model["managed"], false, "{model}");
     }
+}
+
+#[tokio::test]
+async fn serve_models_fall_back_per_field_behind_a_config_only_full_entry() {
+    let app = App::with_stub(StubOllama::with_tags(&[("m:7b", 0)]));
+    // A config-only full entry (as `set_config` stores) beside the legacy
+    // short entry that carries the download metadata: the full entry must
+    // not shadow the short entry's fields.
+    app.seed_registry("m:7b", json!({"config": {"backend": "vllm", "port": 8001}}))
+        .await;
+    app.seed_registry("m", json!({"repo_id": "x/y", "gguf": "m.gguf"}))
+        .await;
+
+    let (status, body) = app.get("/serve/models").await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_str(&body).expect("models body");
+    let models = parsed["models"].as_array().expect("models list");
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["name"], "m", "the one tag keeps its short label");
+    assert_eq!(models[0]["repo_id"], "x/y");
+    assert_eq!(models[0]["gguf"], "m.gguf");
+    assert_eq!(models[0]["managed"], true);
+}
+
+#[tokio::test]
+async fn serve_models_full_entry_fields_win_and_only_missing_fields_fall_back() {
+    let app = App::with_stub(StubOllama::with_tags(&[("m:7b", 0)]));
+    app.seed_registry("m:7b", json!({"repo_id": "full/repo"}))
+        .await;
+    app.seed_registry("m", json!({"repo_id": "x/y", "gguf": "m.gguf"}))
+        .await;
+
+    let (status, body) = app.get("/serve/models").await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_str(&body).expect("models body");
+    let models = parsed["models"].as_array().expect("models list");
+    assert_eq!(models.len(), 1);
+    assert_eq!(
+        models[0]["repo_id"], "full/repo",
+        "the full entry's own field wins"
+    );
+    assert_eq!(
+        models[0]["gguf"], "m.gguf",
+        "only the missing field falls back"
+    );
+    assert_eq!(models[0]["managed"], true);
+}
+
+#[tokio::test]
+async fn serve_models_never_fall_back_to_a_short_entry_for_siblings() {
+    let app = App::with_stub(StubOllama::with_tags(&[("m:7b", 0), ("m:14b", 0)]));
+    app.seed_registry("m:7b", json!({"config": {"backend": "vllm", "port": 8001}}))
+        .await;
+    app.seed_registry("m", json!({"repo_id": "x/y", "gguf": "m.gguf"}))
+        .await;
+
+    let (status, body) = app.get("/serve/models").await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_str(&body).expect("models body");
+    let models = parsed["models"].as_array().expect("models list");
+    assert_eq!(models.len(), 2);
+    // `m:7b` has its own (config-only) entry, so it is managed, but neither
+    // sibling may inherit the ambiguous short entry's metadata.
+    assert_eq!(models[0]["name"], "m:7b");
+    assert_eq!(models[0]["repo_id"], "", "{models:?}");
+    assert_eq!(models[0]["gguf"], "", "{models:?}");
+    assert_eq!(models[0]["managed"], true, "{models:?}");
+    assert_eq!(models[1]["name"], "m:14b");
+    assert_eq!(models[1]["repo_id"], "", "{models:?}");
+    assert_eq!(models[1]["gguf"], "", "{models:?}");
+    assert_eq!(models[1]["managed"], false, "{models:?}");
+}
+
+#[tokio::test]
+async fn serve_delete_accepts_a_percent_encoded_namespaced_ollama_name() {
+    let app = App::with_stub(StubOllama::with_tags(&[("hf.co/a/b:Q4_K_M", 5)]));
+    app.seed_registry(
+        "hf.co/a/b:Q4_K_M",
+        json!({"repo_id": "a/b", "gguf": "b-q4.gguf"}),
+    )
+    .await;
+    app.store
+        .set_active(Some("hf.co/a/b:Q4_K_M"))
+        .await
+        .expect("seed active");
+
+    // The frontend encodes the whole name (`servePath`): `%2F` and `%3A`.
+    let (status, body) = app.delete("/serve/hf.co%2Fa%2Fb%3AQ4_K_M").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let parsed: Value = serde_json::from_str(&body).expect("delete body");
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["freed_bytes"], 0);
+    assert_eq!(parsed["removed"], json!(["manifest(api)"]));
+    assert_eq!(
+        app.ollama.deleted(),
+        vec!["hf.co/a/b:Q4_K_M".to_string()],
+        "the API delete carries the full resolved tag"
+    );
+    // Strict live resolution reads the tags, then the under-lock recheck
+    // reads them again before anything is mutated.
+    assert_eq!(app.ollama.tags_calls(), 2);
+    assert!(
+        !app.store
+            .registry()
+            .await
+            .0
+            .contains_key("hf.co/a/b:Q4_K_M"),
+        "the registration is removed"
+    );
+    assert_eq!(
+        app.store.active().await,
+        None,
+        "the active selection clears"
+    );
+}
+
+#[tokio::test]
+async fn serve_delete_rejects_dot_traversal_backslash_and_empty_segment_names() {
+    let app = App::with_stub(StubOllama::with_tags(&[("hf.co/a/b:Q4_K_M", 0)]));
+    for path in [
+        "/serve/bad%20name",
+        "/serve/%2E",
+        "/serve/%2E%2E",
+        "/serve/a%2F.%2Fb",
+        "/serve/a%2F..%2Fb",
+        "/serve/%2E%2E%2Fb",
+        "/serve/a%5Cb",
+        "/serve/%2Fa",
+        "/serve/a%2F",
+        "/serve/a%2F%2Fb",
+    ] {
+        let (status, body) = app.delete(path).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+        assert_eq!(body, r#"{"detail":"invalid model name"}"#, "{path}");
+    }
+    assert!(
+        app.ollama.deleted().is_empty(),
+        "an invalid name never reaches Ollama"
+    );
+    assert_eq!(
+        app.ollama.tags_calls(),
+        0,
+        "validation answers before any live read"
+    );
+}
+
+#[tokio::test]
+async fn serve_delete_unknown_namespaced_name_is_404_and_deletes_nothing() {
+    let app = App::with_stub(StubOllama::with_tags(&[("other:1b", 0)]));
+    app.seed_registry("hf.co/a/b:Q4_K_M", json!({"repo_id": "a/b"}))
+        .await;
+
+    let (status, body) = app.delete("/serve/hf.co%2Fa%2Fb%3AQ4_K_M").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body, r#"{"detail":"unknown model: hf.co/a/b:Q4_K_M"}"#);
+    assert!(app.ollama.deleted().is_empty());
+    assert!(
+        app.store
+            .registry()
+            .await
+            .0
+            .contains_key("hf.co/a/b:Q4_K_M"),
+        "a refused delete keeps the registration"
+    );
+}
+
+#[tokio::test]
+async fn serve_delete_ambiguous_namespaced_base_is_409_and_deletes_nothing() {
+    let app = App::with_stub(StubOllama::with_tags(&[
+        ("hf.co/a/b:Q4_K_M", 0),
+        ("hf.co/a/b:Q8_0", 0),
+    ]));
+    app.seed_registry("hf.co/a/b:Q4_K_M", json!({"repo_id": "a/b"}))
+        .await;
+
+    let (status, body) = app.delete("/serve/hf.co%2Fa%2Fb").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let parsed: Value = serde_json::from_str(&body).expect("delete body");
+    assert_eq!(
+        parsed["detail"]["candidates"],
+        json!(["hf.co/a/b:Q4_K_M", "hf.co/a/b:Q8_0"])
+    );
+    assert!(app.ollama.deleted().is_empty());
+    assert!(
+        app.store
+            .registry()
+            .await
+            .0
+            .contains_key("hf.co/a/b:Q4_K_M"),
+        "a refused delete keeps the registration"
+    );
 }

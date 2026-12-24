@@ -23,9 +23,12 @@
 //   - the environment files at NEXUS_TEST_ROOT (default: process.cwd());
 //   - gateway http://localhost:8005, Ollama qwen2.5-coder:3b, and the
 //     nexus-attendance-runner:desktop-v1 image.
-// In Tauri mode only the external agent (8003, with Redis/ChromaDB) runs
-// before launch; auth, chat, cookbook (8004/8006) and the gateway (8005)
-// are embedded in the app and must have both loopbacks free.
+// Tauri mode (NEXUS_TAURI_EXE set) needs no Redis. Only the external agent
+// (8003) runs before launch; auth, chat, cookbook (8004/8006) and the
+// gateway (8005) are embedded in the app and must have both loopbacks free.
+// Sessions are written into each proof profile's file store, so
+// NEXUS_PROOF_PROFILE_ROOT must name an existing absolute directory outside
+// the real %LOCALAPPDATA% (not a symlink); the two profiles are created there.
 //
 // Anything missing is recorded as a precise BLOCKED prerequisite. The script
 // never fabricates a session, a prompt result, or a product authentication
@@ -36,13 +39,14 @@ import { _electron as electron } from "playwright";
 import { createRequire } from "node:module";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import net from "node:net";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createTestSession } from "./test-session.mjs";
+import { isMainScript } from "../../rust/stage3/is-main.mjs";
+import { assertIsolatedProfile, createTestSession } from "./test-session.mjs";
 import { closeTauri, launchTauri, realProfileVerdict } from "./tauri-proof.mjs";
 import {
   resolveProjectFolder,
@@ -195,6 +199,89 @@ async function removeProfileWithRetries(profileDir) {
     await new Promise((done) => setTimeout(done, 500));
   }
   return !existsSync(profileDir);
+}
+
+// Tauri mode seeds file sessions, and assertIsolatedProfile refuses anything
+// inside the real %LOCALAPPDATA% (tmpdir() included), so the proof profiles
+// live under an explicit root the operator provides.
+export function resolveProofProfileRoot(env = process.env, realLocalAppData = env.LOCALAPPDATA) {
+  const raw = env.NEXUS_PROOF_PROFILE_ROOT;
+  if (!raw) {
+    return { ok: false, detail: "NEXUS_PROOF_PROFILE_ROOT is not set" };
+  }
+  if (!isAbsolute(raw)) {
+    return { ok: false, detail: "NEXUS_PROOF_PROFILE_ROOT must be an absolute path" };
+  }
+  let isDirectory = false;
+  try {
+    const info = lstatSync(raw);
+    isDirectory = info.isDirectory() && !info.isSymbolicLink();
+  } catch {}
+  if (!isDirectory) {
+    return {
+      ok: false,
+      detail: "NEXUS_PROOF_PROFILE_ROOT must be an existing directory and not a symlink",
+    };
+  }
+  try {
+    assertIsolatedProfile(raw, realLocalAppData);
+  } catch {
+    return {
+      ok: false,
+      detail: "NEXUS_PROOF_PROFILE_ROOT must be outside the real %LOCALAPPDATA%",
+    };
+  }
+  return { ok: true, root: raw };
+}
+
+export async function createProofProfiles(profileRoot) {
+  const base = profileRoot || tmpdir();
+  const profileA = await mkdtemp(join(base, "nexus-attendance-a-"));
+  const profileB = await mkdtemp(join(base, "nexus-attendance-b-"));
+  return { profileA, profileB };
+}
+
+// Tauri reads <LOCALAPPDATA>/Nexus AI/Sessions/sessions.json once at start,
+// and the launched app's LOCALAPPDATA is <profile>/localappdata, so each
+// user's session is written into that user's own profile. Electron keeps the
+// Redis-backed sessions.
+export async function seedProofSessions({
+  tauriMode: tauri,
+  testRoot,
+  profileA,
+  profileB,
+  ownerA,
+  ownerB,
+  createSession = createTestSession,
+}) {
+  const identity = (userId, label) => ({
+    userId,
+    name: `Attendance Proof ${label}`,
+    email: `attendance-proof-${label.toLowerCase()}@example.test`,
+  });
+  const create = async (profile, userId, label) => {
+    const options = { root: testRoot, ...identity(userId, label) };
+    if (tauri) {
+      options.localAppData = join(profile, "localappdata");
+      await mkdir(options.localAppData, { recursive: true });
+    }
+    return createSession(options);
+  };
+  const sessionA = await create(profileA, ownerA, "A");
+  let sessionB;
+  try {
+    sessionB = await create(profileB, ownerB, "B");
+  } catch (error) {
+    await sessionA.close?.();
+    throw error;
+  }
+  return {
+    sessionA,
+    sessionB,
+    detail: tauri
+      ? "two distinct users, stored in the profile session files"
+      : "two distinct users, stored in Redis",
+  };
 }
 
 function checkTauriExe() {
@@ -542,9 +629,15 @@ async function main() {
 
   const testRoot = process.env.NEXUS_TEST_ROOT || process.cwd();
   const startedAt = new Date().toISOString();
-  const profileA = await mkdtemp(join(tmpdir(), "nexus-attendance-a-"));
-  const profileB = await mkdtemp(join(tmpdir(), "nexus-attendance-b-"));
-  if (tauriMode) {
+  // Tauri needs a validated profile root; an invalid one is recorded as a
+  // BLOCKED prerequisite inside the run, before anything is created or launched.
+  const profileRoot = tauriMode ? resolveProofProfileRoot() : { ok: true, root: undefined };
+  let profileA = "";
+  let profileB = "";
+  if (profileRoot.ok) {
+    ({ profileA, profileB } = await createProofProfiles(profileRoot.root));
+  }
+  if (tauriMode && profileRoot.ok) {
     // A fresh profile has no project folder, so the in-app gateway would
     // never be configured. Seed settings.json once per profile, right
     // after the profile dirs exist and before any launch; the helper
@@ -578,6 +671,12 @@ async function main() {
 
   try {
     /* ── prerequisites ───────────────────────────────────────── */
+
+    summary.prerequisites.proofProfileRoot = profileRoot.ok;
+    if (!profileRoot.ok) {
+      block("proof profile root", profileRoot.detail);
+      throw new Error("blocked-environment");
+    }
 
     const envRootOk =
       existsSync(resolve(testRoot, ".env")) &&
@@ -664,19 +763,17 @@ async function main() {
     try {
       ownerA = `attendance-proof-a-${Date.now().toString(36)}`;
       ownerB = `attendance-proof-b-${Date.now().toString(36)}`;
-      sessionA = await createTestSession({
-        root: testRoot,
-        userId: ownerA,
-        name: "Attendance Proof A",
-        email: "attendance-proof-a@example.test",
+      const seeded = await seedProofSessions({
+        tauriMode,
+        testRoot,
+        profileA,
+        profileB,
+        ownerA,
+        ownerB,
       });
-      sessionB = await createTestSession({
-        root: testRoot,
-        userId: ownerB,
-        name: "Attendance Proof B",
-        email: "attendance-proof-b@example.test",
-      });
-      pass("gateway sessions minted", "two distinct users, stored in Redis");
+      sessionA = seeded.sessionA;
+      sessionB = seeded.sessionB;
+      pass("gateway sessions minted", seeded.detail);
     } catch (error) {
       block("gateway sessions", describe(error));
       throw new Error("blocked-session");
@@ -991,10 +1088,10 @@ async function main() {
     await closeApp(appB).catch(() => {});
     if (sessionA) await sessionA.close().catch(() => {});
     if (sessionB) await sessionB.close().catch(() => {});
-    if (!(await removeProfileWithRetries(profileA))) {
+    if (profileA && !(await removeProfileWithRetries(profileA))) {
       note(`profile folder survives cleanup: ${profileA}`);
     }
-    if (!(await removeProfileWithRetries(profileB))) {
+    if (profileB && !(await removeProfileWithRetries(profileB))) {
       note(`profile folder survives cleanup: ${profileB}`);
     }
     if (realUserDataDir) {
@@ -1051,4 +1148,6 @@ async function main() {
   else process.exitCode = 0;
 }
 
-await main();
+if (isMainScript(import.meta.url)) {
+  await main();
+}

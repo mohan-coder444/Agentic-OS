@@ -14,7 +14,7 @@
 
 - Every cargo shell: `CARGO_TARGET_DIR=C:\nexus-target\stage3`, `CARGO_BUILD_JOBS=2`, `CARGO_INCREMENTAL=0`, `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0`. Rust tests run through `isolated-cargo.ps1`; use `RUST_TEST_THREADS=2` when RAM is tight.
 - Stop if C: has under 8 GiB free. Never create `desktop/src-tauri/target`. Build the desktop frontend (both pages) before Rust tests.
-- No new crates. Allowed: new features on the existing `windows-sys` (`Win32_System_JobObjects`, `Win32_System_Threading`, `Win32_Security`, `Win32_Foundation`).
+- No new crates. Allowed features on the existing `windows-sys`: `Win32_System_JobObjects`, `Win32_System_Threading`, `Win32_Security`, `Win32_Foundation`, `Win32_System_Diagnostics_ToolHelp`. The owner approved ToolHelp on 2026-12-24 so the app can find and resume the suspended agent thread after assigning the process to its Windows job.
 - Live ports 8001-8006 keep their roles; new live port 8007 (vectors, both loopbacks, service key required). Agent sidecar keeps 8003, both loopbacks. Replay ports stay in 181xx; vectors use 18107.
 - Paths: vectors `%LOCALAPPDATA%\Nexus AI\Vectors\cortex_docs.json` (+ `.sha256`), sessions `%LOCALAPPDATA%\Nexus AI\Sessions\sessions.json`, uploads `%LOCALAPPDATA%\Nexus AI\Agent\uploads`, agent log `%LOCALAPPDATA%\Nexus AI\Agent\agent.log` (cap 5 MiB, one rotation). All derive from `LOCALAPPDATA`.
 - Session key format stays `session:<sid>`, TTL 7 days (`SESSION_TTL_SECONDS = 604800`). Agent memory TTL 86400 s, rate-limit window 60 s (unchanged JS).

@@ -49,8 +49,8 @@ function collectionId(collections, name) {
 function alignedPage(batch) {
   if (!batch || !Array.isArray(batch.ids) || !Array.isArray(batch.documents)
     || !Array.isArray(batch.metadatas) || !Array.isArray(batch.embeddings)
-    || (batch.uris !== undefined && !Array.isArray(batch.uris))
-    || (batch.data !== undefined && !Array.isArray(batch.data))) {
+    || (batch.uris !== undefined && batch.uris !== null && !Array.isArray(batch.uris))
+    || (batch.data !== undefined && batch.data !== null && !Array.isArray(batch.data))) {
     throw new Error('invalid Chroma page');
   }
   const count = batch.ids.length;
@@ -65,6 +65,7 @@ function alignedPage(batch) {
 function validateNexusBatch(batch, expectedDimension) {
   alignedPage(batch);
   const ids = new Set();
+  let dimension = expectedDimension;
   const records = batch.ids.map((id, index) => {
     const document = batch.documents[index];
     const metadata = batch.metadatas[index];
@@ -75,19 +76,20 @@ function validateNexusBatch(batch, expectedDimension) {
       || typeof metadata.userId !== 'string' || !metadata.userId
       || !Array.isArray(embedding) || embedding.length === 0
       || embedding.some((value) => typeof value !== 'number' || !Number.isFinite(value))
-      || (expectedDimension !== undefined && embedding.length !== expectedDimension)) {
+      || (dimension !== undefined && embedding.length !== dimension)) {
       throw new Error('invalid Chroma record');
     }
+    dimension ??= embedding.length;
     ids.add(id);
     return { id, document, metadata, embedding };
   });
-  const dimension = records[0]?.embedding.length ?? expectedDimension ?? 0;
-  return { records, dimension };
+  return { records, dimension: dimension ?? 0 };
 }
 
 function validateOdysseusBatch(batch, expectedDimension) {
   alignedPage(batch);
   const ids = new Set();
+  let dimension = expectedDimension;
   for (const id of batch.ids) {
     if (typeof id !== 'string' || !id || ids.has(id)) throw new Error('invalid Odysseus record');
     ids.add(id);
@@ -95,11 +97,12 @@ function validateOdysseusBatch(batch, expectedDimension) {
   for (const embedding of batch.embeddings) {
     if (!Array.isArray(embedding) || embedding.length === 0
       || embedding.some((value) => typeof value !== 'number' || !Number.isFinite(value))
-      || (expectedDimension !== undefined && embedding.length !== expectedDimension)) {
+      || (dimension !== undefined && embedding.length !== dimension)) {
       throw new Error('invalid Odysseus record');
     }
+    dimension ??= embedding.length;
   }
-  return batch.embeddings[0]?.length ?? expectedDimension ?? 0;
+  return dimension ?? 0;
 }
 
 function collectionDimension(collection) {
@@ -254,6 +257,7 @@ async function main() {
     return { name, id, collection, dimension: collectionDimension(collection) };
   });
   const before = new Map(await Promise.all(selected.map(async (item) => [item.name, await countCollection(base, item.id)])));
+  if (before.get('cortex_docs') === 0) throw new Error('empty cortex_docs collection');
   const cortexInfo = selected[0];
   const cortex = await getNexusPages(base, cortexInfo.id, cortexInfo.dimension, before.get('cortex_docs'));
   const exported = {
@@ -272,7 +276,9 @@ async function main() {
   const odysseus = [];
   for (const item of selected.slice(1)) {
     const backup = await getOdysseusPages(base, item.id, item.dimension, before.get(item.name));
-    odysseus.push({ ...item.collection, dimension: backup.dimension, count: backup.count, pages: backup.pages });
+    odysseus.push({
+      collection: item.collection, observedDimension: backup.dimension, count: backup.count, pages: backup.pages,
+    });
   }
   const after = new Map(await Promise.all(selected.map(async (item) => [item.name, await countCollection(base, item.id)])));
   if (selected.some((item) => before.get(item.name) !== after.get(item.name))) {

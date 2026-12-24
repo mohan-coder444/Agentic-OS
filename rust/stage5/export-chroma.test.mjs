@@ -137,7 +137,12 @@ test('export_is_read_only: only GET collection/count and POST get requests are s
         { id: 't', name: 'odysseus_tool_index' },
       ]);
     }
-    if (req.method === 'GET' && req.url.includes('/count')) return json(res, 0);
+    if (req.method === 'GET' && req.url.includes('/count')) return json(res, req.url.includes('/c/count') ? 1 : 0);
+    if (req.url.endsWith('/c/get')) {
+      return json(res, {
+        ids: ['cortex'], documents: ['cortex'], metadatas: [{ userId: 'owner' }], embeddings: [[0, 1]],
+      });
+    }
     return json(res, { ids: [], documents: [], metadatas: [], embeddings: [], uris: [] });
   });
   assert.equal((await run(f.url, f.dir)).code, 0);
@@ -146,33 +151,37 @@ test('export_is_read_only: only GET collection/count and POST get requests are s
   assert.equal(f.methods.filter((entry) => entry.startsWith('GET ')).length, 9);
 });
 
-test('manifest_hash_matches exact export bytes and odysseus_backup_written for empty collections', async (t) => {
+test('manifest hashes exact export bytes and backup preserves collection metadata and null page fields', async (t) => {
   const f = await fixture(t, (req, res, body) => req.method === 'GET' && req.url.includes('/collections?')
     ? json(res, [
-      { id: 'c', name: 'cortex_docs', dimension: 768 },
+      { id: 'c', name: 'cortex_docs', dimension: 2 },
       { id: 'm', name: 'odysseus_memories', metadata: { purpose: 'backup' }, dimension: 2 },
       { id: 'r', name: 'odysseus_rag' },
       { id: 't', name: 'odysseus_tool_index' },
     ])
-    : req.method === 'GET' ? json(res, req.url.includes('/m/count') ? 1 : 0)
+    : req.method === 'GET' ? json(res, req.url.includes('/m/count') || req.url.includes('/c/count') ? 1 : 0)
+      : req.url.endsWith('/c/get')
+        ? json(res, { ids: ['cortex-id'], documents: ['cortex'], metadatas: [{ userId: 'synthetic-owner' }], embeddings: [[0, 1]] })
       : req.url.endsWith('/m/get')
-        ? json(res, { ids: ['memory-id'], documents: [null], metadatas: [null], embeddings: [[0, 1]], uris: ['memory://synthetic'], data: ['opaque-page-field'] })
+        ? json(res, { ids: ['memory-id'], documents: [null], metadatas: [null], embeddings: [[0, 1]], uris: null, data: null })
         : json(res, { ids: [], documents: [], metadatas: [], embeddings: [], uris: [] }));
   assert.equal((await run(f.url, f.dir)).code, 0);
   const bytes = await readFile(path.join(f.dir, 'cortex_docs.export.json'));
   const manifest = JSON.parse(await readFile(path.join(f.dir, 'manifest.json'), 'utf8'));
   assert.equal(manifest.sha256, createHash('sha256').update(bytes).digest('hex'));
   assert.deepEqual(manifest, {
-    count: 0, dimension: 768, embedder: 'mistral', sha256: manifest.sha256,
+    count: 1, dimension: 2, embedder: 'mistral', sha256: manifest.sha256,
   });
   const backup = JSON.parse(await readFile(path.join(f.dir, 'odysseus-backup.json'), 'utf8'));
-  assert.deepEqual(backup.map((collection) => collection.name), [
+  assert.deepEqual(backup.map((collection) => collection.collection.name), [
     'odysseus_memories', 'odysseus_rag', 'odysseus_tool_index',
   ]);
-  assert.equal(backup[0].metadata.purpose, 'backup');
-  assert.equal(backup[0].dimension, 2);
-  assert.deepEqual(backup[0].pages[0].data, ['opaque-page-field']);
-  assert.equal(backup[0].pages[0].uris[0], 'memory://synthetic');
+  assert.deepEqual(backup[0].collection, {
+    id: 'm', name: 'odysseus_memories', metadata: { purpose: 'backup' }, dimension: 2,
+  });
+  assert.equal(backup[0].observedDimension, 2);
+  assert.equal(backup[0].pages[0].data, null);
+  assert.equal(backup[0].pages[0].uris, null);
   assert.equal(backup[0].pages[0].documents[0], null);
   assert.equal(backup[0].pages[0].metadatas[0], null);
   assert.deepEqual(backup[1].pages[0].ids, []);
@@ -207,6 +216,7 @@ test('count changes during export fail before publishing files', async (t) => {
   });
   const result = await run(f.url, f.dir);
   assert.notEqual(result.code, 0);
+  assert.equal(f.methods.filter((entry) => entry.startsWith('POST ')).length, 0);
   assert.deepEqual(await readFileNames(f.dir), []);
 });
 
@@ -234,6 +244,51 @@ test('paginates collection lookup and rejects an invalid embedding dimension', a
   const result = await run(f.url, f.dir);
   assert.notEqual(result.code, 0);
   assert.deepEqual(offsets, ['0', '100']);
+  assert.deepEqual(await readFileNames(f.dir), []);
+});
+
+test('empty Cortex fails before publishing while empty Odysseus collections remain allowed', async (t) => {
+  const f = await fixture(t, (req, res) => {
+    if (req.method === 'GET' && req.url.includes('/collections?')) {
+      return json(res, [
+        { id: 'c', name: 'cortex_docs', dimension: 768 },
+        { id: 'm', name: 'odysseus_memories' },
+        { id: 'r', name: 'odysseus_rag' },
+        { id: 't', name: 'odysseus_tool_index' },
+      ]);
+    }
+    if (req.method === 'GET') return json(res, 0);
+    return json(res, { ids: [], documents: [], metadatas: [], embeddings: [], uris: null, data: null });
+  });
+  const result = await run(f.url, f.dir);
+  assert.notEqual(result.code, 0);
+  assert.equal(f.methods.filter((entry) => entry.startsWith('POST ')).length, 0);
+  assert.deepEqual(await readFileNames(f.dir), []);
+});
+
+test('mixed embedding dimensions on the first Nexus page fail before publishing', async (t) => {
+  const f = await fixture(t, (req, res) => {
+    if (req.method === 'GET' && req.url.includes('/collections?')) {
+      return json(res, [
+        { id: 'c', name: 'cortex_docs' },
+        { id: 'm', name: 'odysseus_memories' },
+        { id: 'r', name: 'odysseus_rag' },
+        { id: 't', name: 'odysseus_tool_index' },
+      ]);
+    }
+    if (req.method === 'GET') return json(res, req.url.includes('/c/count') ? 2 : 0);
+    if (req.url.endsWith('/c/get')) {
+      return json(res, {
+        ids: ['one', 'two'], documents: ['one', 'two'],
+        metadatas: [{ userId: 'owner' }, { userId: 'owner' }], embeddings: [[0, 1], [0, 1, 2]],
+      });
+    }
+    return json(res, { ids: [], documents: [], metadatas: [], embeddings: [], uris: null, data: null });
+  });
+  const result = await run(f.url, f.dir);
+  assert.notEqual(result.code, 0);
+  assert.equal(f.methods.filter((entry) => entry.startsWith('POST ')).length, 1);
+  assert.match(f.methods.find((entry) => entry.startsWith('POST ')), /\/c\/get$/);
   assert.deepEqual(await readFileNames(f.dir), []);
 });
 
@@ -274,6 +329,34 @@ test('compare reports ordered-ID differences without printing IDs or text', asyn
   assert.equal(chromaK, 3);
   assert.equal(sawKey, true);
   assert.doesNotMatch(`${result.stdout}${result.stderr}`, /synthetic text|synthetic-collection/);
+});
+
+test('compare rejects a bad manifest hash and an empty Cortex export', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'nexus-vector-compare-invalid-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let requests = 0;
+  const service = await listen(t, (_req, res) => {
+    requests += 1;
+    return json(res, []);
+  });
+  const cases = [
+    { records: [{ id: 'one', document: 'text', metadata: { userId: 'owner' }, embedding: [0, 1] }], hash: '0'.repeat(64) },
+    { records: [], hash: null },
+  ];
+  for (const item of cases) {
+    const bytes = Buffer.from(JSON.stringify({
+      collection: 'cortex_docs', embedder: 'mistral', dimension: 2, records: item.records,
+    }));
+    await writeFile(path.join(dir, 'cortex_docs.export.json'), bytes);
+    await writeFile(path.join(dir, 'manifest.json'), JSON.stringify({
+      count: item.records.length, dimension: 2, embedder: 'mistral',
+      sha256: item.hash ?? createHash('sha256').update(bytes).digest('hex'),
+    }));
+    const result = await runCompare(service, service, dir);
+    assert.equal(result.code, 2);
+    assert.match(result.stderr, /Vector comparison failed safely/);
+  }
+  assert.equal(requests, 0);
 });
 
 async function readFileNames(directory) {

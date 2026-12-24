@@ -66,7 +66,8 @@ async function readExport(directory) {
   const exported = JSON.parse(exportBytes.toString('utf8'));
   if (exported?.collection !== 'cortex_docs' || exported.embedder !== 'mistral'
     || !Number.isInteger(exported.dimension) || exported.dimension < 0
-    || !Array.isArray(exported.records) || manifest.collection !== undefined && manifest.collection !== 'cortex_docs'
+    || !Array.isArray(exported.records) || exported.records.length === 0
+    || (manifest.collection !== undefined && manifest.collection !== 'cortex_docs')
     || manifest.embedder !== 'mistral' || manifest.dimension !== exported.dimension
     || manifest.count !== exported.records.length) throw new Error('invalid export');
   if (exported.records.length > 0 && exported.dimension < 1) throw new Error('invalid export');

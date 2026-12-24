@@ -1,17 +1,14 @@
 // Pure helpers for running the desktop attendance proof (Tauri mode)
 // against the gateway embedded in the app (port 8005, owned by the app).
 //
-// Only agent and cookbook run before launch. Auth, chat and the gateway
+// Only the agent runs before launch. Auth, chat, cookbook and the gateway
 // bind both loopbacks in the desktop process. Check them after launch.
 
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import net from "node:net";
 import { join, resolve } from "node:path";
 
-export const TAURI_SERVICES = Object.freeze([
-  { name: "agent", port: 8003 },
-  { name: "cookbook", port: 8004 },
-]);
+export const TAURI_SERVICES = Object.freeze([{ name: "agent", port: 8003 }]);
 
 export const EMBEDDED_GATEWAY_PORT = 8005;
 export const EMBEDDED_GATEWAY_URL = `http://localhost:${EMBEDDED_GATEWAY_PORT}/auth/me`;
@@ -89,7 +86,7 @@ export async function checkTauriGatewayPrerequisite({
       detail: `${service.name} service is not answering on 127.0.0.1:${service.port}`,
     };
   }
-  for (const port of [8001, 8002, gatewayPort]) {
+  for (const port of [8001, 8002, 8004, 8006, gatewayPort]) {
     for (const host of ["127.0.0.1", "::1"]) {
       if (!(await isPortFree(port, host))) {
         return {
@@ -104,7 +101,7 @@ export async function checkTauriGatewayPrerequisite({
   return {
     ok: true,
     reason: "ok",
-    detail: "agent and cookbook answer; both loopbacks are free for auth, chat and the gateway",
+    detail: "agent answers; both loopbacks are free for auth, chat, cookbook and the gateway",
   };
 }
 
@@ -125,7 +122,8 @@ export async function runGatewayPrerequisite({
 }
 
 // An anonymous /auth/me can return 401 from the gateway alone. Require
-// successful proxying to both embedded services in the same attempt.
+// successful proxying to all embedded services in the same attempt,
+// including proxied /cookbook/api through the gateway.
 export async function waitForEmbeddedGateway({
   fetchImpl = globalThis.fetch,
   url = EMBEDDED_GATEWAY_URL,
@@ -136,12 +134,18 @@ export async function waitForEmbeddedGateway({
   for (;;) {
     try {
       const options = { signal: AbortSignal.timeout(3000), redirect: "error" };
-      const [me, auth, chat] = await Promise.all([
+      const [me, auth, chat, cookbook] = await Promise.all([
         fetchImpl(url, options),
         fetchImpl(new URL("/auth/api", url).href, options),
         fetchImpl(new URL("/chat/api", url).href, options),
+        fetchImpl(new URL("/cookbook/api", url).href, options),
       ]);
-      if ((me.status === 401 || me.status === 200) && auth.status === 200 && chat.status === 200) {
+      if (
+        (me.status === 401 || me.status === 200) &&
+        auth.status === 200 &&
+        chat.status === 200 &&
+        cookbook.status === 200
+      ) {
         return true;
       }
     } catch {

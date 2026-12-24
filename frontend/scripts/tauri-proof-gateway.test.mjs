@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import net from "node:net";
 import { join, resolve } from "node:path";
 import {
+  TAURI_SERVICES,
   checkTauriGatewayPrerequisite,
   defaultPortFree,
   gatewayPrerequisiteMode,
@@ -88,43 +89,53 @@ function fakeFetch(downByPort, calls) {
   };
 }
 
-test("Tauri preflight needs only agent and cookbook online before the app starts", async () => {
+test("Tauri preflight needs only the agent online before the app starts", async () => {
+  assert.deepEqual(TAURI_SERVICES, [{ name: "agent", port: 8003 }]);
   const calls = [];
   const checked = [];
   const result = await checkTauriGatewayPrerequisite({
-    fetchImpl: fakeFetch({ 8001: "throw", 8002: "throw" }, calls),
+    // Embedded auth/chat/cookbook ports are down before launch by design;
+    // only their freedom (checked below) matters, never their answering.
+    fetchImpl: fakeFetch({ 8001: "throw", 8002: "throw", 8004: "throw", 8006: "throw" }, calls),
     isPortFree: async (port, host) => {
       checked.push([port, host]);
       return true;
     },
   });
   assert.equal(result.ok, true);
-  for (const port of [8001, 8002, 8005]) {
+  assert.equal(result.detail, "agent answers; both loopbacks are free for auth, chat, cookbook and the gateway");
+  for (const port of [8001, 8002, 8004, 8006, 8005]) {
     for (const host of ["127.0.0.1", "::1"]) {
-      assert.ok(checked.some(([p, h]) => p === port && h === host));
+      assert.ok(checked.some(([p, h]) => p === port && h === host), `${port} on ${host}`);
     }
   }
   assert.deepEqual(
     calls.map((url) => new URL(url).port).sort(),
-    ["8003", "8004"],
+    ["8003"],
   );
   for (const url of calls) assert.equal(new URL(url).pathname, "/api");
 });
 
-test("Tauri preflight reports unavailable external services in agent, cookbook order", async () => {
-  for (const [down, expected] of [[{ 8003: "throw", 8004: 500 }, "agent"], [{ 8004: 500 }, "cookbook"]]) {
+test("unavailable agent is reported alone as the only external service", async () => {
+  for (const down of [{ 8003: "throw" }, { 8003: 500 }]) {
+    const calls = [];
     const result = await checkTauriGatewayPrerequisite({
-      fetchImpl: fakeFetch(down, []),
+      fetchImpl: fakeFetch(down, calls),
       isPortFree: async () => true,
     });
     assert.equal(result.ok, false);
     assert.equal(result.reason, "service-down");
-    assert.equal(result.service.name, expected);
+    assert.equal(result.service.name, "agent");
+    assert.deepEqual(result.service, { name: "agent", port: 8003 });
+    assert.deepEqual(
+      calls.map((url) => new URL(url).port),
+      ["8003"],
+    );
   }
 });
 
-test("a listener on either loopback blocks each embedded service port", async () => {
-  for (const heldPort of [8001, 8002, 8005]) {
+test("a listener on either loopback blocks each embedded service port including cookbook 8004 and 8006", async () => {
+  for (const heldPort of [8001, 8002, 8004, 8006, 8005]) {
     for (const heldHost of ["127.0.0.1", "::1"]) {
       const result = await checkTauriGatewayPrerequisite({
         fetchImpl: fakeFetch({}, []),
@@ -176,8 +187,8 @@ test("Electron path is not affected: the Tauri probe is never invoked", async ()
   assert.equal(portChecks, 0);
 });
 
-test("a responding gateway cannot mask unavailable embedded auth or chat", async () => {
-  for (const down of ["/auth/api", "/chat/api"]) {
+test("a responding gateway cannot mask unavailable embedded auth, chat or cookbook", async () => {
+  for (const down of ["/auth/api", "/chat/api", "/cookbook/api"]) {
     const ok = await waitForEmbeddedGateway({
       timeoutMs: 0,
       fetchImpl: async (url) => {
@@ -187,6 +198,22 @@ test("a responding gateway cannot mask unavailable embedded auth or chat", async
     });
     assert.equal(ok, false, down);
   }
+});
+
+test("post-launch check calls proxied cookbook /api through the gateway", async () => {
+  const paths = [];
+  const ok = await waitForEmbeddedGateway({
+    timeoutMs: 0,
+    fetchImpl: async (url) => {
+      const parsed = new URL(url);
+      paths.push(parsed.pathname);
+      assert.equal(parsed.port, "8005");
+      return { status: parsed.pathname === "/auth/me" ? 401 : 200 };
+    },
+  });
+  assert.equal(ok, true);
+  assert.ok(paths.includes("/cookbook/api"), paths.join(","));
+  assert.deepEqual(new Set(paths), new Set(["/auth/me", "/auth/api", "/chat/api", "/cookbook/api"]));
 });
 
 test("waitForEmbeddedGateway succeeds when both services are up and /auth/me eventually answers 401", async () => {

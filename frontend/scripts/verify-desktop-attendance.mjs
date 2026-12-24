@@ -23,6 +23,9 @@
 //   - the environment files at NEXUS_TEST_ROOT (default: process.cwd());
 //   - gateway http://localhost:8005, Ollama qwen2.5-coder:3b, and the
 //     nexus-attendance-runner:desktop-v1 image.
+// In Tauri mode only the external agent (8003, with Redis/ChromaDB) runs
+// before launch; auth, chat, cookbook (8004/8006) and the gateway (8005)
+// are embedded in the app and must have both loopbacks free.
 //
 // Anything missing is recorded as a precise BLOCKED prerequisite. The script
 // never fabricates a session, a prompt result, or a product authentication
@@ -601,8 +604,8 @@ async function main() {
     summary.prerequisites.firebaseWebConfig = true;
     pass("firebase web configuration", "public desktop build values read from the configured root");
 
-    // Tauri starts auth, chat and the gateway itself. Only the agent
-    // and cookbook should already be serving before launch.
+    // Tauri starts auth, chat, cookbook and the gateway itself. Only the
+    // agent should already be serving before launch.
     const gatewayResult = await runGatewayPrerequisite({
       tauriMode,
       checkElectronGateway: checkGateway,

@@ -14,7 +14,7 @@
 // `--port-cookbook-tls`, `--cookbook-state-dir`, `--ollama-port`, all or
 // nothing): the keyed router on HTTP for the gateway and the read-only
 // gate around it on TLS (with the certificate `--init-tls` wrote) for the
-// Docker agent. `--hardware-profile` pins the scoring profile in replay.
+// agent. `--hardware-profile` pins the scoring profile in replay.
 //
 // Stage 5 adds the keyed vector routes on `--vectors-port` (default 8007),
 // storing in `--vectors-dir` (default `%LOCALAPPDATA%\Nexus AI\Vectors`).

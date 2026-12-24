@@ -29,8 +29,8 @@ use nexus_desktop::core::session_store::SessionStore;
 use nexus_desktop::core::sessions::issue_session_token;
 use nexus_desktop::core::standalone::{
     CookbookServe, CoreCommand, check_replay_database, cookbook_probe, default_vectors_dir,
-    load_core_config, mongo_uri_from_env, parse_core_args, parse_core_command, resolve_project_id,
-    serve_core, serve_core_gateway, serve_core_with_cookbook, serve_vectors,
+    gateway_upstreams, load_core_config, mongo_uri_from_env, parse_core_args, parse_core_command,
+    resolve_project_id, serve_core, serve_core_gateway, serve_core_with_cookbook, serve_vectors,
 };
 use nexus_desktop::core::vectors::VectorStore;
 use nexus_desktop::core::vectors::routes::{COLLECTION, router as vectors_router};
@@ -113,6 +113,23 @@ fn parses_the_full_flag_set() {
     assert_eq!(parsed.sessions_file, None);
     assert!(parsed.replay);
     assert_eq!(parsed.project_id.as_deref(), Some("proj-1"));
+}
+
+#[test]
+fn gateway_agent_upstream_is_8003_normally_and_18103_in_replay() {
+    let regular = parse_core_args(&valid_args()).unwrap();
+    let upstreams = gateway_upstreams(&regular);
+    assert_eq!(upstreams.agent.to_string(), "http://127.0.0.1:8003/");
+    assert_eq!(upstreams.auth.to_string(), "http://127.0.0.1:18101/");
+    assert_eq!(upstreams.chat.to_string(), "http://127.0.0.1:18102/");
+
+    let mut args = valid_args();
+    args.push("--replay".to_string());
+    let replay = parse_core_args(&args).unwrap();
+    let upstreams = gateway_upstreams(&replay);
+    assert_eq!(upstreams.agent.to_string(), "http://127.0.0.1:18103/");
+    assert_eq!(upstreams.auth.to_string(), "http://127.0.0.1:18101/");
+    assert_eq!(upstreams.chat.to_string(), "http://127.0.0.1:18102/");
 }
 
 #[test]

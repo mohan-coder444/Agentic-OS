@@ -77,21 +77,30 @@ pub fn default_vectors_dir(local_app_data: Option<&std::ffi::OsStr>) -> Option<P
     Some(PathBuf::from(base).join("Nexus AI").join("Vectors"))
 }
 
-/// The agent service's loopback port the in-process gateway forwards to
-/// (the Docker agent, until it moves into the core).
+/// The agent's loopback port the in-process gateway forwards to: the
+/// app-launched Node agent sidecar.
 pub const GATEWAY_AGENT_PORT: u16 = 8003;
+/// The agent port under `--replay`: the replay starter's native Node agent
+/// (`rust/stage5/start-rust-core.mjs`), clear of the app's 8003.
+pub const REPLAY_AGENT_PORT: u16 = 18103;
 /// The Cookbook port the gateway forwards to when `--port-cookbook` is absent.
 pub const GATEWAY_COOKBOOK_PORT: u16 = 8004;
 
 /// Where the in-process gateway forwards: auth and chat are this process's
 /// own listeners, Cookbook is `--port-cookbook` (or 8004 without it), and
-/// the agent is the Docker service on 8003.
+/// the agent is the Node sidecar on 8003, or the replay starter's agent on
+/// 18103 under `--replay`.
 pub fn gateway_upstreams(args: &CoreArgs) -> Upstreams {
     let host = "127.0.0.1";
+    let agent_port = if args.replay {
+        REPLAY_AGENT_PORT
+    } else {
+        GATEWAY_AGENT_PORT
+    };
     Upstreams {
         auth: upstream_uri(host, args.port_auth),
         chat: upstream_uri(host, args.port_chat),
-        agent: upstream_uri(host, GATEWAY_AGENT_PORT),
+        agent: upstream_uri(host, agent_port),
         cookbook: upstream_uri(
             host,
             args.cookbook
@@ -698,7 +707,7 @@ pub async fn serve_vectors(router: Router, port: u16) -> Result<Server, crate::s
 }
 
 /// The Cookbook pair: the full keyed router on HTTP for the gateway, the
-/// read-only gate around that same router on TLS for the Docker agent, and
+/// read-only gate around that same router on TLS for the agent, and
 /// where each listens. The certificate `material` is the one `--init-tls`
 /// wrote, so both the listener and the agent's trust anchor agree.
 pub struct CookbookServe {

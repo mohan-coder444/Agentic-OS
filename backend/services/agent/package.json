@@ -15,7 +15,6 @@
     "@langchain/openai": "^1.5.11",
     "@mistralai/mistralai": "^2.6.4",
     "axios": "^1.20.0",
-    "chromadb": "^3.5.0",
     "cookie-parser": "^1.4.7",
     "dotenv": "^17.4.2",
     "express": "^5.2.1",

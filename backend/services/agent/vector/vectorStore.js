@@ -1,9 +1,8 @@
-import { ChromaClient } from "chromadb";
 import { record } from "../config/ledger.js";
 import { randomUUID } from "node:crypto";
 
-// Test seam: lets the unit tests replace the Chroma collection and the
-// embedder without a network. Never set in production code.
+// Test seam: lets unit tests replace the embedder without external providers.
+// Never set in production code.
 let testBackend = null;
 export function __setVectorBackendForTest(backend) {
   testBackend = backend;
@@ -17,8 +16,6 @@ export function __setVectorBackendForTest(backend) {
 // There is deliberately NO hash-based fallback: fake vectors make retrieval
 // garbage while looking healthy. No provider => loud error, not fake data.
 
-let client = null;
-let collection = null;
 let activeEmbedder = null; // 'mistral' | 'ollama'
 
 function ollamaBase() {
@@ -86,33 +83,53 @@ async function embed(texts) {
   );
 }
 
-async function getCollection() {
-  if (testBackend) return testBackend.collection;
-  if (collection) return collection;
-  // CHROMA_URL defaults to the compose service name. Native runs
-  // (npm run dev) must set CHROMA_URL=http://localhost:8100.
-  client = new ChromaClient({ path: process.env.CHROMA_URL || "http://chromadb:8000" });
-  // Let connection errors throw: a missing Chroma must be visible,
-  // not silently replaced by an in-memory store that loses everything.
-  collection = await client.getOrCreateCollection({
-    name: "cortex_docs",
-    embeddingFunction: {
-      generate: async (texts) => await embed(texts),
+function vectorServiceUrl() {
+  return (process.env.VECTOR_SERVICE_URL || "http://127.0.0.1:8007").replace(/\/+$/, "");
+}
+
+async function vectorRequest(path, options = {}) {
+  const response = await fetch(`${vectorServiceUrl()}${path}`, {
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      "x-nexus-service-key": process.env.NEXUS_SERVICE_KEY || "",
+      ...options.headers,
     },
   });
-  return collection;
+  let data;
+  try {
+    data = await response.json();
+  } catch {
+    data = {};
+  }
+  if (!response.ok) {
+    const code = typeof data.code === "string" ? data.code : `HTTP_${response.status}`;
+    const message = code === "VECTOR_UNAVAILABLE"
+      ? "Vector store unavailable"
+      : `Vector service request failed (${code})`;
+    throw new Error(`${message} (${code})`);
+  }
+  return data;
 }
 
 export async function addDocuments(newDocs, userId) {
   if (!userId) throw new Error("addDocuments needs the owner's userId");
-  const col = await getCollection();
   const ids = newDocs.map(() => randomUUID());
   const docs = newDocs.map((d) => d.content || d.pageContent);
   const embeddings = await (testBackend?.embed || embed)(docs);
   // The owner is written LAST, so client-supplied metadata can never set it.
   const metadatas = newDocs.map((d) => ({ source: "ingest", ...(d.metadata || {}), userId: String(userId) }));
-  await col.add({ ids, documents: docs, embeddings, metadatas });
-  console.log(`[vector] Chroma added ${newDocs.length} docs`);
+  const records = docs.map((document, index) => ({
+    id: ids[index],
+    document,
+    metadata: metadatas[index],
+    embedding: embeddings[index],
+  }));
+  await vectorRequest("/vectors/cortex_docs/add", {
+    method: "POST",
+    body: JSON.stringify({ records }),
+  });
+  console.log(`[vector] core added ${newDocs.length} docs`);
 }
 
 export async function similaritySearch(query, k = 3, userId) {
@@ -120,18 +137,22 @@ export async function similaritySearch(query, k = 3, userId) {
     console.warn("[vector] search without a userId — returning nothing");
     return "";
   }
-  const col = await getCollection();
-  const results = await col.query({ queryTexts: [query], nResults: k, where: { userId: String(userId) } });
-  const docs = results.documents?.[0] || [];
+  const [embedding] = await (testBackend?.embed || embed)([query]);
+  const results = await vectorRequest("/vectors/cortex_docs/query", {
+    method: "POST",
+    body: JSON.stringify({ embedding, userId: String(userId), k }),
+  });
+  const docs = Array.isArray(results.documents) ? results.documents : [];
   return docs.length > 0 ? docs.join("\n---\n") : "";
 }
 
 export async function listDocs(userId) {
   if (!userId) return { count: 0 };
   try {
-    const col = await getCollection();
-    const result = await col.get({ where: { userId: String(userId) }, include: ["metadatas"] });
-    return { count: result.ids.length };
+    const result = await vectorRequest(
+      `/vectors/cortex_docs/count?userId=${encodeURIComponent(String(userId))}`
+    );
+    return { count: result.count };
   } catch (e) {
     console.warn("[vector] listDocs unavailable:", e.message);
     return { count: 0, error: e.message };

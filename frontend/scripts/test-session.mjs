@@ -194,7 +194,35 @@ export async function createTestSession({
   email,
   ttlSeconds = 3600,
   signToken,
+  redisCommandsImpl = redisCommands,
 }) {
+  if (localAppData === undefined) {
+    let sign = signToken;
+    if (!sign) {
+      const secret = readEnvValue(resolve(root, "backend", "services", "auth", ".env"), "JWT_SECRET");
+      const require = createRequire(import.meta.url);
+      const jwt = require(resolve(root, "backend", "services", "auth", "node_modules", "jsonwebtoken"));
+      sign = (claims, ttl) => jwt.sign(claims, secret, { expiresIn: ttl });
+    }
+    const password = readEnvValue(resolve(root, ".env"), "REDIS_PASSWORD");
+
+    const sid = randomUUID();
+    const key = `session:${sid}`;
+    const record = JSON.stringify({ userId, createdAt: new Date().toISOString() });
+    const replies = await redisCommandsImpl(password, [["SET", key, record, "EX", String(ttlSeconds)]]);
+    const refused = replies.find((r) => r.startsWith("-"));
+    if (refused) throw new Error(`Redis refused the test session: ${refused.slice(1)}`);
+
+    const token = sign({ userId, name, email, avatar: "", sid }, ttlSeconds);
+    return {
+      token,
+      sid,
+      async close() {
+        await redisCommandsImpl(password, [["DEL", key]]).catch(() => {});
+      },
+    };
+  }
+
   const sid = randomUUID();
   const entry = writeTestSessionEntry({ localAppData, realLocalAppData, sid, userId, ttlSeconds });
   let token;

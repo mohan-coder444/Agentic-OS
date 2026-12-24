@@ -279,6 +279,31 @@ export async function runAccessChecks({
   return failed === 0;
 }
 
+export async function cleanupAccessCheckResources({ stack, sessions }) {
+  let clean = true;
+  if (stack) {
+    try {
+      if (!(await stack.stop())) {
+        console.error("Replay-stack cleanup failed.");
+        clean = false;
+      }
+    } catch {
+      console.error("Replay-stack cleanup failed.");
+      clean = false;
+    }
+  }
+  for (const session of sessions) {
+    if (!session) continue;
+    try {
+      await session.close();
+    } catch {
+      console.error("Test-session cleanup failed.");
+      clean = false;
+    }
+  }
+  return clean;
+}
+
 export async function main(argv = process.argv.slice(2)) {
   const { localAppData } = parseArgs(argv);
   const envRoot = replayEnvironmentRoot();
@@ -311,17 +336,7 @@ export async function main(argv = process.argv.slice(2)) {
   } catch {
     console.error("Access checks could not complete; no access result was recorded.");
   } finally {
-    try {
-      a?.close();
-      b?.close();
-    } catch {
-      console.error("Test-session cleanup failed.");
-      passed = false;
-    }
-    if (stack && !(await stack.stop())) {
-      console.error("Replay-stack cleanup failed.");
-      passed = false;
-    }
+    if (!(await cleanupAccessCheckResources({ stack, sessions: [a, b] }))) passed = false;
   }
   return passed;
 }

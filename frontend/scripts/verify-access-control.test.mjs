@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import {
   ACCESS_CHECK_STEPS,
+  cleanupAccessCheckResources,
   parseArgs,
   replayEnvironmentRoot,
   sessionPathsAreNotServed,
@@ -103,6 +104,24 @@ test("session_route_transport_errors_do_not_count_as_access_denials", () => {
   assert.equal(sessionPathsAreNotServed([]), false);
 });
 
+test("stops_stack_before_independent_session_cleanup", async () => {
+  const calls = [];
+  const clean = await cleanupAccessCheckResources({
+    stack: {
+      async stop() {
+        calls.push("stop");
+        return true;
+      },
+    },
+    sessions: [
+      { close() { calls.push("close-a"); throw new Error("synthetic close failure"); } },
+      { close() { calls.push("close-b"); } },
+    ],
+  });
+  assert.equal(clean, false);
+  assert.deepEqual(calls, ["stop", "close-a", "close-b"]);
+});
+
 test("session_written_to_file", async () => {
   await withTempDir(async (dir) => {
     const profile = join(dir, "isolated-profile");
@@ -145,5 +164,44 @@ test("session_written_to_file", async () => {
     await session.close();
     file = JSON.parse(readFileSync(sessionFile, "utf8"));
     assert.deepEqual(Object.keys(file.entries), ["session:keep-me"]);
+  });
+});
+
+test("legacy_session_call_without_local_app_data_uses_fake_redis", async () => {
+  await withTempDir(async (dir) => {
+    const authDir = join(dir, "backend", "services", "auth");
+    mkdirSync(authDir, { recursive: true });
+    writeFileSync(join(dir, ".env"), "REDIS_PASSWORD=synthetic-redis-password\n");
+    writeFileSync(join(authDir, ".env"), "JWT_SECRET=synthetic-jwt-secret\n");
+
+    let redisCall;
+    const session = await createTestSession({
+      root: dir,
+      userId: "legacy-user",
+      name: "Legacy",
+      email: "legacy@example.invalid",
+      ttlSeconds: 120,
+      signToken: (claims, ttlSeconds) => {
+        assert.equal(claims.userId, "legacy-user");
+        assert.equal(ttlSeconds, 120);
+        return "synthetic-legacy-token";
+      },
+      redisCommandsImpl: async (password, commands) => {
+        redisCall = { password, commands };
+        return ["+OK"];
+      },
+    });
+
+    assert.equal(session.token, "synthetic-legacy-token");
+    assert.match(session.sid, /^[0-9a-f-]{36}$/i);
+    assert.equal(redisCall.password, "synthetic-redis-password");
+    assert.equal(redisCall.commands.length, 1);
+    assert.deepEqual(
+      redisCall.commands[0].slice(0, 2),
+      ["SET", `session:${session.sid}`],
+    );
+    assert.match(redisCall.commands[0][2], /"userId":"legacy-user"/);
+    assert.deepEqual(redisCall.commands[0].slice(3), ["EX", "120"]);
+    await session.close();
   });
 });

@@ -6,6 +6,7 @@ import { test } from "node:test";
 import {
   ACCESS_CHECK_STEPS,
   parseArgs,
+  replayEnvironmentRoot,
   sessionPathsAreNotServed,
 } from "./verify-access-control.mjs";
 import { assertIsolatedProfile, createTestSession } from "./test-session.mjs";
@@ -81,6 +82,17 @@ test("local_app_data_argument_is_required_and_unambiguous", () => {
     () => parseArgs(["--local-app-data", "D:\\one", "--local-app-data", "D:\\two"]),
     /--local-app-data/,
   );
+});
+
+test("replay_environment_uses_the_stage_zero_test_root", () => {
+  const previous = process.env.NEXUS_TEST_ROOT;
+  process.env.NEXUS_TEST_ROOT = "D:\\synthetic-test-root";
+  try {
+    assert.equal(replayEnvironmentRoot(), "D:\\synthetic-test-root");
+  } finally {
+    if (previous === undefined) delete process.env.NEXUS_TEST_ROOT;
+    else process.env.NEXUS_TEST_ROOT = previous;
+  }
 });
 
 test("session_route_transport_errors_do_not_count_as_access_denials", () => {

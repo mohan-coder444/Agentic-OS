@@ -4,9 +4,9 @@ import { readFileSync } from "node:fs";
 import { networkInterfaces } from "node:os";
 import { request as httpsRequest } from "node:https";
 import net from "node:net";
-import { resolve, dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { resolve } from "node:path";
 import { isMainScript } from "../../rust/stage3/is-main.mjs";
+import { testRoot } from "../../rust/stage0/sessions.mjs";
 import {
   AGENT_PORT,
   AUTH_PORT,
@@ -21,7 +21,6 @@ import {
 } from "../../rust/stage5/start-rust-core.mjs";
 import { createTestSession, readEnvValue } from "./test-session.mjs";
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const REQUEST_TIMEOUT_MS = 5000;
 const SESSION_PATHS = ["/sessions.json", "/Sessions/sessions.json"];
 const SESSION_PROBE_PORTS = [
@@ -66,6 +65,10 @@ export function parseArgs(argv) {
     throw new Error("Usage: node verify-access-control.mjs --local-app-data <isolated-profile>");
   }
   return { localAppData };
+}
+
+export function replayEnvironmentRoot() {
+  return testRoot();
 }
 
 export function sessionPathsAreNotServed(results) {
@@ -153,7 +156,12 @@ async function probeSessionPath(port, path, caFile) {
   return { status: result.status, error: result.error };
 }
 
-export async function runAccessChecks({ stack, a, b, root: projectRoot = root }) {
+export async function runAccessChecks({
+  stack,
+  a,
+  b,
+  root: projectRoot = replayEnvironmentRoot(),
+}) {
   const call = (path, options = {}) => get(`http://127.0.0.1:${GATEWAY_PORT}${path}`, options);
   const checks = [];
   const mark = (name, passed, detail = "") => checks.push(report(name, passed, detail));
@@ -273,24 +281,25 @@ export async function runAccessChecks({ stack, a, b, root: projectRoot = root })
 
 export async function main(argv = process.argv.slice(2)) {
   const { localAppData } = parseArgs(argv);
+  const envRoot = replayEnvironmentRoot();
   let a;
   let b;
   let stack;
   let passed = false;
   try {
     stack = await startReplayStack({
-      root,
+      root: envRoot,
       localAppData,
-      beforeCoreStart: async ({ localAppData: profile, root: projectRoot }) => {
+      beforeCoreStart: async ({ localAppData: profile }) => {
         a = await createTestSession({
-          root: projectRoot,
+          root: envRoot,
           localAppData: profile,
           userId: "access-test-a",
           name: "A",
           email: "a@test.local",
         });
         b = await createTestSession({
-          root: projectRoot,
+          root: envRoot,
           localAppData: profile,
           userId: "access-test-b",
           name: "B",
@@ -298,7 +307,7 @@ export async function main(argv = process.argv.slice(2)) {
         });
       },
     });
-    passed = await runAccessChecks({ stack, a, b, root });
+    passed = await runAccessChecks({ stack, a, b, root: envRoot });
   } catch {
     console.error("Access checks could not complete; no access result was recorded.");
   } finally {

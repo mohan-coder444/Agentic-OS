@@ -104,3 +104,19 @@ export function createLatestGuard() {
     isCurrent: (ticket) => ticket === current,
   };
 }
+
+export function hfTokenNotice(desktop) {
+  const envFile = "backend/services/cookbook/.env";
+  if (desktop) {
+    return {
+      before: "No HuggingFace token set. Add ",
+      envFile,
+      after: " in the selected project folder, then restart Nexus AI.",
+    };
+  }
+  return {
+    before: "No HuggingFace token set — downloads run throttled (~1–2 MB/s). Add ",
+    envFile,
+    after: " and restart the cookbook container for full speed.",
+  };
+}

@@ -1,12 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
 import {
   createLatestGuard,
   deleteDownloadBody,
   downloadedPath,
   downloadJobPath,
   downloadRowState,
+  hfTokenNotice,
   modelLabel,
   removeModelBody,
   servePath,
@@ -120,4 +122,181 @@ test("components_import_the_helpers", () => {
 test("cookbook_component_has_no_unencoded_model_paths", () => {
   const src = readFileSync(new URL("../src/components/Cookbook.jsx", import.meta.url), "utf8");
   assert.ok(!/api\.(get|post|delete)\(`\/cookbook\/(serve|downloaded|download)\/\$\{/.test(src));
+});
+
+// Runs the real handlers from Cookbook.jsx against deferred API calls.
+function cookbookHarness() {
+  const source = readFileSync(new URL("../src/components/Cookbook.jsx", import.meta.url), "utf8");
+  const grab = (name) => source.match(new RegExp(`^  const ${name} = .*?^  };`, "ms"))[0];
+  const calls = [];
+  const events = [];
+  const sandbox = {
+    configuring: null,
+    cfgForm: null,
+    schema: null,
+    error: "",
+    cmd: "",
+    fetchServeCalls: 0,
+    previewGuard: createLatestGuard(),
+    configGuard: createLatestGuard(),
+    servePath,
+    api: {
+      get: (url) => new Promise((resolve, reject) => calls.push({ method: "get", url, resolve, reject })),
+      post: (url, body) => new Promise((resolve, reject) => calls.push({ method: "post", url, body, resolve, reject })),
+    },
+  };
+  Object.assign(sandbox, {
+    setSchema: (v) => { sandbox.schema = v; },
+    setCfgForm: (v) => { sandbox.cfgForm = v; },
+    setCfgCmd: (v) => { sandbox.cmd = v; },
+    setConfiguring: (v) => { sandbox.configuring = v; events.push(["configuring", v]); },
+    setError: (v) => { sandbox.error = v; events.push(["error", v]); },
+    fetchServe: () => { sandbox.fetchServeCalls += 1; },
+  });
+  const handlers = runInNewContext(
+    `${grab("openConfigure")}\n${grab("saveConfigure")}\n${grab("closeConfigure")}\n({ openConfigure, saveConfigure, closeConfigure })`,
+    sandbox
+  );
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const find = (url) => calls.filter((c) => c.url === url);
+  const answerOpen = async (name, cfg, schemaTag) => {
+    const schemaCall = calls.filter((c) => c.url === "/cookbook/serve/options/schema").at(-1);
+    const cfgCall = find(servePath(name, "/config")).at(-1);
+    schemaCall.resolve({ data: { tag: schemaTag } });
+    if (cfg instanceof Error) cfgCall.reject(cfg);
+    else cfgCall.resolve({ data: cfg });
+    await flush();
+  };
+  return { sandbox, handlers, calls, events, flush, find, answerOpen };
+}
+
+const cfgOf = (backend) => ({ backend, port: 8000, options: {} });
+
+test("late_open_for_a_cannot_overwrite_b", async () => {
+  const h = cookbookHarness();
+  // Open A, then B before A answers. Use grabbed schema calls per open in order.
+  const openA = h.handlers.openConfigure("model-a:1");
+  const aSchema = h.calls[0];
+  const aCfg = h.calls[1];
+  const openB = h.handlers.openConfigure("model-b:2");
+  const bSchema = h.calls[2];
+  const bCfg = h.calls[3];
+  bSchema.resolve({ data: { tag: "schema-b" } });
+  bCfg.resolve({ data: cfgOf("ollama") });
+  await openB;
+  aSchema.resolve({ data: { tag: "schema-a" } });
+  aCfg.resolve({ data: cfgOf("vllm") });
+  await openA;
+  assert.equal(h.sandbox.configuring, "model-b:2");
+  assert.equal(h.sandbox.cfgForm.backend, "ollama");
+  assert.equal(h.sandbox.schema.tag, "schema-b");
+  assert.equal(h.sandbox.error, "");
+});
+
+test("late_open_error_for_a_is_suppressed_and_current_error_is_shown", async () => {
+  const h = cookbookHarness();
+  const openA = h.handlers.openConfigure("model-a");
+  const [aSchema, aCfg] = h.calls;
+  const openB = h.handlers.openConfigure("model-b");
+  const [bSchema, bCfg] = h.calls.slice(2);
+  bSchema.resolve({ data: null });
+  bCfg.resolve({ data: cfgOf("ollama") });
+  await openB;
+  aSchema.resolve({ data: null });
+  aCfg.reject(Object.assign(new Error("A failed"), { response: { data: { detail: "A detail" } } }));
+  await openA;
+  assert.equal(h.sandbox.error, "");
+  assert.equal(h.sandbox.configuring, "model-b");
+
+  // The newest open still reports its own failure.
+  const openC = h.handlers.openConfigure("model-c");
+  const [cSchema, cCfg] = h.calls.slice(4);
+  cSchema.resolve({ data: null });
+  cCfg.reject(Object.assign(new Error("C failed"), { response: { data: { detail: "C detail" } } }));
+  await openC;
+  assert.equal(h.sandbox.error, "C detail");
+});
+
+test("close_invalidates_an_open_in_flight", async () => {
+  const h = cookbookHarness();
+  const open = h.handlers.openConfigure("model-a");
+  h.handlers.closeConfigure();
+  h.calls[0].resolve({ data: null });
+  h.calls[1].resolve({ data: cfgOf("ollama") });
+  await open;
+  assert.equal(h.sandbox.configuring, null);
+  assert.equal(h.sandbox.cfgForm, null);
+});
+
+test("late_save_for_a_does_not_close_b_or_show_stale_errors_but_still_refreshes", async () => {
+  const h = cookbookHarness();
+  const openA = h.handlers.openConfigure("model-a");
+  h.calls[0].resolve({ data: null });
+  h.calls[1].resolve({ data: cfgOf("ollama") });
+  await openA;
+  assert.equal(h.sandbox.configuring, "model-a");
+
+  const saveA = h.handlers.saveConfigure();
+  const saveCall = h.calls[2];
+  assert.equal(saveCall.method, "post");
+  assert.equal(saveCall.url, "/cookbook/serve/model-a/config");
+
+  const openB = h.handlers.openConfigure("model-b");
+  h.calls[3].resolve({ data: null });
+  h.calls[4].resolve({ data: cfgOf("ollama") });
+  await openB;
+  assert.equal(h.sandbox.configuring, "model-b");
+
+  saveCall.resolve({ data: { rejected: ["bad-flag"] } });
+  await saveA;
+  assert.equal(h.sandbox.configuring, "model-b");
+  assert.equal(h.sandbox.error, "");
+  assert.equal(h.sandbox.fetchServeCalls, 1);
+});
+
+test("late_save_failure_for_a_is_suppressed_and_current_save_closes_and_refreshes", async () => {
+  const h = cookbookHarness();
+  const openA = h.handlers.openConfigure("model-a");
+  h.calls[0].resolve({ data: null });
+  h.calls[1].resolve({ data: cfgOf("ollama") });
+  await openA;
+  const saveA = h.handlers.saveConfigure();
+  const aCall = h.calls[2];
+  const openB = h.handlers.openConfigure("model-b");
+  h.calls[3].resolve({ data: null });
+  h.calls[4].resolve({ data: cfgOf("ollama") });
+  await openB;
+  aCall.reject(Object.assign(new Error("save A failed"), { response: { data: { detail: "A" } } }));
+  await saveA;
+  assert.equal(h.sandbox.error, "");
+  assert.equal(h.sandbox.configuring, "model-b");
+
+  const saveB = h.handlers.saveConfigure();
+  h.calls[5].resolve({ data: { rejected: [] } });
+  await saveB;
+  assert.equal(h.sandbox.configuring, null);
+  assert.equal(h.sandbox.fetchServeCalls, 1);
+  assert.equal(h.sandbox.error, "");
+});
+
+test("open_and_save_guard_is_separate_from_the_preview_guard", () => {
+  const src = readFileSync(new URL("../src/components/Cookbook.jsx", import.meta.url), "utf8");
+  assert.match(src, /configGuard/);
+  assert.match(src, /previewGuard/);
+});
+
+test("hf_token_notice_is_desktop_specific_and_web_is_unchanged", () => {
+  const text = (n) => `${n.before}HF_TOKEN=hf_… to ${n.envFile}${n.after}`;
+  assert.equal(
+    text(hfTokenNotice(true)),
+    "No HuggingFace token set. Add HF_TOKEN=hf_… to backend/services/cookbook/.env in the selected project folder, then restart Nexus AI."
+  );
+  const desktop = text(hfTokenNotice(true));
+  for (const banned of ["container", "MB/s", "throttled", "speed"]) assert.ok(!desktop.includes(banned), banned);
+  assert.equal(
+    text(hfTokenNotice(false)),
+    "No HuggingFace token set — downloads run throttled (~1–2 MB/s). Add HF_TOKEN=hf_… to backend/services/cookbook/.env and restart the cookbook container for full speed."
+  );
+  const tab = readFileSync(new URL("../src/components/DownloadsTab.jsx", import.meta.url), "utf8");
+  assert.match(tab, /hfTokenNotice\(isDesktop\(\)\)/);
 });

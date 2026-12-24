@@ -7,7 +7,8 @@ import {
 } from "react-icons/hi2";
 import { Badge, Button, EmptyState, Input, Skeleton, cx } from "../ui/primitives";
 import { useConfirm } from "../ui/confirm";
-import { deleteDownloadBody, downloadRowState } from "../ui/cookbookModels";
+import { deleteDownloadBody, downloadRowState, hfTokenNotice } from "../ui/cookbookModels";
+import { isDesktop } from "../ui/desktopBridge";
 
 function fmtBytes(b) {
   if (!b || b <= 0) return "—";
@@ -64,6 +65,7 @@ export default function DownloadsTab({
   onDownload,
 }) {
   const confirm = useConfirm();
+  const tokenNotice = hfTokenNotice(isDesktop());
   const [customRepo, setCustomRepo] = useState("");
   const [customFilter, setCustomFilter] = useState("*Q4_K_M*");
 
@@ -121,10 +123,10 @@ export default function DownloadsTab({
         <div className="flex items-start gap-2 rounded-lg border border-line bg-surface px-3 py-2 text-[11px] leading-relaxed text-warn">
           <HiOutlineExclamationTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
           <span>
-            No HuggingFace token set — downloads run throttled (~1–2 MB/s). Add{" "}
+            {tokenNotice.before}
             <span className="mono">HF_TOKEN=hf_…</span> to{" "}
-            <span className="mono">backend/services/cookbook/.env</span> and restart the cookbook
-            container for full speed.
+            <span className="mono">{tokenNotice.envFile}</span>
+            {tokenNotice.after}
           </span>
         </div>
       )}

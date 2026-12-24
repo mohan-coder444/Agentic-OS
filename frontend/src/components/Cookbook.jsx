@@ -106,6 +106,9 @@ export default function Cookbook() {
   const previewGuardRef = useRef(null);
   if (!previewGuardRef.current) previewGuardRef.current = createLatestGuard();
   const previewGuard = previewGuardRef.current;
+  const configGuardRef = useRef(null);
+  if (!configGuardRef.current) configGuardRef.current = createLatestGuard();
+  const configGuard = configGuardRef.current;
 
   const fetchModels = useCallback(
     async (fresh = false) => {
@@ -233,13 +236,16 @@ export default function Cookbook() {
     }
   };
 
+  // Open, save and close share one guard: only the newest of them may touch the modal state.
   const openConfigure = async (name) => {
     previewGuard.invalidate();
+    const ticket = configGuard.begin();
     try {
       const [sRes, cRes] = await Promise.all([
         api.get("/cookbook/serve/options/schema").catch(() => ({ data: null })),
         api.get(servePath(name, "/config")),
       ]);
+      if (!configGuard.isCurrent(ticket)) return;
       if (sRes.data) setSchema(sRes.data);
       const cfg = cRes.data;
       const saved = cfg.options || {};
@@ -257,13 +263,14 @@ export default function Cookbook() {
       setCfgCmd("");
       setConfiguring(name);
     } catch (e) {
-      setError(e.response?.data?.detail || e.message);
+      if (configGuard.isCurrent(ticket)) setError(e.response?.data?.detail || e.message);
     }
   };
 
   const saveConfigure = async () => {
     if (!configuring || !cfgForm) return;
     previewGuard.invalidate();
+    const ticket = configGuard.begin();
     const options = {};
     for (const [k, on] of Object.entries(cfgForm.enabled)) {
       if (on) options[k] = cfgForm.values[k];
@@ -274,19 +281,21 @@ export default function Cookbook() {
         port: cfgForm.port,
         options,
       });
+      // The save reached the server, so the list refreshes even if the modal moved on.
+      fetchServe();
+      if (!configGuard.isCurrent(ticket)) return;
       if (r.data.rejected?.length) setError(`Unknown flags ignored: ${r.data.rejected.join(", ")}`);
       setConfiguring(null);
-      fetchServe();
     } catch (e) {
-      setError(e.response?.data?.detail || e.message);
+      if (configGuard.isCurrent(ticket)) setError(e.response?.data?.detail || e.message);
     }
   };
 
   const closeConfigure = () => {
     previewGuard.invalidate();
+    configGuard.invalidate();
     setConfiguring(null);
   };
-
   // A response only applies while no backend or port change, close or newer request came after it.
   const previewCommand = async (clear) => {
     if (clear === "") {

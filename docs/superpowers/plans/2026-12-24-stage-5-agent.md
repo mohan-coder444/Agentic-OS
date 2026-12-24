@@ -167,6 +167,7 @@ Originals already cover `/agent/run`, `/upload`, `/vector/ingest|search|docs`, `
 - [ ] **Step 2:** Run; expect FAIL. Implement; expect PASS.
 - [ ] **Step 3:** Commit `feat(stage5): Chroma export, vector import and comparison`.
 - [ ] **Step 4 (owner gate):** Ask before reading the live Chroma on 8100. Export to `D:\AisOS-projects\Nexus-Stage2-Runtime\stage5-export\`, import into an isolated vectors dir, run `compare-vectors.mjs` against a core started on 18107 with that dir. Record counts in the task report only.
+- [ ] **Step 5 (owner approved 2026-12-24):** Keep strict comparison as the default. Test and run `--verify-equivalence` to report strict matches, equivalent results and failures separately. Require owner-scoped IDs, identical ordered text from Chroma and Rust matching the export, and an absolute squared L2 gap below 0.00001 for each differing ID pair using f32 arithmetic. Any other difference blocks migration.
 
 ### Task 9: Stage 5 replay starter and Half gate
 

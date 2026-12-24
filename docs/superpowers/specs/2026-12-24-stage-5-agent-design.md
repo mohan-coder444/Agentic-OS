@@ -125,7 +125,12 @@ imported, and access checks 5a-6b pass (`frontend/scripts/verify-access-control.
 - Import (Rust, one command, like the Stage 4 Cookbook import): validates the manifest,
   refuses a conflicting existing store (exit 3, nothing changed), writes the store.
 - Proof: a fixed set of query vectors taken from the exported embeddings is run against
-  Chroma and the imported store; top-3 ids must match for every user. Recorded in
+  Chroma and the imported store. Report strict ordered top-3 ID matches for every
+  user. The owner approved a narrow exception on 2026-12-24 for duplicate text:
+  `--verify-equivalence` must confirm ownership, identical ordered document text
+  from both services matching the export, and an absolute difference below
+  0.00001 in squared L2 distance for each differing pair (f32 arithmetic).
+  Record strict matches, equivalent results and failures separately in
   `rust/stage5/RESULTS.md` with counts only, no document text.
 
 ### Agent sidecar

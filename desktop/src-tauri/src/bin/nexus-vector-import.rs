@@ -59,9 +59,7 @@ fn run(args: impl IntoIterator<Item = String>) -> Result<ImportOutcome, (i32, &'
         Err(VectorError::Conflict) => {
             Err((3, "the vector store holds other records; nothing changed"))
         }
-        Err(VectorError::Unavailable) => {
-            Err((3, "the vector store cannot be read; nothing changed"))
-        }
+        Err(VectorError::Unavailable) => Err((3, "the vector store is unavailable")),
         Err(_) => Err((2, "the export is invalid")),
     }
 }
@@ -91,7 +89,9 @@ fn read_export(dir: &Path) -> Result<ImportFile, (i32, &'static str)> {
             .sha256
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    if !lowercase_hex || manifest.embedder != EMBEDDER {
+    // This migration always carries the existing cortex records; an empty
+    // export means the export went wrong.
+    if !lowercase_hex || manifest.embedder != EMBEDDER || manifest.count == 0 {
         return Err((2, "invalid manifest"));
     }
     let bytes = std::fs::read(dir.join(EXPORT_FILE)).map_err(|_| (2, "missing export file"))?;

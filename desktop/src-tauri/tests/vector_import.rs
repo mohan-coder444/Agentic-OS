@@ -227,6 +227,32 @@ fn invalid_exports_exit_2_without_writing() {
 }
 
 #[test]
+fn empty_export_exit_2_before_store_access() {
+    let export = write_export("zero", &export_body("cortex_docs", 3, json!([])), None);
+    // A regular file where the store would be: touching it would exit 3.
+    let vectors = temp_dir("zero-vectors").join("not-a-dir");
+    std::fs::write(&vectors, b"keep").unwrap();
+    let output = run(&export, &vectors);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_quiet(&output);
+    assert_eq!(std::fs::read(&vectors).unwrap(), b"keep");
+}
+
+#[test]
+fn vectors_dir_that_is_a_file_exit_3_and_unchanged() {
+    let vectors = temp_dir("file-vectors").join("not-a-dir");
+    std::fs::write(&vectors, b"keep").unwrap();
+    let output = run(&good_export("file"), &vectors);
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).trim(),
+        "the vector store is unavailable"
+    );
+    assert_quiet(&output);
+    assert_eq!(std::fs::read(&vectors).unwrap(), b"keep");
+}
+
+#[test]
 fn missing_files_and_bad_arguments_exit_2() {
     let empty = temp_dir("empty-export");
     let vectors = temp_dir("empty-vectors");

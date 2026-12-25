@@ -1,6 +1,6 @@
 # Stage 5: agent sidecar and embedded vectors
 
-Status: built and gated locally on 2026-12-25. The live app has not been switched: the live transition, the rollback exercise, the merge and the push have not been done, and each needs its own owner authorization. Design: [Stage 5 design](../../docs/superpowers/specs/2026-12-24-stage-5-agent-design.md). Plan: [Stage 5 plan](../../docs/superpowers/plans/2026-12-24-stage-5-agent.md).
+Status: complete locally on 2026-12-25. The owner switched the real runtime to Stage 5, ran the rollback exercise (passed) and switched forward again. `rust/migration-design` is fast-forwarded locally from `b07db27` to this branch. Nothing is pushed. Design: [Stage 5 design](../../docs/superpowers/specs/2026-12-24-stage-5-agent-design.md). Plan: [Stage 5 plan](../../docs/superpowers/plans/2026-12-24-stage-5-agent.md).
 
 ## What changed
 
@@ -45,11 +45,11 @@ The cause of the first-pass failures is unconfirmed. The replay script keeps no 
 | Condition | Evidence |
 |---|---|
 | Agent recording replays at 100% | 22/22 twice at `616c8d6`. The suite was recorded against RC3 (two identical runs). |
-| Chroma export imported | 35 records exported from the live ChromaDB (read-only) on 2026-12-24, with Odysseus backups of 3, 0 and 59 records. Imported into an isolated store. The live store import is part of the transition. |
+| Chroma export imported | 35 records exported from the live ChromaDB (read-only) on 2026-12-24, with Odysseus backups of 3, 0 and 59 records. Imported into an isolated store. The live transition later exported and imported 35 records into the live store. |
 | Imported store ranks as Chroma does | 35 queries: 27 strict matches, 8 equivalent, 0 failures with `--verify-equivalence` (owner-approved rule for duplicate text), on the `7803927` binary. Strict mode alone reports 27 identical and fails. |
 | Access checks | 15/15, database reset OK, secret scan 0 matches. Step 8 expects the core key guard's 403 (owner decision, `1fa873e`). |
 
-The ledger records no rerun of the vector comparison or the access checks after the later fixes.
+The ledger records no rerun of the access checks after the later fixes. The vector comparison ran again during the live transition (see below).
 
 ## Proof windows
 
@@ -103,7 +103,51 @@ A separate window on the same revision, 30 requests each. The live containers we
 
 - The container figure is `docker stats` (cgroup) and the sidecar figure is the Windows working set. They are not the same metric.
 - The sidecar was one process, and port 8003 closed after each stop. It had been built 21 minutes before the window, so neither start was from a fresh build.
-- How much the Docker VM shrinks cannot be measured until the live switch.
+- The Docker VM memory after the live switch was not measured.
+
+## Live transition and rollback exercise (2026-12-25)
+
+The owner authorized the live transition, the rollback exercise and a local merge into `rust/migration-design`. A push needs a new request.
+
+### Before the switch
+
+The final Stage 4 exe (SHA-256 `8D9D7484E243EA8EFA991EB7DA7431EC51A174B29BC53DBBC2E88FA8A7D20D5B`) existed only in the build folder, and Stage 5 builds had overwritten it. The runtime's `rollback\stage4` holds an older build (`4F18080E...`, from before the Docker PATH and download fixes). The final build was rebuilt from `82a709e` source into `C:\nexus-target\stage4-rollback`: 34,042,368 bytes, SHA-256 `1632FE0D5E895EE34E4EB9E081154C376C4C2D484118BA41A67222CDBFF7AADC`.
+
+Lesson for later stages: copy the release exe out of the shared build folder before the next stage builds into it.
+
+### Transition
+
+1. The old agent was stopped, and port 8003 was free.
+2. Export into `<runtime>\stage5-export-live`: `cortex_docs: 35; odysseus collections: 3`.
+3. Import: 35 records.
+4. Comparison: 35 queries, 25 strict matches, 10 equivalent, 0 failures.
+5. `<runtime>\rollback\stage5` got the rebuilt Stage 4 exe, the Compose pair and `SHA256.txt`.
+6. The branch Compose file was installed, and Redis and ChromaDB were stopped, not removed.
+7. The owner started the Stage 5 app and signed in. The owner confirmed that an old chat recalled earlier chats and that asking about an uploaded document worked. PDF uploads in Stage 5 grew the vector store.
+8. The app process owned 4321, 8001, 8002 and 8004-8007, and the sidecar's Node process owned 8003. Docker ran only the unrelated n8n container. The Ollama list was unchanged, and `agent.log` had no error lines.
+
+A later check found all 35 imported record ids still present among 67 records. The comparison in step 4 is the direct check of the imported vectors. No app-level retrieval of a pre-switch document was isolated, because only the document search routes query the store.
+
+### Rollback exercise: passed
+
+- The Compose pair was restored from `rollback\stage5`, and its hashes matched.
+- The Stage 4 exe started, and Start services brought up the agent, Redis and ChromaDB.
+- The owner signed in, and an old chat opened.
+- ChromaDB still held 35 `cortex_docs` records, and the Stage 5 store was untouched.
+
+### Switch forward
+
+The containers were stopped, the branch Compose file restored, the release hash rechecked and the Stage 5 app started. The owner got a chat reply. 8004 `/api` and gateway `/cookbook/api` answered 200.
+
+### Live findings
+
+| Finding | Cause | Fix |
+|---|---|---|
+| `docker compose up -d` in the rollback steps failed with `required variable NEXUS_COOKBOOK_CA_FILE is missing a value` | Only the app sets that variable | `924dee9` (rollback note) |
+| The switch-forward advice (move the store aside and import again) would have lost Stage 5 documents | The advice in the rollback note was wrong | `924dee9` and `ce4cb01` |
+| During the rollback the app said "The PDF model is unavailable right now" | The old agent log showed a Mistral HTTP 429 rate limit (code 1300). `pdf.agent.js` and `router.js` are unchanged since Stage 4, so the migration did not cause it. | No fix. Note that Auto routing sends a text-only "explain about the pdf" to the PDF maker, while attaching a file selects document search. |
+| While Start services was running, the start screen showed "The agent service is not running. Cookbook forwarding is disabled: The Cookbook service could not start." Cookbook answered 200 afterwards. | The message and the initial failed state also exist in Stage 4 code | Not fixed |
+| The start screen still says the agent runs in Docker (`frontend/src/components/ServicesGate.jsx:130`) | The text was not updated for the sidecar | Open. Not changed, because a change needs a new release build. |
 
 ## Reviews
 
@@ -142,9 +186,7 @@ The owner accepted these.
 
 ## What remains
 
-Each step needs separate owner authorization.
-
-1. The live transition, per [transition/README.md](transition/README.md). Redis and ChromaDB are stopped, not removed.
-2. The rollback exercise.
-3. The merge into `rust/migration-design`.
-4. The push.
+- The push, which needs a new request from the owner.
+- Deleting the stopped containers and their volumes, which needs separate approval.
+- The Docker VM memory after the switch was not measured.
+- The local merge does not remain: `rust/migration-design` is fast-forwarded locally from `b07db27` to this branch, and nothing is pushed.

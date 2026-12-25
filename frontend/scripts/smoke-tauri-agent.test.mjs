@@ -4,12 +4,14 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import {
   RETIRE_CALL,
+  START_WAIT_MS,
   checkStart,
   checkStop,
   isAgentHealthy,
   missingSidecarFiles,
   projectCallsFrom,
   syntheticAgentEnv,
+  withDeadline,
 } from "./smoke-tauri-agent.mjs";
 
 test("the synthetic agent env is closed loopback only and holds no real secret", () => {
@@ -65,4 +67,14 @@ test("isAgentHealthy needs 200 and the agent's greeting", () => {
   assert.equal(isAgentHealthy({ status: 200, body: '{"message":"Hello from Chat"}' }), false);
   assert.equal(isAgentHealthy({ status: 403, body: "Hello from Agent" }), false);
   assert.equal(isAgentHealthy(null), false);
+});
+
+test("the start wait outlasts the app's 120 s health wait", () => {
+  assert.ok(START_WAIT_MS > 120_000);
+});
+
+test("withDeadline passes a value through and fails a call that never answers", async () => {
+  assert.equal(await withDeadline(Promise.resolve("ok"), 1000, "start"), "ok");
+  await assert.rejects(withDeadline(new Promise(() => {}), 30, "start"), /start did not answer within 30ms/);
+  await assert.rejects(withDeadline(Promise.reject(new Error("boom")), 1000, "start"), /boom/);
 });

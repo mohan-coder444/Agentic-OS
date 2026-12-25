@@ -8,6 +8,19 @@ export const RETIRE_CALL = "compose|rm|-sf|gateway|auth|chat|cookbook";
 export const STOP_CALL = "compose|stop";
 export const AGENT_HEALTH_BODY = "Hello from Agent";
 
+// Start services returns only after the agent is healthy, and the app waits
+// up to 120 s for a cold Node start (sidecar.rs HEALTH_TIMEOUT). The smoke
+// waits longer, so a slow start is the app's verdict and never the smoke's.
+export const START_WAIT_MS = 150_000;
+
+// `promise`, failed with a clear message when it has not settled in `ms`.
+export function withDeadline(promise, ms, label) {
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} did not answer within ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
+}
 // The temp project's backend/services/agent/.env. Synthetic values only; the
 // URIs are closed loopback endpoints that are never contacted. REDIS_URL and
 // CHROMA_URL are Docker-era keys the app must drop before the agent starts,

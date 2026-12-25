@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nexus_desktop::sidecar::{
-    AgentEnv, LaunchSpec, Sidecar, SidecarError, SidecarPaths, StartOptions, agent_env, locate_in,
-    start_with,
+    AGENT_PORT, AgentEnv, HEALTH_TIMEOUT, LaunchSpec, Sidecar, SidecarError, SidecarPaths,
+    StartOptions, agent_env, locate_in, start_with,
 };
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -269,6 +269,89 @@ async fn health_timeout_is_unhealthy() {
     );
 }
 
+#[test]
+fn the_default_health_wait_covers_a_cold_node_start() {
+    // A cold Node start (24,888 files, real-time scanning) took over 30 s.
+    assert_eq!(HEALTH_TIMEOUT, Duration::from_secs(120));
+    assert_eq!(StartOptions::default().health_timeout, HEALTH_TIMEOUT);
+    assert_eq!(StartOptions::default().port, AGENT_PORT);
+}
+
+#[tokio::test]
+async fn a_slow_listener_is_unhealthy_only_when_the_wait_is_shorter_than_its_start() {
+    let slow = ("FAKE_NODE_MODE", "delay-ms=2500".to_string());
+    let beacon = free_port();
+    let port = free_port();
+    let dir = temp_dir("slow-listen");
+    let started = Instant::now();
+    let short = start_with(
+        &fake_paths("slow-listen-short"),
+        &env(
+            port,
+            &[slow.clone(), ("FAKE_NODE_BEACON_PORT", beacon.to_string())],
+        ),
+        &dir.join("agent.log"),
+        options(port, Duration::from_secs(1)),
+    )
+    .await;
+    assert_eq!(short.err(), Some(SidecarError::Unhealthy));
+    assert!(started.elapsed() < Duration::from_secs(6));
+    assert!(
+        wait_until_closed(beacon, Duration::from_secs(5)),
+        "the slow child is killed when the wait runs out"
+    );
+    assert!(!answers(port), "nothing listens after the kill");
+
+    let handle = start_with(
+        &fake_paths("slow-listen-long"),
+        &env(port, &[slow]),
+        &dir.join("agent.log"),
+        options(port, Duration::from_secs(20)),
+    )
+    .await
+    .expect("a longer wait lets the slow start finish");
+    assert!(answers(port));
+    handle.stop(Duration::from_secs(2)).await;
+    assert!(wait_until_closed(port, Duration::from_secs(3)));
+}
+
+#[tokio::test]
+async fn stop_ends_a_start_that_is_waiting_on_a_long_health_wait() {
+    let port = free_port();
+    let beacon = free_port();
+    let folder = temp_dir("stop-long-wait-folder");
+    let sidecar = Arc::new(Sidecar::new());
+    let ticket = sidecar.ticket();
+    let mut launch = spec(
+        "stop-long-wait",
+        &folder,
+        port,
+        &[
+            ("FAKE_NODE_MODE", "never-healthy".to_string()),
+            ("FAKE_NODE_BEACON_PORT", beacon.to_string()),
+        ],
+    );
+    launch.options = options(port, Duration::from_secs(120));
+    let task = tokio::spawn({
+        let sidecar = sidecar.clone();
+        async move { sidecar.launch(&ticket, launch).await }
+    });
+    assert!(
+        wait_for(beacon, Duration::from_secs(10)).await,
+        "child started"
+    );
+    // Stop lands well inside the 120 s wait and ends it at once.
+    let started = Instant::now();
+    sidecar.stop(Duration::from_secs(5)).await;
+    assert!(started.elapsed() < Duration::from_secs(4));
+    let result = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("the start ends with the stop")
+        .unwrap();
+    assert_eq!(result, Err(SidecarError::Cancelled));
+    assert!(wait_until_closed(beacon, Duration::from_secs(3)));
+    assert_eq!(sidecar.failure(), None);
+}
 #[tokio::test]
 async fn stop_is_bounded_when_child_ignores_signal() {
     let port = free_port();

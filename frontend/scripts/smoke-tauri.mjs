@@ -39,12 +39,14 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   AGENT_PORT,
+  START_WAIT_MS,
   checkStart,
   checkStop,
   isAgentHealthy,
   missingSidecarFiles,
   projectCallsFrom,
   syntheticAgentEnv,
+  withDeadline,
 } from "./smoke-tauri-agent.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -591,7 +593,9 @@ async function main() {
     mkdirSync(join(project, "backend", "services", "agent"), { recursive: true });
     writeFileSync(join(project, "backend", "services", "agent", ".env"), syntheticAgentEnv());
     writeFileSync(join(profile, "settings.json"), JSON.stringify({ projectFolder: project }, null, 2));
-    const started = await page.evaluate(() => window.nexus.startServices());
+    // Start returns after the agent is healthy, which can take the app's whole
+    // 120 s wait on a cold Node start; page.evaluate has no timeout of its own.
+    const started = await withDeadline(page.evaluate(() => window.nexus.startServices()), START_WAIT_MS, "startServices()");
     // While started, the bundled agent answers its own /api on 8003.
     const agentUp =
       agentMode === "free" && started.code === "started"

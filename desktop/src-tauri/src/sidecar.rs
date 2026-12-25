@@ -24,8 +24,10 @@ use tokio_util::sync::CancellationToken;
 
 /// The agent's fixed loopback port.
 pub const AGENT_PORT: u16 = 8003;
-/// How long the app waits for the agent's health route after starting it.
-pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the app waits for the agent's health route after starting it. A
+/// cold Node start (24,888 files, real-time scanning) has taken over 30 s, so
+/// the wait is generous; Stop, exit and a folder change end it at once.
+pub const HEALTH_TIMEOUT: Duration = Duration::from_secs(120);
 /// The bound the app gives a sidecar stop, including at app exit.
 pub const STOP_BOUND: Duration = Duration::from_secs(10);
 /// The agent log's size cap; one rotated file of the same size is kept.

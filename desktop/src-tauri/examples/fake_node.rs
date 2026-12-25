@@ -5,6 +5,7 @@
 // serve (default)  answer every request on 127.0.0.1:PORT with 200
 // exit-after-ms=N  serve, then exit with code 3 after N ms
 // never-healthy    never bind PORT
+// delay-ms=N        bind PORT only after N ms (a cold Node start), then serve
 // flood            write FAKE_NODE_FLOOD_MIB MiB to stdout, then serve
 // grandchild       start a copy in `beacon` mode, then serve
 // beacon           only listen on FAKE_NODE_BEACON_PORT
@@ -116,6 +117,9 @@ fn main() {
             std::thread::sleep(Duration::from_millis(ms));
             std::process::exit(3);
         });
+    }
+    if let Some(ms) = mode.strip_prefix("delay-ms=") {
+        std::thread::sleep(Duration::from_millis(ms.parse().expect("ms")));
     }
     let port: u16 = std::env::var("PORT")
         .ok()

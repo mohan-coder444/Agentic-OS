@@ -33,8 +33,8 @@ The Stage 5 store folder is left untouched, so nothing is lost.
 There is no reverse export (store file to ChromaDB): `nexus-vector-import`
 accepts only `--export` and `--vectors-dir`. On 2026-12-25 the owner accepted
 this gap for Stage 5 instead of the reverse export the design planned. If the
-newer documents are needed after a rollback, copy the store folder aside and
-re-ingest them through the Stage 4 app.
+newer documents are needed after a rollback, upload their original files again
+through the Stage 4 app, and leave the store folder where it is.
 
 ## After a rollback
 
@@ -58,6 +58,7 @@ re-ingest them through the Stage 4 app.
      Don't remove them.
   3. Copy the branch's `docker-compose.yml` back into the runtime folder.
   4. Start the Stage 5 app and click **Start services**.
-- If documents were uploaded while rolled back, they exist only in ChromaDB. The
-  importer can't merge them (it exits 3 on a store with other records), so upload
-  them again through the Stage 5 app.
+- If new documents were uploaded while rolled back, they exist only in ChromaDB.
+  The importer can't merge them (it exits 3 on a store with other records), so
+  upload them again through the Stage 5 app. Files first added in Stage 5 are
+  already in the store, even if you uploaded them again while rolled back.

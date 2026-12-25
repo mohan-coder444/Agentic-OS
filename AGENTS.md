@@ -1,17 +1,27 @@
 # Nexus AI Rust migration: session rules
 
 This checkout (`rust/migration-design`) holds the Nexus AI migration from
-Electron and Docker to a Tauri app with an integrated Rust backend. Stages 0-4
-are complete locally. Stage 5 (agent and embedded vectors) is next.
+Electron and Docker to a Tauri app with an integrated Rust backend. Stages 0-5
+are complete, and Stage 5 (agent and embedded vectors) has been live since
+2026-12-25. Stage 6 (key server) is next.
 
 ## Before doing anything
 
-1. Read `rust/HANDOFF-STAGE5.md`. It lists the standing rules, decisions,
-   paths, ports, build settings, gates, models and open issues.
-2. Read the Obsidian notes in `D:\AisOS\atlas\agentic-tools\Nexus Ai`, starting
-   with `Nexus Ai.md` and `2026-12-24 - Stage 5 Handoff.md`.
-3. For background on a decision, read the stage design and results documents
+1. Read `rust/stage5/RESULTS.md` for the current state.
+2. Read `rust/HANDOFF-STAGE5.md` for the standing rules, decisions, paths,
+   ports, build settings, gates, models and open issues. It was written before
+   Stage 5, so its status and live state are out of date.
+3. Read the Obsidian notes in `D:\AisOS\atlas\agentic-tools\Nexus Ai`, starting
+   with `Nexus Ai.md` and `2026-12-24 - Stage 5 Results - Agent.md`.
+4. For background on a decision, read the stage design and results documents
    under `docs/superpowers/` and `rust/stage*/RESULTS.md`.
+
+## Replay tests
+
+Set `NEXUS_TEST_ROOT` to `D:\AisOS-projects\temp-ais\nexus-test-root` before
+running any replay suite. The recorded sessions are signed with a retired
+`JWT_SECRET` that only that folder holds; the live project folder has a new one.
+The folder also holds real keys, so never commit or share it.
 
 ## How to work
 

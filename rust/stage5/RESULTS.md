@@ -1,6 +1,6 @@
 # Stage 5: agent sidecar and embedded vectors
 
-Status: complete locally on 2026-12-25. The owner switched the real runtime to Stage 5, ran the rollback exercise (passed) and switched forward again. `rust/migration-design` is fast-forwarded locally from `b07db27` to this branch. Nothing is pushed. Design: [Stage 5 design](../../docs/superpowers/specs/2026-12-24-stage-5-agent-design.md). Plan: [Stage 5 plan](../../docs/superpowers/plans/2026-12-24-stage-5-agent.md).
+Status: complete locally on 2026-12-25. The owner switched the real runtime to Stage 5, ran the rollback exercise (passed) and switched forward again. `rust/migration-design` was fast-forwarded from `b07db27` to this branch and pushed to GitHub as a new branch on 2026-12-25; `main` is unchanged. Design: [Stage 5 design](../../docs/superpowers/specs/2026-12-24-stage-5-agent-design.md). Plan: [Stage 5 plan](../../docs/superpowers/plans/2026-12-24-stage-5-agent.md).
 
 ## What changed
 
@@ -107,7 +107,7 @@ A separate window on the same revision, 30 requests each. The live containers we
 
 ## Live transition and rollback exercise (2026-12-25)
 
-The owner authorized the live transition, the rollback exercise and a local merge into `rust/migration-design`. A push needs a new request.
+The owner authorized the live transition, the rollback exercise and a local merge into `rust/migration-design`. The owner asked for the push separately, later the same day. Before it, the new commits were scanned for secrets, and `JWT_SECRET` was changed because recorded test sessions were signed with it. All four replay suites then passed once (98/98, 25/25, 10/10, 22/22). `AGENTS.md` gives the replay test setting that follows from the change.
 
 ### Before the switch
 
@@ -186,7 +186,5 @@ The owner accepted these.
 
 ## What remains
 
-- The push, which needs a new request from the owner.
 - Deleting the stopped containers and their volumes, which needs separate approval.
 - The Docker VM memory after the switch was not measured.
-- The local merge does not remain: `rust/migration-design` is fast-forwarded locally from `b07db27` to this branch, and nothing is pushed.

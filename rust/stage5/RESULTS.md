@@ -1,0 +1,149 @@
+# Stage 5: agent sidecar and embedded vectors
+
+Status: built and gated locally on 2026-12-25. The live app has not been switched: the live transition, the rollback exercise, the merge and the push have not been done, and each needs its own owner authorization. Design: [Stage 5 design](../../docs/superpowers/specs/2026-12-24-stage-5-agent-design.md). Plan: [Stage 5 plan](../../docs/superpowers/plans/2026-12-24-stage-5-agent.md).
+
+## What changed
+
+- Embedded vectors in the Rust core replace ChromaDB. The collection `cortex_docs` lives in `%LOCALAPPDATA%\Nexus AI\Vectors`, and existing embeddings are imported without re-embedding. Search is exact squared L2, filtered by user. The sidecar reaches the store through keyed loopback routes on 8007.
+- Auth sessions move from Redis into the core and persist to `%LOCALAPPDATA%\Nexus AI\Sessions\sessions.json` (7-day TTL). Existing Redis sessions are not imported, so the owner signs in once after the transition.
+- The agent runs as a bundled Node 22 sidecar that the app starts, watches and stops, on port 8003 on both loopbacks. It runs without `REDIS_URL`, so agent memory and rate limits stay in the process.
+- The app no longer starts the `agent`, `redis` or `chromadb` containers. Compose keeps them behind the `legacy` profile. Docker is needed to verify an attendance build.
+
+## Final revision and binary
+
+- Revision: `616c8d6` on `rust/stage-5-agent`, 51 commits after `rust/migration-design` (`b07db27`).
+- Release exe: `C:\nexus-target\stage3\release\nexus-ai-desktop.exe`, SHA-256 `46DCFB3803FB4DFF8B147D2B1EB30E96E10E80967842D21E5240741159E5D735`.
+- Final check passed: frontend build, fmt, Rust tests 884 passed and 3 ignored, strict Clippy, release build, replay build and sidecar build.
+- Node tests run from the repository root at `616c8d6`: 163/163.
+
+## Replays at `616c8d6`
+
+First pass, one run per suite:
+
+| Suite | Result |
+|---|---|
+| Originals | 92/98. Cases 018-023 failed with `db dump failed: exit code: 1`, so the database state was not compared. |
+| Stage 3 extras | The run errored: `flow case 205-chat-conversations-create-urlencoded: expected flow status 201, got 500` |
+| Stage 4 extras | 10/10 |
+| Stage 5 extras | 22/22 |
+
+Second pass, two consecutive runs per suite:
+
+| Suite | Result |
+|---|---|
+| Originals (98 cases) | 98/98 twice, plus the Cookbook comparison with all 25 cases passing |
+| Stage 3 extras (25 cases) | 25/25 twice |
+| Stage 4 extras (10 cases) | 10/10 twice |
+| Stage 5 extras (22 cases) | 22/22 twice |
+
+Secret scans: 19 secrets checked, 0 matches.
+
+The cause of the first-pass failures is unconfirmed. The replay script keeps no core logs. A transient outage of the remote record database is suspected, because both failures depend on it, but this is not proven.
+
+## Stage done condition
+
+| Condition | Evidence |
+|---|---|
+| Agent recording replays at 100% | 22/22 twice at `616c8d6`. The suite was recorded against RC3 (two identical runs). |
+| Chroma export imported | 35 records exported from the live ChromaDB (read-only) on 2026-12-24, with Odysseus backups of 3, 0 and 59 records. Imported into an isolated store. The live store import is part of the transition. |
+| Imported store ranks as Chroma does | 35 queries: 27 strict matches, 8 equivalent, 0 failures with `--verify-equivalence` (owner-approved rule for duplicate text), on the `7803927` binary. Strict mode alone reports 27 identical and fails. |
+| Access checks | 15/15, database reset OK, secret scan 0 matches. Step 8 expects the core key guard's 403 (owner decision, `1fa873e`). |
+
+The ledger records no rerun of the vector comparison or the access checks after the later fixes.
+
+## Proof windows
+
+The owner approved each window. The live containers were stopped for the proof and restored afterwards.
+
+| Window | Revision | Result |
+|---|---|---|
+| 1 | `bd7e531` | Aborted before anything was stopped. The script checked port 8003 while the live agent still held it. |
+| 2 | `bd7e531` | Failed: smoke PASS 45, SKIP 0, FAIL 3 (agent health timeout and a reload-lease race). Attendance was not run. |
+| Pass | `b962536` | Smoke PASS 57, SKIP 2, FAIL 0. Attendance 29 passed, 0 failed, 0 blocked. |
+| Final pass | `616c8d6` | Smoke PASS 57, SKIP 2, FAIL 0. Attendance 29 passed, 0 failed, 0 blocked. |
+
+Fixes for the failed window:
+
+- `5ce41a8` raises the agent health timeout to 120 s. The likely cause was a slow cold Node start (18-41 s observed against 3.4 s warm, with Defender scanning suspected). It was not reproduced on demand.
+- `dd42bd5` keeps the bridge lease claim open for 2 s after page load. The page-load event could close the claim window before the bridge script claimed it (1 of 6 release runs). The race existed before Stage 5.
+
+Final evidence folder: `.superpowers/sdd/2026-12-24-stage-5-agent/proof-a70e056b-1dff-4282-87cf-489e518b5e33`. Live set `b0dc333d8c1b 04d0a9fb3a0e b2e3776f1e4b` restored.
+
+## Measurements
+
+Measured at `b962536`, not at the final revision.
+
+### App, compared with Stage 4
+
+`rust/stage0/measure.ps1`, two runs each. In the Stage 5 runs the three live containers were still up and Start was not clicked, so the sidecar was not running and the container figures describe the old stack.
+
+| | Stage 5 run 1 | Stage 5 run 2 | Stage 4 run 1 | Stage 4 run 2 |
+|---|---|---|---|---|
+| App working set, sum (MB) | 425.8 | 429.5 | 428.5 | 432.6 |
+| App processes | 7 | 7 | 7 | 7 |
+| Time to window (s) | 1.49 (cold) | 1.29 | 1.66 (cold) | 0.62 |
+| Gateway median / p90 (ms) | 0.6 / 1.2 | 0.3 / 0.3 | 0.3 / 0.4 | 0.2 / 0.5 |
+| Containers (MB) | 142.6 (3) | 143.0 (3) | 140.4 (3) | 140.4 (3) |
+| Docker running total (MB) | 1480.4 | 1414.3 | 1750.7 | 1605.3 |
+| vmmemWSL (MB) | 1096.8 | 1031.8 | 1388.1 | 1250.8 |
+| Free RAM, all running (MB) | 527 | 814 | 911 | 2357 |
+| Ollama warm response (s) | 1.56 | 1.46 | 1.41 | 1.38 |
+
+The Stage 5 release exe was 34,797,568 bytes at `b962536`. The Stage 4 exe was 34,042,368 bytes.
+
+### Agent: sidecar against the live container
+
+A separate window on the same revision, 30 requests each. The live containers were restored afterwards.
+
+| | Live container | Sidecar run 1 | Sidecar run 2 |
+|---|---|---|---|
+| Memory (MB) | 128.6 | 131.9 | 130.6 |
+| `/api` median / p90 (ms) | 1.3 / 2.0 | 0.5 / 0.8 | 0.5 / 0.7 |
+| Start time (s) | not measured | 9.33 | 3.08 |
+
+- The container figure is `docker stats` (cgroup) and the sidecar figure is the Windows working set. They are not the same metric.
+- The sidecar was one process, and port 8003 closed after each stop. It had been built 21 minutes before, and start times have a resolution of about 1 s.
+- How much the Docker VM shrinks cannot be measured until the live switch.
+
+## Reviews
+
+Each task was reviewed independently. The main rounds that led to fixes:
+
+| Area | Finding | Fix |
+|---|---|---|
+| Vector store | Separate store handles and import could overwrite each other | `8823569` |
+| Core sessions | Unreadable files, missing profile and failed revocations | `1e69a8f` |
+| Agent desktop mode | Bind addresses, startup failure and test stability | `9e604f3`, `d64d799` |
+| Sidecar lifecycle | Stop during Start, job ownership, graceful exit, failed-vectors state | `f2e62ba` |
+| Export and import | Null fields, dimension checks, empty export, false-positive comparison | `dba7601`, `28e8256`, `9d4aec3` |
+| Access checks | Legacy session callers, wrong root, close order | `900ede0`, `37af13a` |
+| Transition notes | Sidecar build path, spare-core command, proof restart handling | `1c472d4` |
+
+The whole-branch review at `b962536` found the branch not ready:
+
+| Finding | Fix |
+|---|---|
+| I1: a missing collection JSON beside its hash read as an empty store | `6122a42`. The re-review found a second fail-open case, fixed in `65c28c9`. |
+| I2: an empty embedding could set the dimension to 0 | `cff950a` (400 `INVALID_INPUT`), with import and load covered in `65c28c9` |
+| I3: `RESULTS.md` was cited before it existed | This note |
+| I4: a legacy agent holding 8003 gave a generic error | `1558426` names the port and the old container. Docs updated in `11aeb32`. |
+
+`616c8d6` makes the legacy Redis path of `frontend/scripts/test-session.mjs` require an explicit opt-in, because a caller that omitted the profile folder could write a live session. The scripts that still opt in are `smoke.mjs`, `capture-paper-figures.mjs`, `verify-input.mjs` and `verify-desktop-attendance.mjs` (Electron mode only).
+
+## Known limitations and accepted risks
+
+The owner accepted these.
+
+- **Rollback vector gap.** The owner's decision of 2026-12-25 reads "accept rollback vector gap". The rollback has no reverse export from the store file to ChromaDB, although the design and plan called for one. Documents added after the transition do not appear in searches after a rollback. See [rollback-to-stage4.md](transition/rollback-to-stage4.md).
+- **Vector store can read as empty.** This happens if both the JSON and hash files are lost, or if a power loss undoes the renames. There is no directory fsync on Windows.
+- **Claim grace.** A same-origin `replaceState` to `/` within 2 s of page load can claim the bridge lease.
+- **Minor review leftovers.** There is no explicit null or `""` test for the `test-session` opt-in, the health probe checks only `127.0.0.1`, and there is no hard-kill test for `KILL_ON_JOB_CLOSE`.
+
+## What remains
+
+Each step needs separate owner authorization.
+
+1. The live transition, per [transition/README.md](transition/README.md). Redis and ChromaDB are stopped, not removed.
+2. The rollback exercise.
+3. The merge into `rust/migration-design`.
+4. The push.

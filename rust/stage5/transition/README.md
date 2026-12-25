@@ -23,8 +23,13 @@ Names used below:
 1. The release `nexus-ai-desktop.exe` matches the SHA-256 recorded in
    `rust/stage5/RESULTS.md`, and `<release>\nexus-vector-import.exe` exists.
 2. The sidecar folder exists: `<release>\sidecar\node\node.exe` and
-   `<release>\sidecar\agent\index.js`. If it does not, build it:
-   `node rust/stage5/build-sidecar.mjs --out <release>\sidecar`.
+   `<release>\sidecar\agent\index.js`. If it does not, build it. The script
+   creates `<out>\sidecar` and refuses an `--out` folder that already exists,
+   and `<release>` does exist, so build into a fresh folder and copy the
+   result (the build downloads Node and runs `npm ci`, so it needs network):
+
+       node rust/stage5/build-sidecar.mjs --out C:\nexus-target\stage5-sidecar-build
+       Copy-Item C:\nexus-target\stage5-sidecar-build\sidecar <release>\sidecar -Recurse
 3. C: has at least 8 GiB free, and `desktop/src-tauri/target` does not exist.
 4. The three containers of Compose project `1cortexai` exist
    (`docker ps -a --filter label=com.docker.compose.project=1cortexai`) and
@@ -51,18 +56,50 @@ Names used below:
    The export holds user documents. Keep it under `<runtime>`, outside the repo.
 
 3. **Import.** Into the app's vector folder, without re-embedding. Exit 0 means
-   imported or already identical, 3 means the store holds other records (nothing
-   changed), 2 means the export is invalid.
+   imported or already identical, 3 means the store holds other records or the
+   store is unavailable (nothing changed either way), 2 means the arguments or
+   the export are invalid.
 
        <release>\nexus-vector-import.exe --export <export> --vectors-dir "$env:LOCALAPPDATA\Nexus AI\Vectors"
 
 4. **Compare.** Run the comparison against a copy of the imported folder, so
-   the live store is not open in two places. Start the core on a spare loopback
-   port with `--vectors-port` and `--vectors-dir` pointing at the copy (the
-   same way the isolated comparison of 2026-12-24 did), set `NEXUS_SERVICE_KEY`
-   in this shell from the runtime `.env` without printing it, then:
+   the live store is not open in two places. The spare core runs from the
+   release `nexus-core.exe` with the Cookbook and gateway flags left out (so
+   it writes no Cookbook state and serves no gateway), on ports 28101, 28102
+   and 28107, with its own sessions file in a temp folder. None of these touch
+   8001-8007, 4321 or `%LOCALAPPDATA%\Nexus AI\Sessions`.
 
-       node rust/stage5/compare-vectors.mjs --chroma http://127.0.0.1:8100 --core http://127.0.0.1:<spare port> --export <export> --verify-equivalence
+   The core always needs `MONGO_URI`. Use `--replay`: it makes the core refuse
+   any database but `nexus_rust_record`, so the spare core never opens the live
+   database. The URI below comes from `<runtime>\backend\services\auth\.env`
+   with the database name changed to `nexus_rust_record`; the spare core may
+   create missing indexes in that test database. `NEXUS_SERVICE_KEY` comes from
+   `<runtime>\.env`. Both are set without printing:
+
+       $rt = "D:\AisOS-projects\Nexus-Stage2-Runtime"
+       $t = Join-Path $env:TEMP "nexus-stage5-compare"
+       New-Item -ItemType Directory $t | Out-Null
+       Copy-Item "$env:LOCALAPPDATA\Nexus AI\Vectors" "$t\vectors" -Recurse
+       $env:MONGO_URI = node --input-type=module -e "import { testMongoUri } from './rust/stage0/record-env.mjs'; import { readEnvValue } from './frontend/scripts/test-session.mjs'; process.stdout.write(testMongoUri(readEnvValue(process.argv[1], 'MONGO_URI')))" "$rt\backend\services\auth\.env"
+       $env:NEXUS_SERVICE_KEY = node --input-type=module -e "import { readEnvValue } from './frontend/scripts/test-session.mjs'; process.stdout.write(readEnvValue(process.argv[1], 'NEXUS_SERVICE_KEY'))" "$rt\.env"
+       $core = Start-Process -PassThru -WindowStyle Hidden -FilePath <release>\nexus-core.exe `
+         -RedirectStandardOutput "$t\core.out" -RedirectStandardError "$t\core.err" `
+         -ArgumentList "--replay","--port-auth","28101","--port-chat","28102","--vectors-port","28107","--root-env","$rt\.env","--gateway-env","$rt\backend\gateway\.env","--sessions-file","$t\sessions.json","--vectors-dir","$t\vectors"
+
+   Wait until `$t\core.out` contains `ready` (up to a minute; if the process
+   exits first, `$t\core.err` names the failing flag or file and never a
+   value). These paths contain no spaces, which `Start-Process` needs here.
+   Then:
+
+       node rust/stage5/compare-vectors.mjs --chroma http://127.0.0.1:8100 --core http://127.0.0.1:28107 --export <export> --verify-equivalence
+
+   Stop the spare core and clean up when the comparison ends, pass or fail
+   (the copy holds user documents). The core also stops when its stdin reaches
+   end of file, so do not redirect stdin from an empty file.
+
+       Stop-Process -Id $core.Id
+       Remove-Item $t -Recurse
+       Remove-Item Env:MONGO_URI, Env:NEXUS_SERVICE_KEY
 
    Per the owner's rule of 2026-12-24, `--verify-equivalence` is required.
    Strict ordered matches are reported first, and equivalent results (same

@@ -29,11 +29,11 @@ Documents added while Stage 5 ran exist only in the app's vector store,
 so after the rollback those newer documents do not appear in searches.
 The Stage 5 store folder is left untouched, so nothing is lost.
 
-A reverse export (store file to ChromaDB, a `nexus-vector-import --to-chroma`
-option) is planned but does not exist yet: `nexus-vector-import` accepts only
-`--export` and `--vectors-dir` today. Until it is written and reviewed, copy the
-store folder aside and re-ingest the newer documents through the Stage 4 app
-if they are needed.
+There is no reverse export (store file to ChromaDB): `nexus-vector-import`
+accepts only `--export` and `--vectors-dir`. On 2026-12-25 the owner accepted
+this gap for Stage 5 instead of the reverse export the design planned. If the
+newer documents are needed after a rollback, copy the store folder aside and
+re-ingest them through the Stage 4 app.
 
 ## After a rollback
 

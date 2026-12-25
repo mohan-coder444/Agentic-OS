@@ -102,7 +102,7 @@ A separate window on the same revision, 30 requests each. The live containers we
 | Start time (s) | not measured | 9.33 | 3.08 |
 
 - The container figure is `docker stats` (cgroup) and the sidecar figure is the Windows working set. They are not the same metric.
-- The sidecar was one process, and port 8003 closed after each stop. It had been built 21 minutes before, and start times have a resolution of about 1 s.
+- The sidecar was one process, and port 8003 closed after each stop. It had been built 21 minutes before the window, so neither start was from a fresh build.
 - How much the Docker VM shrinks cannot be measured until the live switch.
 
 ## Reviews
@@ -137,6 +137,7 @@ The owner accepted these.
 - **Rollback vector gap.** The owner's decision of 2026-12-25 reads "accept rollback vector gap". The rollback has no reverse export from the store file to ChromaDB, although the design and plan called for one. Documents added after the transition do not appear in searches after a rollback. See [rollback-to-stage4.md](transition/rollback-to-stage4.md).
 - **Vector store can read as empty.** This happens if both the JSON and hash files are lost, or if a power loss undoes the renames. There is no directory fsync on Windows.
 - **Claim grace.** A same-origin `replaceState` to `/` within 2 s of page load can claim the bridge lease.
+- **ToolHelp feature.** The sidecar starts suspended, joins its Job Object, and is resumed through a ToolHelp thread snapshot, which needs the `Win32_System_Diagnostics_ToolHelp` feature of `windows-sys` (`desktop/src-tauri/Cargo.toml:77`). The Task 6 review raised this feature as its only Important finding, and the owner approved keeping it on 2026-12-24.
 - **Minor review leftovers.** There is no explicit null or `""` test for the `test-session` opt-in, the health probe checks only `127.0.0.1`, and there is no hard-kill test for `KILL_ON_JOB_CLOSE`.
 
 ## What remains

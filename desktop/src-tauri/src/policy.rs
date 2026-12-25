@@ -23,6 +23,8 @@ pub const APP_DOCUMENT: &str = "http://localhost:4321/";
 /// How long after page load finishes the bridge shim may still make its one
 /// claim. The claim is an async IPC sent at document creation, so on a reload
 /// the page-load Finished event can reach the app first.
+// A same-origin page that reaches the app URL within this grace can claim; the
+// URL check still applies at claim time. The owner accepted this.
 pub const CLAIM_GRACE: Duration = Duration::from_secs(2);
 
 const THIRD_PARTY_HOST_SUFFIX: &str = ".firebaseapp.com";

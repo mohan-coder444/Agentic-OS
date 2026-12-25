@@ -270,6 +270,47 @@ fn an_old_documents_load_does_not_close_a_newer_window() {
 }
 
 #[test]
+fn a_stale_load_signal_only_shortens_the_next_documents_window() {
+    let leases = Leases::default();
+    let t0 = Instant::now();
+    leases.begin_document();
+    leases.begin_document();
+    // The first document's Finished arrives after the second began.
+    leases.document_loaded_at(t0);
+    assert!(
+        leases
+            .claim_at(
+                MAIN,
+                APP_DOCUMENT,
+                t0 + CLAIM_GRACE - Duration::from_millis(1)
+            )
+            .is_some()
+    );
+
+    leases.begin_document();
+    leases.document_loaded_at(t0);
+    assert!(
+        leases
+            .claim_at(MAIN, APP_DOCUMENT, t0 + CLAIM_GRACE)
+            .is_none()
+    );
+}
+
+#[test]
+fn a_repeated_load_signal_cannot_extend_the_window() {
+    let leases = Leases::default();
+    let t0 = Instant::now();
+    leases.begin_document();
+    leases.document_loaded_at(t0);
+    leases.document_loaded_at(t0 + Duration::from_secs(1));
+    assert!(
+        leases
+            .claim_at(MAIN, APP_DOCUMENT, t0 + CLAIM_GRACE)
+            .is_none()
+    );
+}
+
+#[test]
 fn a_load_signal_cannot_reopen_a_closed_window() {
     let leases = Leases::default();
     let t0 = Instant::now();

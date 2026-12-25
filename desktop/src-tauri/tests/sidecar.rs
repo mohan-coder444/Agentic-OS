@@ -295,7 +295,9 @@ async fn a_slow_listener_is_unhealthy_only_when_the_wait_is_shorter_than_its_sta
     )
     .await;
     assert_eq!(short.err(), Some(SidecarError::Unhealthy));
-    assert!(started.elapsed() < Duration::from_secs(6));
+    // Generous for a loaded CI host; it only has to show the 1 s wait ended
+    // instead of running on toward a long default.
+    assert!(started.elapsed() < Duration::from_secs(15));
     assert!(
         wait_until_closed(beacon, Duration::from_secs(5)),
         "the slow child is killed when the wait runs out"

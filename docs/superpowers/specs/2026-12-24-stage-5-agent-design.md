@@ -223,7 +223,10 @@ Redis and ChromaDB refuse commands and are closed on the LAN.
 - **Health after start:** the app reports a crashed sidecar and offers Start, as it does
   for the agent container today. No automatic restart in Stage 5.
 - **Port 8003 already taken** (for example the old agent container still running): the
-  app does not start the sidecar and shows the fixed label "Agent port 8003 is in use".
+  app does not start the sidecar and shows the fixed label "Agent port 8003 is already in use, probably by the old
+Nexus AI agent container. Stop that container (for example with docker stop),
+then start again". (The shorter "Agent port 8003 is in use" was replaced after
+the whole-branch review.)
 - **Attendance proof:** the proof window stops the app's sidecar together with the other
   live services, then starts the same set again. The proof scripts change accordingly.
 - **Paths for tests:** the vector, session and upload locations all derive from

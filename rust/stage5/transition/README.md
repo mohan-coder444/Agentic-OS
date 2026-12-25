@@ -45,7 +45,9 @@ Names used below:
        docker stop <agent container id>
 
    Confirm that 8003 is free. The new sidecar uses 8003, and the app reports
-   "Agent port 8003 is in use" if the old container still holds it.
+   "Agent port 8003 is already in use, probably by the old Nexus AI agent
+container. Stop that container (for example with docker stop), then start
+again" if the old container still holds it.
 
 2. **Export.** Read-only against ChromaDB on loopback. It writes
    `cortex_docs.export.json`, `manifest.json` and `odysseus-backup.json`, and it

@@ -758,10 +758,11 @@ fn create_main(
             }
             PageLoadEvent::Finished => {
                 // The bridge shim claims at document creation, before any
-                // page script runs: once loading is finished, a document
-                // that never claimed (e.g. loaded the wrong URL, then
-                // history.replaceState to "/") must not claim later.
-                page.end_claim_window();
+                // page script runs, but over async IPC that can land just
+                // after this event: it gets CLAIM_GRACE more. After that, a
+                // document that never claimed (e.g. loaded the wrong URL,
+                // then history.replaceState to "/") must not claim later.
+                page.document_loaded();
                 let _ = window.show();
             }
         })

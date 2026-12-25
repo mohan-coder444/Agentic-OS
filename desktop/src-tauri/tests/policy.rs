@@ -5,8 +5,10 @@
 // not shipped). Only the URL-and-origin shapes the app can produce are kept
 // here; the scaffold also covered the untyped JS inputs.
 
+use std::time::{Duration, Instant};
+
 use nexus_desktop::policy::{
-    APP_DOCUMENT, APP_ORIGIN, Leases, MAIN, WindowOpen, allows, is_allowed_navigation,
+    APP_DOCUMENT, APP_ORIGIN, CLAIM_GRACE, Leases, MAIN, WindowOpen, allows, is_allowed_navigation,
     resolve_window_open, revokes_on_process_failure,
 };
 use nexus_desktop::server::SIGN_IN_PAGE;
@@ -200,6 +202,99 @@ fn claims_need_the_main_app_document() {
 }
 
 #[test]
+fn a_claim_just_after_page_load_still_succeeds() {
+    // The bridge shim's claim is an async IPC, so on a reload the page-load
+    // Finished event can reach the app first (seen about 1 reload in 6).
+    let leases = Leases::default();
+    let t0 = Instant::now();
+    leases.begin_document();
+    leases.document_loaded_at(t0);
+    let secret = leases
+        .claim_at(
+            MAIN,
+            APP_DOCUMENT,
+            t0 + CLAIM_GRACE - Duration::from_millis(1),
+        )
+        .expect("claim within the grace period");
+    assert!(leases.check(MAIN, APP_DOCUMENT, &secret).is_some());
+    // Still one claim per document.
+    assert!(leases.claim_at(MAIN, APP_DOCUMENT, t0).is_none());
+}
+
+#[test]
+fn a_claim_after_the_grace_period_is_refused() {
+    let leases = Leases::default();
+    let t0 = Instant::now();
+    leases.begin_document();
+    leases.document_loaded_at(t0);
+    assert!(
+        leases
+            .claim_at(MAIN, APP_DOCUMENT, t0 + CLAIM_GRACE)
+            .is_none()
+    );
+    assert!(
+        leases
+            .claim_at(
+                MAIN,
+                APP_DOCUMENT,
+                t0 + CLAIM_GRACE + Duration::from_secs(60)
+            )
+            .is_none()
+    );
+}
+
+#[test]
+fn an_old_documents_load_does_not_close_a_newer_window() {
+    let leases = Leases::default();
+    let t0 = Instant::now();
+    leases.begin_document();
+    leases.document_loaded_at(t0);
+    // A reload starts a second document; the first one's grace has run out
+    // by the time the second claims, but the second has not finished loading.
+    leases.begin_document();
+    let later = t0 + CLAIM_GRACE + Duration::from_secs(1);
+    assert!(leases.claim_at(MAIN, APP_DOCUMENT, later).is_some());
+
+    // And a later document gets its own full grace after it finishes.
+    leases.begin_document();
+    leases.document_loaded_at(later);
+    assert!(
+        leases
+            .claim_at(
+                MAIN,
+                APP_DOCUMENT,
+                later + CLAIM_GRACE - Duration::from_millis(1)
+            )
+            .is_some()
+    );
+}
+
+#[test]
+fn a_load_signal_cannot_reopen_a_closed_window() {
+    let leases = Leases::default();
+    let t0 = Instant::now();
+    leases.begin_document();
+    leases.revoke();
+    leases.document_loaded_at(t0);
+    assert!(leases.claim_at(MAIN, APP_DOCUMENT, t0).is_none());
+}
+
+#[test]
+fn claims_after_page_load_still_need_the_main_app_document() {
+    let leases = Leases::default();
+    let t0 = Instant::now();
+    leases.begin_document();
+    leases.document_loaded_at(t0);
+    assert!(leases.claim_at("child", APP_DOCUMENT, t0).is_none());
+    assert!(
+        leases
+            .claim_at(MAIN, "http://localhost:4321/desktop-sign-in.html", t0)
+            .is_none()
+    );
+    assert!(leases.claim_at(MAIN, "about:srcdoc", t0).is_none());
+    assert!(leases.claim_at(MAIN, APP_DOCUMENT, t0).is_some());
+}
+#[test]
 fn checks_need_the_secret_and_the_document() {
     let leases = Leases::default();
     leases.begin_document();
@@ -287,33 +382,44 @@ fn revokes_only_on_main_renderer_loss() {
 }
 
 #[test]
-fn end_claim_window_closes_a_document_that_never_claimed() {
+fn a_document_that_never_claims_is_closed_after_the_grace_period() {
     let leases = Leases::default();
+    let t0 = Instant::now();
     leases.begin_document();
-    leases.end_claim_window();
-    assert!(leases.claim(MAIN, APP_DOCUMENT).is_none());
+    leases.document_loaded_at(t0);
+    assert!(
+        leases
+            .claim_at(MAIN, APP_DOCUMENT, t0 + CLAIM_GRACE)
+            .is_none()
+    );
 }
 
 #[test]
-fn end_claim_window_preserves_an_existing_lease() {
+fn page_load_preserves_an_existing_lease() {
     let leases = Leases::default();
+    let t0 = Instant::now();
     leases.begin_document();
     let secret = leases
         .claim(MAIN, APP_DOCUMENT)
         .expect("claim before Finished");
-    leases.end_claim_window();
+    leases.document_loaded_at(t0);
     let lease = leases
         .check(MAIN, APP_DOCUMENT, &secret)
-        .expect("existing secret still valid after end_claim_window");
+        .expect("existing secret still valid after page load");
     assert!(lease.current());
 }
 
 #[test]
-fn a_new_document_after_end_claim_window_can_claim() {
+fn a_new_document_after_a_closed_window_can_claim() {
     let leases = Leases::default();
+    let t0 = Instant::now();
     leases.begin_document();
-    leases.end_claim_window();
-    assert!(leases.claim(MAIN, APP_DOCUMENT).is_none());
+    leases.document_loaded_at(t0);
+    assert!(
+        leases
+            .claim_at(MAIN, APP_DOCUMENT, t0 + CLAIM_GRACE)
+            .is_none()
+    );
 
     leases.begin_document();
     assert!(leases.claim(MAIN, APP_DOCUMENT).is_some());

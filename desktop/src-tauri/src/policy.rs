@@ -12,12 +12,18 @@
 // and every command must present it.
 
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use url::Url;
 
 pub const MAIN: &str = "main";
 pub const APP_ORIGIN: &str = "http://localhost:4321";
 pub const APP_DOCUMENT: &str = "http://localhost:4321/";
+
+/// How long after page load finishes the bridge shim may still make its one
+/// claim. The claim is an async IPC sent at document creation, so on a reload
+/// the page-load Finished event can reach the app first.
+pub const CLAIM_GRACE: Duration = Duration::from_secs(2);
 
 const THIRD_PARTY_HOST_SUFFIX: &str = ".firebaseapp.com";
 const THIRD_PARTY_HOSTS: [&str; 1] = ["accounts.google.com"];
@@ -92,6 +98,10 @@ struct State {
     generation: u64,
     // Set by `begin_document`; taken by the first valid claim.
     claimable: bool,
+    // When the current document finished loading; the claim window closes
+    // CLAIM_GRACE later. Reset with every document, so an earlier
+    // document's load can never close a newer document's window.
+    loaded_at: Option<Instant>,
     secret: Option<String>,
 }
 
@@ -132,13 +142,19 @@ impl Leases {
         state.generation += 1;
         state.secret = None;
         state.claimable = true;
+        state.loaded_at = None;
     }
 
-    /// Page load has finished: no further first claim is allowed in this
-    /// document. `generation` and `secret` are untouched, so a lease
-    /// claimed before this stays valid until the document is replaced.
-    pub fn end_claim_window(&self) {
-        lock(&self.state).claimable = false;
+    /// Page load has finished: the first claim is still allowed for
+    /// `CLAIM_GRACE`, then no further claim is allowed in this document.
+    /// `generation` and `secret` are untouched, so a lease claimed before
+    /// this stays valid until the document is replaced.
+    pub fn document_loaded(&self) {
+        self.document_loaded_at(Instant::now());
+    }
+
+    pub fn document_loaded_at(&self, now: Instant) {
+        lock(&self.state).loaded_at.get_or_insert(now);
     }
 
     /// The window closed or its renderer is gone: nothing is valid or
@@ -152,12 +168,22 @@ impl Leases {
 
     /// The secret for the current document, once.
     pub fn claim(&self, label: &str, url: &str) -> Option<String> {
+        self.claim_at(label, url, Instant::now())
+    }
+
+    pub fn claim_at(&self, label: &str, url: &str, now: Instant) -> Option<String> {
         if !allows(label, url) {
             return None;
         }
         let mut state = lock(&self.state);
         if !state.claimable {
             return None;
+        }
+        if let Some(loaded_at) = state.loaded_at {
+            if now.saturating_duration_since(loaded_at) >= CLAIM_GRACE {
+                state.claimable = false;
+                return None;
+            }
         }
         let secret = new_secret()?;
         state.claimable = false;

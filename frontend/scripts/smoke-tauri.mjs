@@ -19,7 +19,12 @@
 // inside the app's own process and answered there; no keystrokes are sent
 // anywhere.
 //
-// Requires: the release build (cargo build --release in desktop/src-tauri),
+// The agent on 8003 is the app's own sidecar, started by Start services from
+// <exe dir>\sidecar (or NEXUS_SIDECAR_DIR) against a synthetic agent .env, so
+// Start must not run `compose up`. The run stops it again with Stop services.
+//
+// Requires: the release build (cargo build --release in desktop/src-tauri)
+// with its sidecar folder beside the exe (node rust/stage5/build-sidecar.mjs),
 // the fake_docker example (cargo test or cargo build --example fake_docker)
 // and the fake_chrome example (cargo build --example fake_chrome), which
 // stands in for Chrome so a sign-in launch never opens a real browser.
@@ -32,6 +37,15 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  AGENT_PORT,
+  checkStart,
+  checkStop,
+  isAgentHealthy,
+  missingSidecarFiles,
+  projectCallsFrom,
+  syntheticAgentEnv,
+} from "./smoke-tauri-agent.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const tauriDir = resolve(here, "..", "..", "desktop", "src-tauri");
@@ -148,6 +162,17 @@ function fetchPortApi(port) {
   });
 }
 const fetchGatewayApi = () => fetchPortApi(8005);
+
+// True once nothing answers /api on the agent's port, waiting up to 5 s for
+// the sidecar's listeners to go.
+async function agentPortClosed() {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    if ((await fetchPortApi(AGENT_PORT)) === null) return true;
+    if (Date.now() > deadline) return false;
+    await sleep(250);
+  }
+}
 
 // Is anything listening on the loopback port at all? A refused
 // connection proves "free"; a completed connection — or a timeout,
@@ -327,8 +352,17 @@ async function main() {
   if (!FAKE_DOCKER) throw new Error("missing the fake_docker example; run cargo test in desktop/src-tauri");
   if (!FAKE_CHROME) throw new Error("missing the fake_chrome example; run cargo build --example fake_chrome in desktop/src-tauri");
   if (await fetchHead("/")) throw new Error("port 4321 is already in use; close the other Nexus AI app first");
+  const sidecarMissing = missingSidecarFiles(dirname(EXE), process.env.NEXUS_SIDECAR_DIR, existsSync);
+  if (sidecarMissing.length) {
+    throw new Error(`missing the bundled agent (${sidecarMissing.join(", ")}); run node rust/stage5/build-sidecar.mjs --out <exe dir>\\sidecar`);
+  }
 
   phase("precondition");
+  // Port 8003: free → Start services must start the bundled agent and it
+  // must answer /api; held → Start reports agent-port-in-use (the holder is
+  // never touched) and the two steps that need the bundled agent skip.
+  const agentMode = (await probeHeld(AGENT_PORT)) ? "held" : "free";
+  if (agentMode === "held") console.log(`bundled agent steps skipped: port ${AGENT_PORT} held by another program`);
   // Precondition on 8005. When the real stack is up its old Docker gateway
   // holds the port: the run must not touch it, so the app runs anyway and
   // asserts the new startup behavior instead (window opens, status() names
@@ -545,7 +579,8 @@ async function main() {
     // startServices can load the gateway's and the core's configs after
     // the (faked) compose runs; the Mongo URI is a synthetic closed
     // loopback endpoint (loading never connects) and the root .env is
-    // left absent for the app to create the service key in.
+    // left absent for the app to create the service key in. The agent's
+    // env is synthetic too: the sidecar needs no database, Redis or Chroma.
     mkdirSync(join(project, "backend", "gateway"), { recursive: true });
     writeFileSync(join(project, "backend", "gateway", ".env"), "JWT_SECRET=tauri-smoke-synthetic\n");
     mkdirSync(join(project, "backend", "services", "auth"), { recursive: true });
@@ -553,26 +588,42 @@ async function main() {
       join(project, "backend", "services", "auth", ".env"),
       "MONGO_URI=mongodb://127.0.0.1:1/nexus-smoke-test\nFIREBASE_PROJECT_ID=nexus-smoke-project\n"
     );
+    mkdirSync(join(project, "backend", "services", "agent"), { recursive: true });
+    writeFileSync(join(project, "backend", "services", "agent", ".env"), syntheticAgentEnv());
     writeFileSync(join(profile, "settings.json"), JSON.stringify({ projectFolder: project }, null, 2));
     const started = await page.evaluate(() => window.nexus.startServices());
+    // While started, the bundled agent answers its own /api on 8003.
+    const agentUp =
+      agentMode === "free" && started.code === "started"
+        ? await until("the bundled agent", 15000, async () => {
+            const got = await fetchPortApi(AGENT_PORT);
+            return isAgentHealthy(got) ? got : undefined;
+          }).catch(() => null)
+        : null;
     const stopped = await page.evaluate(() => window.nexus.stopServices());
+    const agentDown = agentMode === "free" ? await agentPortClosed() : null;
     // Only the calls made in the project folder, in order. (In docker-held
     // mode the app also logs its background `docker ps` retries from its
     // own working folder; those are not service commands.)
-    const calls = existsSync(fakeLog) ? readFileSync(fakeLog, "utf8").trim().split(/\r?\n/).filter(Boolean) : [];
-    const projectCalls = calls
-      .filter((line) => line.startsWith(`${project}\t`))
-      .map((line) => line.slice(project.length + 1));
+    const projectCalls = projectCallsFrom(existsSync(fakeLog) ? readFileSync(fakeLog, "utf8") : "", project);
+    const startCheck = checkStart(started, projectCalls, agentMode === "free" ? "started" : "agent-port-in-use");
     step(
-      "startServices() retires gateway/auth/chat/cookbook then runs compose up -d in the folder",
-      started.code === "started" && projectCalls[0] === "compose|rm|-sf|gateway|auth|chat|cookbook" && projectCalls[1] === "compose|up|-d",
-      projectCalls.join(" ; ")
+      "startServices() retires gateway/auth/chat/cookbook, runs no compose up, and starts the bundled agent",
+      startCheck.ok,
+      startCheck.detail
     );
-    step(
-      "stopServices() runs compose stop in the folder",
-      stopped.code === "stopped" && projectCalls[2] === "compose|stop",
-      projectCalls.join(" ; ")
-    );
+    if (agentMode === "free") {
+      step("the bundled agent answers GET /api on 8003 while started", isAgentHealthy(agentUp), agentUp ? agentUp.body.trim() : "no answer");
+    } else {
+      skip("the bundled agent answers GET /api on 8003 while started", `port ${AGENT_PORT} held by another program (left untouched)`);
+    }
+    const stopCheck = checkStop(stopped, projectCalls);
+    step("stopServices() runs compose stop in the folder", stopCheck.ok, stopCheck.detail);
+    if (agentMode === "free") {
+      step("port 8003 is closed after stopServices()", agentDown === true, agentDown ? "closed" : "still answering");
+    } else {
+      skip("port 8003 is closed after stopServices()", `port ${AGENT_PORT} held by another program (not this app's to release)`);
+    }
     const tempRootEnv = join(project, ".env");
     const keyOK =
       existsSync(tempRootEnv) &&

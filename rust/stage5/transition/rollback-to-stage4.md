@@ -10,16 +10,17 @@ copied during the Stage 5 transition (step 5 of [README.md](README.md)).
 2. Restore the runtime folder's `docker-compose.yml` and
    `docker-compose.override.yml` from `rollback\stage5`. Compare their
    SHA-256 values with the ones recorded at the transition.
-3. Start the three containers. Redis and ChromaDB were stopped, not removed, so
-   they come back with their volumes as they were at the transition:
-
-       docker compose up -d
+3. Start `rollback\stage5\nexus-ai-desktop.exe` and click **Start services**. The
+   app sets the certificate variables that Compose needs, then starts the agent,
+   Redis and ChromaDB containers. Redis and ChromaDB were stopped, not removed, so
+   they come back with their volumes as they were at the transition. Don't run
+   `docker compose up -d` by hand. Without the app's variables it fails with
+   `required variable NEXUS_COOKBOOK_CA_FILE is missing a value`.
 
    Check with `docker ps` that the agent, Redis and ChromaDB are running. If the
    agent image is missing, rebuild it before going on; do not use the Stage 5
    sidecar as a replacement.
-4. Start `rollback\stage5\nexus-ai-desktop.exe` and click **Start services**.
-5. Sign in again. Sessions made by Stage 5 live in a file that Stage 4 does not
+4. Sign in again. Sessions made by Stage 5 live in a file that Stage 4 does not
    read, and the Redis sessions from before the transition may have expired.
 
 ## Vectors added after the transition
@@ -39,6 +40,24 @@ re-ingest them through the Stage 4 app.
 
 - Stage 5 files stay where they are (`sidecar` folder, release exe, export
   folder). Remove nothing without the owner's approval.
-- To go forward again, repeat the steps in [README.md](README.md). The import
-  refuses a store that holds other records (exit 3), so move the old store
-  folder away first, or confirm that the existing store matches the export.
+- **Keep** `%LOCALAPPDATA%\Nexus AI\Vectors`. Don't move it, and don't export or
+  import again.
+- **Check the count** before switching. Run this while the Stage 4 app and
+  ChromaDB are still up. The `cortex_docs` count should still equal the count the
+  transition export printed. A match shows nothing was added during the rollback:
+
+  ```powershell
+  $b='http://127.0.0.1:8100/api/v2/tenants/default_tenant/databases/default_database/collections'
+  $c=(Invoke-RestMethod $b) | ? { $_.name -eq 'cortex_docs' }
+  Invoke-RestMethod "$b/$($c.id)/count"
+  ```
+
+- **Switch forward**:
+  1. Close the Stage 4 app.
+  2. Stop the agent container first, then Redis and ChromaDB, with `docker stop`.
+     Don't remove them.
+  3. Copy the branch's `docker-compose.yml` back into the runtime folder.
+  4. Start the Stage 5 app and click **Start services**.
+- If documents were uploaded while rolled back, they exist only in ChromaDB. The
+  importer can't merge them (it exits 3 on a store with other records), so upload
+  them again through the Stage 5 app.

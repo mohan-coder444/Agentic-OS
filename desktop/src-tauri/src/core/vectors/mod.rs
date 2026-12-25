@@ -189,6 +189,10 @@ fn check_collection(collection: &str) -> Result<(), VectorError> {
     }
 }
 
+fn empty_embedding() -> VectorError {
+    VectorError::InvalidMetadata("embedding must not be empty")
+}
+
 fn validate_metadata(metadata: &Map<String, Value>) -> Result<(), VectorError> {
     for value in metadata.values() {
         if !matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_)) {
@@ -261,6 +265,9 @@ impl VectorStore {
             return Ok(());
         };
         let dimension = state.dimension.unwrap_or(first.embedding.len());
+        if dimension == 0 {
+            return Err(empty_embedding());
+        }
         validate_new_records(&records, dimension)?;
         let existing: HashSet<&str> = state.records.iter().map(|r| r.id.as_str()).collect();
         if records.iter().any(|r| existing.contains(r.id.as_str())) {
@@ -316,6 +323,9 @@ impl VectorStore {
     ) -> Result<Vec<String>, VectorError> {
         let guard = self.lock()?;
         let state = guard.as_ref().ok_or(VectorError::Unavailable)?;
+        if embedding.is_empty() {
+            return Err(empty_embedding());
+        }
         let Some(dimension) = state.dimension else {
             return Ok(Vec::new());
         };
@@ -484,6 +494,53 @@ pub(crate) mod tests {
     fn store_is_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<VectorStore>();
+    }
+
+    #[test]
+    fn empty_embedding_is_rejected_and_leaves_the_dimension_unset() {
+        let dir = TestDir::new("empty-embedding");
+        let store = open(&dir);
+        let refused = VectorError::InvalidMetadata("embedding must not be empty");
+        assert_eq!(
+            store.add(vec![rec("a", "a", "u1", Vec::new())]),
+            Err(refused.clone())
+        );
+        assert_eq!(
+            store.add(vec![
+                rec("b", "b", "u1", vec![1.0, 0.0]),
+                rec("c", "c", "u1", Vec::new()),
+            ]),
+            Err(VectorError::DimensionMismatch {
+                expected: 2,
+                got: 0
+            })
+        );
+        assert_eq!(store.count("u1"), Ok(0));
+        assert!(!dir.path().join("notes.json").exists());
+        store
+            .add(vec![rec("d", "d", "u1", vec![1.0, 0.0, 0.0])])
+            .expect("a real add after the refusals sets the dimension");
+        assert_eq!(store.count("u1"), Ok(1));
+        assert_eq!(
+            store.query(&[0.0, 0.0], "u1", 1),
+            Err(VectorError::DimensionMismatch {
+                expected: 3,
+                got: 2
+            })
+        );
+    }
+
+    #[test]
+    fn empty_query_embedding_is_rejected() {
+        let dir = TestDir::new("empty-query");
+        let store = open(&dir);
+        let refused = Err(VectorError::InvalidMetadata("embedding must not be empty"));
+        assert_eq!(store.query(&[], "u1", 1), refused);
+        assert_eq!(store.query_ids(&[], "u1", 1), refused);
+        store
+            .add(vec![rec("a", "a", "u1", vec![1.0, 0.0])])
+            .expect("add");
+        assert_eq!(store.query(&[], "u1", 1), refused);
     }
 
     #[test]

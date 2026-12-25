@@ -73,22 +73,29 @@ fn read_hash(path: &Path) -> Option<String> {
         .map(|text| text.trim().to_ascii_lowercase())
 }
 
+/// Like `Path::exists`, but a failed stat is `Unavailable`, not "absent".
+fn present(path: &Path) -> Result<bool, VectorError> {
+    path.try_exists().map_err(|_| VectorError::Unavailable)
+}
+
 /// The JSON is missing. That is "no file yet" only when nothing committed
 /// remains: no hash file, and no hash `.tmp` unless it belongs to a
 /// `json.tmp` that was never renamed (a first write cut short before its
-/// commit point, which the caller never saw succeed). A hash or a hash `.tmp`
-/// without its JSON means a collection that was deleted or lost, so it is
-/// `Unavailable` and nothing is removed.
+/// commit point, which the caller never saw succeed). Both temp files must be
+/// readable and agree. Anything else means a collection that was deleted or
+/// lost, or cannot be told apart from one, so it is `Unavailable` and nothing
+/// is removed.
 fn load_missing(paths: &Paths) -> Result<Option<Loaded>, VectorError> {
-    if paths.hash.exists() {
+    if present(&paths.hash)? {
         return Err(VectorError::Unavailable);
     }
-    if paths.hash_tmp.exists() {
+    if present(&paths.hash_tmp)? {
         let pending = fs::read(&paths.json_tmp)
             .ok()
             .map(|bytes| hex_digest(&bytes));
-        if read_hash(&paths.hash_tmp) != pending {
-            return Err(VectorError::Unavailable);
+        match (read_hash(&paths.hash_tmp), pending) {
+            (Some(hash), Some(digest)) if hash == digest => {}
+            _ => return Err(VectorError::Unavailable),
         }
         let _ = fs::remove_file(&paths.hash_tmp);
     }
@@ -302,6 +309,85 @@ mod tests {
         fs::write(&paths.hash_tmp, "00").expect("hash tmp");
         let store = VectorStore::open(dir.path(), "notes").expect("open");
         assert_eq!(store.count("u1"), Err(VectorError::Unavailable));
+        assert!(paths.hash_tmp.exists());
+    }
+
+    #[test]
+    fn unreadable_or_invalid_hash_tmp_without_a_json_tmp_is_unavailable() {
+        for case in ["not-utf8", "directory"] {
+            let dir = TestDir::new(&format!("hash-tmp-{case}"));
+            fs::create_dir_all(dir.path()).expect("dir");
+            let paths = paths(dir.path(), "notes");
+            if case == "directory" {
+                fs::create_dir(&paths.hash_tmp).expect("hash tmp dir");
+            } else {
+                fs::write(&paths.hash_tmp, [0xff, 0xfe]).expect("hash tmp");
+            }
+            let store = VectorStore::open(dir.path(), "notes").expect("open");
+            assert_eq!(store.count("u1"), Err(VectorError::Unavailable), "{case}");
+            assert!(paths.hash_tmp.exists(), "{case}");
+        }
+    }
+
+    #[test]
+    fn unreadable_temp_files_are_not_a_matching_pair() {
+        let dir = TestDir::new("temps-unreadable");
+        fs::create_dir_all(dir.path()).expect("dir");
+        let paths = paths(dir.path(), "notes");
+        fs::create_dir(&paths.json_tmp).expect("json tmp dir");
+        fs::write(&paths.hash_tmp, [0xff, 0xfe]).expect("hash tmp");
+        let store = VectorStore::open(dir.path(), "notes").expect("open");
+        assert_eq!(store.count("u1"), Err(VectorError::Unavailable));
+        assert!(paths.hash_tmp.exists());
+    }
+
+    #[test]
+    fn first_write_cut_inside_the_hash_tmp_is_unavailable() {
+        let body = br#"{"half":"committed"}"#;
+        let digest = hex_digest(body);
+        for (name, partial) in [("empty", ""), ("truncated", &digest[..10])] {
+            let dir = TestDir::new(&format!("hash-cut-{name}"));
+            fs::create_dir_all(dir.path()).expect("dir");
+            let paths = paths(dir.path(), "notes");
+            fs::write(&paths.json_tmp, body).expect("json tmp");
+            fs::write(&paths.hash_tmp, partial).expect("hash tmp");
+            let store = VectorStore::open(dir.path(), "notes").expect("open");
+            assert_eq!(store.count("u1"), Err(VectorError::Unavailable), "{name}");
+            assert!(paths.json_tmp.exists(), "{name}");
+            assert!(paths.hash_tmp.exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_stat_error_on_a_hash_file_is_unavailable() {
+        let dir = TestDir::new("stat-error");
+        for broken in ["hash", "hash_tmp"] {
+            let mut paths = paths(dir.path(), "notes");
+            // A NUL byte makes the stat fail with something other than NotFound.
+            let bad = dir.path().join("bad\0name");
+            if broken == "hash" {
+                paths.hash = bad;
+            } else {
+                paths.hash_tmp = bad;
+            }
+            assert!(
+                matches!(load_missing(&paths), Err(VectorError::Unavailable)),
+                "{broken}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stored_dimension_of_zero_is_unavailable() {
+        let dir = TestDir::new("zero-dimension");
+        fs::create_dir_all(dir.path()).expect("dir");
+        let paths = paths(dir.path(), "notes");
+        let body = br#"{"version":1,"collection":"notes","embedder":"e","dimension":0,"distance":"l2","records":[]}"#;
+        fs::write(&paths.json, body).expect("json");
+        fs::write(&paths.hash, hex_digest(body)).expect("hash");
+        let store = VectorStore::open(dir.path(), "notes").expect("open");
+        assert_eq!(store.count("u1"), Err(VectorError::Unavailable));
+        assert_eq!(fs::read(&paths.json).expect("json"), body);
     }
 
     #[test]

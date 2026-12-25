@@ -204,9 +204,12 @@ fn validate_metadata(metadata: &Map<String, Value>) -> Result<(), VectorError> {
     Ok(())
 }
 
-/// Checks a batch on its own: embedding length, finite values, metadata and
-/// unique ids. Nothing is stored here.
+/// Checks a batch on its own: a positive dimension, embedding length, finite
+/// values, metadata and unique ids. Nothing is stored here.
 fn validate_new_records(records: &[NewRecord], dimension: usize) -> Result<(), VectorError> {
+    if dimension == 0 {
+        return Err(VectorError::InvalidMetadata("dimension must be positive"));
+    }
     let mut seen = HashSet::with_capacity(records.len());
     for record in records {
         if record.embedding.len() != dimension {
@@ -405,9 +408,6 @@ pub fn validate_import(file: &ImportFile, collection: &str) -> Result<(), Vector
     check_collection(collection)?;
     if file.collection != collection {
         return Err(VectorError::InvalidMetadata("collection does not match"));
-    }
-    if file.dimension == 0 {
-        return Err(VectorError::InvalidMetadata("dimension must be positive"));
     }
     validate_new_records(&file.records, file.dimension)
 }
@@ -912,6 +912,20 @@ pub(crate) mod tests {
         nested.metadata.insert("x".to_string(), json!({"y": 1}));
         let invalid = import(dir.path(), "notes", import_file(vec![nested]));
         assert!(matches!(invalid, Err(VectorError::InvalidMetadata(_))));
+        assert!(!dir.path().join("notes.json").exists());
+    }
+
+    #[test]
+    fn import_refuses_a_dimension_of_zero() {
+        let dir = TestDir::new("import-zero");
+        for records in [Vec::new(), vec![rec("a", "a", "u1", Vec::new())]] {
+            let mut file = import_file(records);
+            file.dimension = 0;
+            assert_eq!(
+                import(dir.path(), "notes", file),
+                Err(VectorError::InvalidMetadata("dimension must be positive"))
+            );
+        }
         assert!(!dir.path().join("notes.json").exists());
     }
 

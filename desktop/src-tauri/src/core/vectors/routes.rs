@@ -358,6 +358,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_json_beside_a_hash_is_503_not_empty() {
+        let dir = TestDir::new("json-gone");
+        std::fs::create_dir_all(dir.path()).unwrap();
+        std::fs::write(
+            dir.path().join(format!("{COLLECTION}.json.sha256")),
+            "0".repeat(64),
+        )
+        .unwrap();
+        let store = VectorStore::open(dir.path(), COLLECTION).expect("open");
+        let router = router(Arc::new(store), Secret::new(KEY));
+        let query = json!({"embedding": [1.0, 0.0], "userId": "u1", "k": 1});
+        let (status, answer) = call(&router, post(QUERY, Some(KEY), &query)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(answer["code"], "VECTOR_UNAVAILABLE");
+        let (status, answer) = call(&router, get(&format!("{COUNT}?userId=u1"), Some(KEY))).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(answer["code"], "VECTOR_UNAVAILABLE");
+    }
+
+    #[tokio::test]
     async fn k_out_of_range_is_400() {
         let (_dir, router) = fixture("k-range");
         for k in [json!(0), json!(21), json!(-1), json!("3"), json!(1.5)] {

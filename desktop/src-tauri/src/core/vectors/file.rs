@@ -73,6 +73,29 @@ fn read_hash(path: &Path) -> Option<String> {
         .map(|text| text.trim().to_ascii_lowercase())
 }
 
+/// The JSON is missing. That is "no file yet" only when nothing committed
+/// remains: no hash file, and no hash `.tmp` unless it belongs to a
+/// `json.tmp` that was never renamed (a first write cut short before its
+/// commit point, which the caller never saw succeed). A hash or a hash `.tmp`
+/// without its JSON means a collection that was deleted or lost, so it is
+/// `Unavailable` and nothing is removed.
+fn load_missing(paths: &Paths) -> Result<Option<Loaded>, VectorError> {
+    if paths.hash.exists() {
+        return Err(VectorError::Unavailable);
+    }
+    if paths.hash_tmp.exists() {
+        let pending = fs::read(&paths.json_tmp)
+            .ok()
+            .map(|bytes| hex_digest(&bytes));
+        if read_hash(&paths.hash_tmp) != pending {
+            return Err(VectorError::Unavailable);
+        }
+        let _ = fs::remove_file(&paths.hash_tmp);
+    }
+    let _ = fs::remove_file(&paths.json_tmp);
+    Ok(None)
+}
+
 /// Reads the collection. `Ok(None)` means there is no file yet. Any file that
 /// is present but unreadable, unhashed, mismatched or malformed is
 /// `Unavailable`, never an empty store.
@@ -80,10 +103,7 @@ pub(super) fn load(dir: &Path, collection: &str) -> Result<Option<Loaded>, Vecto
     let paths = paths(dir, collection);
     let bytes = match fs::read(&paths.json) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            let _ = fs::remove_file(&paths.json_tmp);
-            return Ok(None);
-        }
+        Err(error) if error.kind() == ErrorKind::NotFound => return load_missing(&paths),
         Err(_) => return Err(VectorError::Unavailable),
     };
     let digest = hex_digest(&bytes);
@@ -223,6 +243,63 @@ mod tests {
         drop(store_with(&dir, 1));
         let paths = paths(dir.path(), "notes");
         fs::remove_file(&paths.hash).expect("remove");
+        let store = VectorStore::open(dir.path(), "notes").expect("open");
+        assert_eq!(store.count("u1"), Err(VectorError::Unavailable));
+    }
+
+    #[test]
+    fn missing_json_beside_a_hash_is_unavailable() {
+        let dir = TestDir::new("json-gone");
+        drop(store_with(&dir, 2));
+        let paths = paths(dir.path(), "notes");
+        fs::remove_file(&paths.json).expect("remove json");
+        let store = VectorStore::open(dir.path(), "notes").expect("open");
+        assert_eq!(store.count("u1"), Err(VectorError::Unavailable));
+        assert_eq!(
+            store.query(&[0.0, 0.0], "u1", 5),
+            Err(VectorError::Unavailable)
+        );
+        let added = store.add(vec![rec("x", "x", "u1", vec![0.0, 0.0])]);
+        assert_eq!(added, Err(VectorError::Unavailable));
+        assert!(!paths.json.exists());
+    }
+
+    #[test]
+    fn missing_json_beside_a_hash_tmp_is_unavailable() {
+        let dir = TestDir::new("json-gone-tmp");
+        drop(store_with(&dir, 1));
+        let paths = paths(dir.path(), "notes");
+        fs::rename(&paths.hash, &paths.hash_tmp).expect("move hash");
+        fs::remove_file(&paths.json).expect("remove json");
+        let store = VectorStore::open(dir.path(), "notes").expect("open");
+        assert_eq!(store.count("u1"), Err(VectorError::Unavailable));
+        assert!(paths.hash_tmp.exists());
+    }
+
+    #[test]
+    fn interrupted_first_write_before_the_json_rename_is_empty() {
+        let dir = TestDir::new("first-write-cut");
+        fs::create_dir_all(dir.path()).expect("dir");
+        let paths = paths(dir.path(), "notes");
+        let body = br#"{"half":"committed"}"#;
+        fs::write(&paths.json_tmp, body).expect("json tmp");
+        fs::write(&paths.hash_tmp, hex_digest(body)).expect("hash tmp");
+        let store = VectorStore::open(dir.path(), "notes").expect("open");
+        assert_eq!(store.count("u1"), Ok(0));
+        assert!(!paths.json_tmp.exists());
+        assert!(!paths.hash_tmp.exists());
+        store
+            .add(vec![rec("a", "a", "u1", vec![1.0, 0.0])])
+            .expect("add after the cut");
+        assert_eq!(store.count("u1"), Ok(1));
+    }
+
+    #[test]
+    fn stray_hash_tmp_that_matches_no_json_tmp_is_unavailable() {
+        let dir = TestDir::new("stray-hash-tmp");
+        fs::create_dir_all(dir.path()).expect("dir");
+        let paths = paths(dir.path(), "notes");
+        fs::write(&paths.hash_tmp, "00").expect("hash tmp");
         let store = VectorStore::open(dir.path(), "notes").expect("open");
         assert_eq!(store.count("u1"), Err(VectorError::Unavailable));
     }

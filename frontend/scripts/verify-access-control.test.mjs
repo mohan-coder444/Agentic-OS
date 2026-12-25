@@ -168,16 +168,50 @@ test("session_written_to_file", async () => {
   });
 });
 
-test("legacy_session_call_without_local_app_data_uses_fake_redis", async () => {
+function writeLegacyEnvFiles(dir) {
+  const authDir = join(dir, "backend", "services", "auth");
+  mkdirSync(authDir, { recursive: true });
+  writeFileSync(join(dir, ".env"), "REDIS_PASSWORD=synthetic-redis-password\n");
+  writeFileSync(join(authDir, ".env"), "JWT_SECRET=synthetic-jwt-secret\n");
+}
+
+for (const [name, extra] of [
+  ["omitted_local_app_data_is_refused_without_redis", {}],
+  ["explicit_undefined_local_app_data_is_refused_without_redis", { localAppData: undefined }],
+  ["a_truthy_non_boolean_opt_in_is_refused_without_redis", { legacyRedis: "false" }],
+]) {
+  test(name, async () => {
+    await withTempDir(async (dir) => {
+      writeLegacyEnvFiles(dir);
+      let redisCalls = 0;
+      await assert.rejects(
+        createTestSession({
+          root: dir,
+          userId: "legacy-user",
+          name: "Legacy",
+          email: "legacy@example.invalid",
+          signToken: () => "synthetic-token",
+          redisCommandsImpl: async () => {
+            redisCalls += 1;
+            return ["+OK"];
+          },
+          ...extra,
+        }),
+        { message: "A test session needs localAppData, or legacyRedis: true for the legacy Redis path" },
+      );
+      assert.equal(redisCalls, 0);
+    });
+  });
+}
+
+test("legacy_redis_opt_in_uses_fake_redis", async () => {
   await withTempDir(async (dir) => {
-    const authDir = join(dir, "backend", "services", "auth");
-    mkdirSync(authDir, { recursive: true });
-    writeFileSync(join(dir, ".env"), "REDIS_PASSWORD=synthetic-redis-password\n");
-    writeFileSync(join(authDir, ".env"), "JWT_SECRET=synthetic-jwt-secret\n");
+    writeLegacyEnvFiles(dir);
 
     let redisCall;
     const session = await createTestSession({
       root: dir,
+      legacyRedis: true,
       userId: "legacy-user",
       name: "Legacy",
       email: "legacy@example.invalid",

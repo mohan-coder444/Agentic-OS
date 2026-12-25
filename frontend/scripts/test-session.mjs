@@ -194,9 +194,13 @@ export async function createTestSession({
   email,
   ttlSeconds = 3600,
   signToken,
+  legacyRedis = false,
   redisCommandsImpl = redisCommands,
 }) {
   if (localAppData === undefined) {
+    if (legacyRedis !== true) {
+      throw new Error("A test session needs localAppData, or legacyRedis: true for the legacy Redis path");
+    }
     let sign = signToken;
     if (!sign) {
       const secret = readEnvValue(resolve(root, "backend", "services", "auth", ".env"), "JWT_SECRET");

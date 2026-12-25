@@ -40,6 +40,7 @@ mkdirSync(OUT, { recursive: true });
 const { createTestSession } = await import("./test-session.mjs");
 const session = await createTestSession({
   root,
+  legacyRedis: true,
   userId: "smoke-test-user",
   name: "Smoke Test",
   email: "smoke@test.local",

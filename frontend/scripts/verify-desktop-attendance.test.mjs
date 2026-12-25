@@ -153,6 +153,7 @@ test("sessions in Tauri mode: each user is seeded into its own profile localappd
     assert.equal(calls[0].userId, "owner-a");
     assert.equal(calls[1].userId, "owner-b");
     assert.equal(calls[0].root, "/test-root");
+    for (const call of calls) assert.equal("legacyRedis" in call, false);
     assert.ok(existsSync(join(profileA, "localappdata")));
     assert.ok(existsSync(join(profileB, "localappdata")));
     assert.equal(result.sessionA.token, "t-owner-a");
@@ -174,7 +175,10 @@ test("sessions in Electron mode: the Redis path is kept, no localAppData", async
     createSession,
   });
   assert.equal(calls.length, 2);
-  for (const call of calls) assert.equal("localAppData" in call, false);
+  for (const call of calls) {
+    assert.equal("localAppData" in call, false);
+    assert.equal(call.legacyRedis, true);
+  }
   assert.equal(result.detail, "two distinct users, stored in Redis");
 });
 

@@ -272,6 +272,8 @@ export async function seedProofSessions({
     if (tauri) {
       options.localAppData = join(profile, "localappdata");
       await mkdir(options.localAppData, { recursive: true });
+    } else {
+      options.legacyRedis = true;
     }
     return createSession(options);
   };

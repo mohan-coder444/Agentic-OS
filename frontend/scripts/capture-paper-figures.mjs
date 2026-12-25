@@ -12,6 +12,7 @@ mkdirSync(paperFigures, { recursive: true });
 const { createTestSession } = await import("./test-session.mjs");
 const session = await createTestSession({
   root,
+  legacyRedis: true,
   userId: "paper-figure-user",
   name: "Nexus AI Demo",
   email: "demo@nexus.local",

@@ -31,7 +31,7 @@ const call = async (path, { cookie, method = "GET", body, headers = {}, raw } = 
 };
 
 const userId = "input-test-user";
-const session = await createTestSession({ root, userId, name: "Input", email: "input@test.local" });
+const session = await createTestSession({ root, legacyRedis: true, userId, name: "Input", email: "input@test.local" });
 const { token } = session;
 let conversationId = null;
 

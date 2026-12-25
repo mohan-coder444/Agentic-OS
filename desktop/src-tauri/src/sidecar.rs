@@ -69,7 +69,10 @@ pub enum SidecarError {
 impl SidecarError {
     pub fn label(self) -> &'static str {
         match self {
-            Self::PortInUse => "Agent port 8003 is in use",
+            Self::PortInUse => {
+                "Agent port 8003 is already in use, probably by the old Nexus AI agent container. \
+                 Stop that container (for example with docker stop), then start again"
+            }
             Self::Missing => "Agent files are missing",
             Self::Unhealthy => "Agent did not become healthy",
             Self::Exited => "Agent stopped unexpectedly",

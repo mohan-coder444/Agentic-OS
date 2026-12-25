@@ -2461,10 +2461,12 @@ fn the_sidecar_label_replaces_the_agent_sentence_and_keeps_a_cookbook_warning() 
         reachable: false,
         detail: AGENT_NOT_RUNNING.to_string(),
     };
+    let port_label = nexus_desktop::sidecar::SidecarError::PortInUse.label();
     assert_eq!(
-        with_agent_details(plain, Some("Agent port 8003 is in use"), None).detail,
-        "Agent port 8003 is in use."
+        with_agent_details(plain, Some(port_label), None).detail,
+        format!("{port_label}.")
     );
+    assert!(port_label.contains("8003") && port_label.contains("docker stop"));
     let warned = Status {
         reachable: false,
         detail: format!("{AGENT_NOT_RUNNING} Cookbook forwarding is disabled: busy."),

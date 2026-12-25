@@ -235,10 +235,13 @@ async fn port_in_use_refuses_start() {
     )
     .await;
     assert_eq!(started.err(), Some(SidecarError::PortInUse));
+    let label = SidecarError::PortInUse.to_string();
     assert_eq!(
-        SidecarError::PortInUse.to_string(),
-        "Agent port 8003 is in use"
+        label,
+        "Agent port 8003 is already in use, probably by the old Nexus AI agent container. \
+         Stop that container (for example with docker stop), then start again"
     );
+    assert!(!label.ends_with('.'), "the gate appends the full stop");
     assert!(!record.exists(), "node must not be spawned");
 }
 

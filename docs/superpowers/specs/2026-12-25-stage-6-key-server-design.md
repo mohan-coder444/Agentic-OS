@@ -1,6 +1,6 @@
 # Stage 6 design: key server for invited friends
 
-Date: 2026-12-25. Status: draft, checked by a builder review, waiting for the owner's approval.
+Date: 2026-12-25. Status: approved by the owner, checked by a builder review.
 
 ## Intent
 

@@ -15,7 +15,7 @@ that stage recorded and measured.
 | 4. Cookbook | `2026-12-19-stage-4-cookbook.md` (detailed) | Native scoring, downloads and Ollama registration in the core | yes (agent, Redis, ChromaDB) | Exact replay with pinned hardware, verified import, desktop acceptance and rollback |
 | 5. Agent sidecar | [Stage 5 plan](2026-12-24-stage-5-agent.md) | Agent as a bundled Node sidecar; embedded vectors; Redis gone | legacy Compose calls and attendance | agent recording replays at 100%; Chroma export imported; access checks 5a-6b pass. **Live since 2026-12-25.** [Results and rollback exercise](../../../rust/stage5/RESULTS.md) |
 | 6. Key server | [Stage 6 plan](2026-12-25-stage-6-key-server.md) | Owner-hosted key server; per-user key choice in the app | no | no key or Atlas credential reachable on a friend's machine; invite and limit checks pass. Deployment requires separate approval. |
-| 7. Single installer | [Stage 7 design](../specs/2026-12-28-stage-7-installer-design.md) | One Windows installer for the owner | attendance verification only | clean-machine install, full replay, desktop proof, final measurements |
+| 7. Single installer | [Stage 7 plan](2026-12-28-stage-7-installer.md) · [Design](../specs/2026-12-28-stage-7-installer-design.md) | One Windows installer for the owner | attendance verification only | clean-machine install, full replay, desktop proof, final measurements |
 
 **Order changed 2026-12-28.** Stage 6 is paused on `rust/stage-6-key-server` at `8aa4ae0`.
 Task 9 still needs its report and independent review. Stage 7 starts from the Stage 5 application

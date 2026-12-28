@@ -1,6 +1,6 @@
 # Stage 7 design: Nexus AI for one Windows user
 
-2026-12-28 · Proposed for owner review · `rust/stage-7-installer` from `aa3bcda`
+2026-12-28 · Approved by the owner for local implementation · `rust/stage-7-installer` from `aa3bcda`
 
 ## Outcome
 
@@ -20,7 +20,7 @@ The approved migration design leaves the supported Tauri bundler to the builder.
 | Tauri WiX MSI | Useful for managed deployments. Adds MSI component and upgrade work, and the requested deliverable is a setup executable. |
 | Portable folder | Useful for testing the payload. Leaves shortcut creation, upgrades and removal to the owner. |
 
-The following packaging and startup details are builder proposals.
+The owner approved this approach and delegated the implementation plan review.
 
 ## Starting the installed app
 

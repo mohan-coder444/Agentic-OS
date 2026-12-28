@@ -18,7 +18,7 @@ import { NODE_ARCHIVE_SHA256, NODE_VERSION, buildSidecar } from "../stage5/build
 
 export const STAGE_OUTPUT_ROOT = "C:\\nexus-target\\stage7-out";
 
-const MAX_PATH = 150;
+const MAX_PATH = 165;
 const NODE_FILES = new Set(["node.exe", "LICENSE"]);
 const REQUIRED_FILES = ["node/node.exe", "node/LICENSE", "agent/index.js"];
 const UNRELATED_FILES = new Set(["agent/services/agent/Dockerfile", "agent/services/agent/.gitignore"]);
@@ -31,6 +31,7 @@ const PRIVATE_FILES = [
   /^\.git-credentials$/i,
   /(?:service[-_]?account|firebase-adminsdk).*\.json$/i,
 ];
+const EXECUTABLE = /\.(?:exe|com|scr|dll|cpl|sys|msi|msp|bat|cmd|ps1|psm1|vbs|vbe|jse|wsf|wsh|hta)$/i;
 const PACKAGE_DIR = /^node_modules\/(?:@[^/]+\/[^/]+|[^@./][^/]*)(?:\/node_modules\/(?:@[^/]+\/[^/]+|[^@./][^/]*))*$/;
 const NPM_ENVIRONMENT = /^(?:npm_config_.*|NPM_TOKEN|NODE_AUTH_TOKEN)$/i;
 
@@ -146,6 +147,9 @@ function validateEntries(entries) {
         || (/\.json$/i.test(name) && isServiceAccount(path)));
     if (PRIVATE_NAMES.test(name) || privateFile) {
       throw new Error(`Refusing private configuration or credential file: sidecar/${rel}`);
+    }
+    if (!directory && rel !== "node/node.exe" && EXECUTABLE.test(name)) {
+      throw new Error(`Refusing helper executable: sidecar/${rel}`);
     }
   }
 }

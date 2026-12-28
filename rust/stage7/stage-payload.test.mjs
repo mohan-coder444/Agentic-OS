@@ -13,8 +13,9 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, test } from "node:test";
-import { NODE_ARCHIVE_SHA256, NODE_VERSION } from "../stage5/build-sidecar.mjs";
+import { NODE_ARCHIVE_SHA256, NODE_VERSION, withRuntimeDependencies } from "../stage5/build-sidecar.mjs";
 import {
   STAGE_OUTPUT_ROOT,
   assertStageOutput,
@@ -50,7 +51,7 @@ const PACKAGES = {
   "node_modules/express": "5.2.1",
   "node_modules/express/node_modules/debug": "4.4.0",
   "node_modules/@langchain/core": "1.2.9",
-  "node_modules/nodemon": "3.1.14",
+  "node_modules/zod": "4.6.7",
   "node_modules/@napi-rs/canvas-win32-x64-msvc": "0.1.80",
 };
 
@@ -73,6 +74,7 @@ function writeSidecar(sidecar) {
     cpu: ["x64"],
   };
   packages["node_modules/fsevents"] = { version: "2.3.3", optional: true, os: ["darwin"] };
+  packages["node_modules/nodemon"] = { version: "3.1.14", dev: true };
   put(sidecar, "agent/node_modules/@napi-rs/canvas-win32-x64-msvc/skia.win32-x64-msvc.node", "native");
   put(sidecar, "agent/package-lock.json", JSON.stringify({ lockfileVersion: 3, packages }));
 }
@@ -219,6 +221,100 @@ test("refuses_service_account_json", async () => {
   }
 });
 
+test("refuses_helper_executables", async () => {
+  for (const relative of [
+    "agent/node_modules/nodemon/bin/windows-kill.exe",
+    "agent/helper.EXE",
+    "agent/node.exe",
+    "agent/node_modules/express/node/node.exe",
+    "agent/node_modules/express/a.com",
+    "agent/node_modules/express/a.scr",
+    "agent/node_modules/express/a.Dll",
+    "agent/node_modules/express/a.cpl",
+    "agent/node_modules/express/a.sys",
+    "agent/node_modules/express/a.msi",
+    "agent/node_modules/express/a.msp",
+    "agent/node_modules/express/a.bat",
+    "agent/node_modules/express/a.CMD",
+    "agent/node_modules/express/a.ps1",
+    "agent/node_modules/express/a.psm1",
+    "agent/node_modules/express/a.vbs",
+    "agent/node_modules/express/a.vbe",
+    "agent/node_modules/express/a.jse",
+    "agent/node_modules/express/a.wsf",
+    "agent/node_modules/express/a.wsh",
+    "agent/node_modules/express/a.hta",
+  ]) {
+    await assert.rejects(
+      stageWith((sidecar) => put(sidecar, relative)),
+      (error) => /helper executable/.test(error.message) && error.message.endsWith(`sidecar/${relative}`),
+      relative,
+    );
+  }
+  // The runtime itself, native modules, build-removed shims and look-alike names stay allowed.
+  await stageWith((sidecar) => {
+    put(sidecar, "agent/node_modules/express/binding.node");
+    put(sidecar, "agent/node_modules/express/index.cjs");
+    put(sidecar, "agent/node_modules/express/example.com/index.js");
+    put(sidecar, "agent/node_modules/.bin/nodemon.cmd");
+    put(sidecar, "node/nodevars.bat");
+  });
+});
+
+test("installed_development_package_is_refused", async () => {
+  await assert.rejects(
+    stageWith((sidecar) => put(sidecar, "agent/node_modules/nodemon/package.json", manifest("nodemon", "3.1.14"))),
+    /not in the generated lockfile: node_modules\/nodemon$/,
+  );
+});
+
+test("agent_lock_classifies_nodemon_as_development_only", () => {
+  const backend = fileURLToPath(new URL("../../backend/", import.meta.url));
+  const json = (path) => JSON.parse(readFileSync(join(backend, path), "utf8"));
+  const agentPackage = json("services/agent/package.json");
+  const lock = json("services/agent/package-lock.json");
+  const root = lock.packages[""];
+
+  for (const declared of [agentPackage, root]) {
+    assert.equal(declared.dependencies.nodemon, undefined);
+    assert.deepEqual(declared.devDependencies, { nodemon: "^3.1.14" });
+  }
+  assert.deepEqual(root.dependencies, agentPackage.dependencies);
+  // The generated staging manifest keeps the classification that npm ci --omit=dev reads.
+  const generated = withRuntimeDependencies(agentPackage, json("package-lock.json"));
+  assert.deepEqual(generated.devDependencies, { nodemon: "^3.1.14" });
+  assert.equal(generated.dependencies.nodemon, undefined);
+
+  const resolveFrom = (from, name) => {
+    for (let base = from; ; base = base.slice(0, Math.max(0, base.lastIndexOf("/node_modules/")))) {
+      const path = `${base ? `${base}/` : ""}node_modules/${name}`;
+      if (lock.packages[path] || !base) return lock.packages[path] ? path : null;
+    }
+  };
+  const reachable = (names) => {
+    const seen = new Set();
+    const queue = names.map((name) => resolveFrom("", name));
+    while (queue.length) {
+      const path = queue.pop();
+      if (!path || seen.has(path)) continue;
+      seen.add(path);
+      const { dependencies, optionalDependencies, peerDependencies } = lock.packages[path];
+      for (const name of Object.keys({ ...dependencies, ...optionalDependencies, ...peerDependencies })) {
+        queue.push(resolveFrom(path, name));
+      }
+    }
+    return seen;
+  };
+  const production = reachable(Object.keys(root.dependencies));
+  const development = reachable(Object.keys(root.devDependencies));
+  assert.ok(development.has("node_modules/nodemon"));
+  assert.equal(production.has("node_modules/nodemon"), false);
+  for (const [path, entry] of Object.entries(lock.packages)) {
+    if (!path) continue;
+    assert.equal(Boolean(entry.dev), !production.has(path), path);
+  }
+});
+
 test("requires_node_license_and_entry", async () => {
   for (const relative of ["node/node.exe", "node/LICENSE", "agent/index.js"]) {
     await assert.rejects(
@@ -230,11 +326,11 @@ test("requires_node_license_and_entry", async () => {
 });
 
 test("refuses_long_or_non_ascii_paths", async () => {
-  const exact = `agent/${"a".repeat(70)}/${"b".repeat(73)}`;
-  assert.equal(exact.length, 150);
+  const exact = `agent/${"a".repeat(70)}/${"b".repeat(88)}`;
+  assert.equal(exact.length, 165);
   await stageWith((sidecar) => put(sidecar, exact));
 
-  await assert.rejects(stageWith((sidecar) => put(sidecar, `${exact}c`)), /150 characters/);
+  await assert.rejects(stageWith((sidecar) => put(sidecar, `${exact}c`)), /165 characters/);
   await assert.rejects(stageWith((sidecar) => put(sidecar, "agent/caf\u00e9.js")), /non-ASCII/);
   await assert.rejects(
     stageWith((sidecar) => mkdirSync(join(sidecar, "agent", "\u65e5"))),

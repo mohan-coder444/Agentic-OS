@@ -172,6 +172,15 @@ window, gateway median/p90 1.7/2.8 ms, warm Ollama 1.41 s. The script marked the
 cold, but neither prior timestamp was available. This is a fresh-profile reference.
 Repeat both versions together for the actual comparison. See [[2026-12-13 - Stage 1 Results]].
 
+## Stage 7 installer — 2026-12-29
+
+The personal setup is 53,658,456 bytes (53.7 MB), under half of RC3's 117 MB setup. It
+includes the app, Node 22.24.0 and the agent; Docker and Ollama are not included. Its payload
+is 17,973 files, 302,491,540 bytes.
+
+This is the only Stage 7 measurement. Installed size, window time, agent readiness, RAM and
+latency are unmeasured, because the setup has not been run. See `rust/stage7/RESULTS.md`.
+
 ## Issue found while measuring
 
 The local `redis:7-alpine` image was the ARM version and kept crashing on this x64 laptop. It

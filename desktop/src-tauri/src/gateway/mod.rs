@@ -7,7 +7,7 @@
 //
 // Until `configure` is called the gateway is unconfigured: `/api`
 // answers, preflights answer, and everything else is 503
-// `SERVICE_UNAVAILABLE` — the app window still opens with Docker down.
+// `SERVICE_UNAVAILABLE` — the app window still opens without a backend.
 
 pub mod config;
 pub mod cors;
@@ -56,8 +56,7 @@ struct Runtime {
 /// Which of the desktop's own services (auth, chat, cookbook) the gateway may
 /// forward to. The standalone gateway has no embedded listeners and
 /// always forwards (the default); the desktop restricts forwarding to
-/// ports whose ownership is known — its own bound listeners or the
-/// confirmed legacy Docker bindings — and revokes it live the moment
+/// ports its own listeners have bound, and revokes it live the moment
 /// ownership is lost. Agent remains ungated.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CoreOwnership {

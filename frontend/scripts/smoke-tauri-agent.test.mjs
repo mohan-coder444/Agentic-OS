@@ -3,13 +3,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import {
-  RETIRE_CALL,
   START_WAIT_MS,
+  checkNoDockerCalls,
   checkStart,
   checkStop,
+  dockerCalls,
   isAgentHealthy,
   missingSidecarFiles,
-  projectCallsFrom,
+  smokeTarget,
   syntheticAgentEnv,
   withDeadline,
 } from "./smoke-tauri-agent.mjs";
@@ -34,32 +35,50 @@ test("missingSidecarFiles names what locate_in would not find", () => {
   assert.deepEqual(missingSidecarFiles(exeDir, dev, (p) => p.startsWith(dev)), []);
 });
 
-test("projectCallsFrom keeps only the project's calls, in order", () => {
-  const project = "C:\\tmp\\Nexus AI project";
-  const log = [
-    `C:\\elsewhere\tps|-a`,
-    `${project}\t${RETIRE_CALL}`,
-    `${project}\tcompose|stop`,
-    "",
-  ].join("\r\n");
-  assert.deepEqual(projectCallsFrom(log, project), [RETIRE_CALL, "compose|stop"]);
-  assert.deepEqual(projectCallsFrom(undefined, project), []);
+test("smokeTarget: an explicit executable uses its own sidecar, never the dev override", () => {
+  const built = join("D:", "target", "release", "app.exe");
+  const installed = join("C:", "installed", "app.exe");
+  const override = join("D:", "dev-sidecar");
+  assert.deepEqual(smokeTarget({}, built), { exe: built, sidecarOverride: undefined, installed: false });
+  assert.deepEqual(smokeTarget({ NEXUS_SMOKE_EXE: "", NEXUS_SIDECAR_DIR: override }, built), {
+    exe: built,
+    sidecarOverride: override,
+    installed: false,
+  });
+  assert.deepEqual(smokeTarget({ NEXUS_SMOKE_EXE: installed, NEXUS_SIDECAR_DIR: override }, built), {
+    exe: installed,
+    sidecarOverride: undefined,
+    installed: true,
+  });
 });
 
-test("checkStart wants started, the retire call first and no compose up", () => {
-  assert.equal(checkStart({ code: "started" }, [RETIRE_CALL, "compose|stop"]).ok, true);
-  assert.equal(checkStart({ code: "started" }, [RETIRE_CALL, "compose|up|-d"]).ok, false);
-  assert.equal(checkStart({ code: "started" }, ["compose|up|-d", RETIRE_CALL]).ok, false);
-  assert.equal(checkStart({ code: "agent-missing" }, [RETIRE_CALL]).ok, false);
-  assert.equal(checkStart({ code: "agent-port-in-use" }, [RETIRE_CALL], "agent-port-in-use").ok, true);
+test("dockerCalls keeps every call, from any working folder", () => {
+  const log = ["C:\\project\tcompose|stop", "C:\\elsewhere\tps|-a", ""].join("\r\n");
+  assert.deepEqual(dockerCalls(log), ["C:\\project\tcompose|stop", "C:\\elsewhere\tps|-a"]);
+  assert.deepEqual(dockerCalls(""), []);
+  assert.deepEqual(dockerCalls(undefined), []);
+});
+
+test("checkNoDockerCalls fails on any call and names it", () => {
+  assert.equal(checkNoDockerCalls([]).ok, true);
+  const failed = checkNoDockerCalls(["C:\\elsewhere\tps|-a"]);
+  assert.equal(failed.ok, false);
+  assert.match(failed.detail, /ps\|-a/);
+});
+
+test("checkStart wants the outcome code and no Docker call", () => {
+  assert.equal(checkStart({ code: "started" }, []).ok, true);
+  assert.equal(checkStart({ code: "started" }, ["C:\\x\tcompose|up|-d"]).ok, false);
+  assert.equal(checkStart({ code: "agent-missing" }, []).ok, false);
+  assert.equal(checkStart({ code: "agent-port-in-use" }, [], "agent-port-in-use").ok, true);
   assert.equal(checkStart(undefined, []).ok, false);
 });
 
-test("checkStop wants stopped and compose stop as the next call", () => {
-  assert.equal(checkStop({ code: "stopped" }, [RETIRE_CALL, "compose|stop"]).ok, true);
-  assert.equal(checkStop({ code: "stopped" }, [RETIRE_CALL]).ok, false);
-  assert.equal(checkStop({ code: "stopped" }, [RETIRE_CALL, "compose|down"]).ok, false);
-  assert.equal(checkStop({ code: "failed" }, [RETIRE_CALL, "compose|stop"]).ok, false);
+test("checkStop wants stopped and no Docker call", () => {
+  assert.equal(checkStop({ code: "stopped" }, []).ok, true);
+  assert.equal(checkStop({ code: "stopped" }, ["C:\\x\tcompose|stop"]).ok, false);
+  assert.equal(checkStop({ code: "failed" }, []).ok, false);
+  assert.equal(checkStop(undefined, []).ok, false);
 });
 
 test("isAgentHealthy needs 200 and the agent's greeting", () => {

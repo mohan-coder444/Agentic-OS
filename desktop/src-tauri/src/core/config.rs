@@ -85,6 +85,35 @@ fn map(error: crate::gateway::ConfigError) -> ConfigError {
     ConfigError::new(error.to_string())
 }
 
+/// Checks that `project_folder` holds everything Start needs, without
+/// writing anything: a folder that fails here never gets a service key.
+/// Errors name the setting and the path inside the folder only.
+pub fn validate_selection(project_folder: &Path) -> Result<(), ConfigError> {
+    let read = |file: &str| {
+        read_env_file(&project_folder.join(file))
+            .map_err(|_| ConfigError::new(format!("could not read {file}")))
+    };
+    let gateway_file = "backend/gateway/.env";
+    let auth_file = "backend/services/auth/.env";
+    let gateway = read(gateway_file)?;
+    required(&gateway, "JWT_SECRET", Path::new(gateway_file)).map_err(map)?;
+    let auth = read(auth_file)?;
+    required(&auth, "MONGO_URI", Path::new(auth_file)).map_err(map)?;
+    read("backend/services/agent/.env")?;
+    for optional in [".env", "backend/services/cookbook/.env"] {
+        if project_folder.join(optional).exists() {
+            read(optional)?;
+        }
+    }
+    resolve_project_id(None, None, &project_folder.join(".env")).map_err(|_| {
+        ConfigError::new(
+            "FIREBASE_PROJECT_ID is missing. Set it in backend/services/auth/.env or provide \
+             backend/services/auth/serviceAccountKey.json with a project_id.",
+        )
+    })?;
+    Ok(())
+}
+
 /// Loads the core configuration from `project_folder`. A missing or
 /// empty required variable is an error naming its file and variable.
 pub fn load(project_folder: &Path, sessions: Arc<SessionStore>) -> Result<CoreConfig, ConfigError> {

@@ -4,9 +4,9 @@
 // the existing `core::lifecycle::tests` module with
 // `include!("lifecycle/task12_tests.rs");`. Inclusion keeps the
 // helpers defined there (`test_config`, `test_cookbook_config`,
-// `spare_port`, `until`, `cookbook_get`, `verifier_factory`,
-// `FakeChecker`) and the `super::*` imports in scope. Every item
-// here is prefixed `task12` so it cannot collide with them.
+// `spare_port`, `until`, `cookbook_get`, `verifier_factory`) and
+// the `super::*` imports in scope. Every item here is prefixed
+// `task12` so it cannot collide with them.
 //
 // The tests exercise the real persistent worker over loopback ports
 // with synthetic temporary roots only. Cookbook dependencies come
@@ -272,10 +272,6 @@ async fn task12_start_blocked_download(
             spare_port(),
             spare_port(),
             (http_port, 0),
-            Arc::new(FakeChecker {
-                auth: false,
-                chat: false,
-            }),
         )
         .await;
     until("blocked-download Cookbook listener", || {
@@ -483,10 +479,6 @@ async fn cookbook_binds_without_ollama_or_hardware_probe_or_atlas() {
             spare_port(),
             spare_port(),
             (http_port, 0),
-            Arc::new(FakeChecker {
-                auth: false,
-                chat: false,
-            }),
         )
         .await;
     until("Cookbook listener without Ollama, probe or Atlas", || {
@@ -762,14 +754,10 @@ async fn cookbook_pair_binds_both_or_neither_when_http_port_held() {
             spare_port(),
             spare_port(),
             (http_port, tls_port),
-            Arc::new(FakeChecker {
-                auth: false,
-                chat: false,
-            }),
         )
         .await;
     until("cookbook pair conflict state", || {
-        handle.cookbook_state() == CoreState::PortBusy { by_docker: false }
+        handle.cookbook_state() == CoreState::PortBusy
     })
     .await;
     // Cover several worker retries (50ms bind retry) while hammering.

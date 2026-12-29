@@ -7,31 +7,34 @@
 // this process only, through WebView2's environment variable; the app has no
 // debug switch of its own.
 //
-// Nothing outside the run is changed. Docker is a fake (the fake_docker
-// example, copied as docker.exe in front of PATH) in a throwaway project
-// folder. The gateway on 8005 and the embedded auth/chat on 8001/8002 may
-// be the app's own (free port: each must answer GET /api) or held by the
-// old Docker services (held port: the run asserts the window still opens
-// and status() says so, in gateway→auth→chat precedence, and skips the
-// steps that need the embedded listener — see the precondition in
-// main()). Anything needing the real stack skips explicitly. Nothing real
-// is ever stopped or started. Native dialogs are found by window class
-// inside the app's own process and answered there; no keystrokes are sent
-// anywhere.
+// Nothing outside the run is changed. The project folder is a throwaway one,
+// chosen in the native folder picker. A fake docker (the fake_docker example,
+// copied as docker.exe in front of PATH) is a sentinel: Start services, Stop
+// services, the folder change and exit must log no Docker call. The gateway on
+// 8005 and the embedded auth/chat on 8001/8002 may be the app's own (free
+// port: each must answer GET /api) or held by another program (the run asserts
+// the window still opens and status() says so, in gateway→auth→chat
+// precedence, and skips the steps that need the embedded listener — see the
+// precondition in main()). Anything needing the real stack skips explicitly.
+// Nothing real is ever stopped or started. Native dialogs are found by window
+// class inside the app's own process and answered there; no keystrokes are
+// sent anywhere.
 //
 // The agent on 8003 is the app's own sidecar, started by Start services from
-// <exe dir>\sidecar (or NEXUS_SIDECAR_DIR) against a synthetic agent .env, so
-// Start must not run `compose up`. The run stops it again with Stop services.
+// <exe dir>\sidecar (or NEXUS_SIDECAR_DIR) against a synthetic agent .env.
+// The run stops it again with Stop services.
 //
 // Requires: the release build (cargo build --release in desktop/src-tauri)
 // with its sidecar folder beside the exe (node rust/stage5/build-sidecar.mjs),
 // the fake_docker example (cargo test or cargo build --example fake_docker)
 // and the fake_chrome example (cargo build --example fake_chrome), which
 // stands in for Chrome so a sign-in launch never opens a real browser.
+// NEXUS_SMOKE_EXE runs an installed executable with the sidecar beside it
+// instead of the release build.
 
 import { chromium } from "playwright";
 import { spawn, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
@@ -40,11 +43,13 @@ import { fileURLToPath } from "node:url";
 import {
   AGENT_PORT,
   START_WAIT_MS,
+  checkNoDockerCalls,
   checkStart,
   checkStop,
+  dockerCalls,
   isAgentHealthy,
   missingSidecarFiles,
-  projectCallsFrom,
+  smokeTarget,
   syntheticAgentEnv,
   withDeadline,
 } from "./smoke-tauri-agent.mjs";
@@ -52,7 +57,8 @@ import {
 const here = dirname(fileURLToPath(import.meta.url));
 const tauriDir = resolve(here, "..", "..", "desktop", "src-tauri");
 const targetDir = process.env.CARGO_TARGET_DIR ? resolve(process.env.CARGO_TARGET_DIR) : join(tauriDir, "target");
-const EXE = join(targetDir, "release", "nexus-ai-desktop.exe");
+const TARGET = smokeTarget(process.env, join(targetDir, "release", "nexus-ai-desktop.exe"));
+const EXE = resolve(TARGET.exe);
 const FAKE_DOCKER = ["debug", "release"]
   .map((profile) => join(targetDir, profile, "examples", "fake_docker.exe"))
   .find(existsSync);
@@ -97,18 +103,10 @@ function phase(label) {
   smokePhase.label = label;
 }
 
-// The exact status() details for a gateway listener that cannot bind 8005
-// (services.rs, GatewayState::unavailable_detail).
-const OLD_GATEWAY_DETAIL =
-  "The old Docker gateway is still running on port 8005. Click Start services to replace it.";
-const OTHER_PROGRAM_DETAIL = "Another program is using port 8005.";
-// The same details for the embedded core ports (services.rs CoreState).
-const OLD_AUTH_DETAIL =
-  "The old Docker auth service is still running on port 8001. Click Start services to replace it.";
-const OLD_CHAT_DETAIL =
-  "The old Docker chat service is still running on port 8002. Click Start services to replace it.";
-const OTHER_AUTH_DETAIL = "Another program is using port 8001.";
-const OTHER_CHAT_DETAIL = "Another program is using port 8002.";
+// The exact status() details for a port another program holds (services.rs).
+const HELD_GATEWAY_DETAIL = "Another program is using port 8005.";
+const HELD_AUTH_DETAIL = "Another program is using port 8001.";
+const HELD_CHAT_DETAIL = "Another program is using port 8002.";
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
@@ -150,7 +148,7 @@ function fetchWithHost(path, hostHeader) {
 }
 
 // GET http://127.0.0.1:<port>/api: whoever holds the port (an embedded
-// listener, a Docker service, or nobody). Resolves null when refused.
+// listener, another program, or nobody). Resolves null when refused.
 function fetchPortApi(port) {
   return new Promise((done) => {
     const req = request({ host: "127.0.0.1", port, path: "/api", method: "GET" }, (res) => {
@@ -193,20 +191,6 @@ function probeHeld(port) {
   });
 }
 
-// Who holds a core port, via this script's own (real) docker: "free"
-// (nothing listens), "docker-held" (the service's container), or
-// "other-held". A hung docker counts as other-held, never free.
-async function classifyPortHolder(port, service) {
-  if (!(await probeHeld(port))) return { mode: "free", name: "" };
-  const ps = spawnSync(
-    "docker",
-    ["ps", "--filter", `label=com.docker.compose.service=${service}`, "--filter", `publish=${port}`, "--format", "{{.Names}}"],
-    { encoding: "utf8", windowsHide: true, timeout: 10000 }
-  );
-  const names = ps.status === 0 ? ps.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : [];
-  return names.length ? { mode: "docker-held", name: names[0] } : { mode: "other-held", name: "" };
-}
-
 // One synthetic handoff POST, with exactly the headers the real sign-in
 // page sends. Resolves with the status code.
 function postHandoff(state, idToken) {
@@ -235,6 +219,12 @@ function postHandoff(state, idToken) {
     req.end(body);
   });
 }
+
+function readDockerCalls() {
+  return dockerCalls(existsSync(fakeLog) ? readFileSync(fakeLog, "utf8") : "");
+}
+
+const samePath = (a, b) => realpathSync.native(a).toLowerCase() === realpathSync.native(b).toLowerCase();
 
 function readLaunchedUrl() {
   try {
@@ -289,6 +279,16 @@ public static class NexusSmokeWin {
     var e = FileNameEdit(dlg); if (e == IntPtr.Zero) return false;
     SendMessage(e, 0x000C, IntPtr.Zero, path); return true;
   }
+  // The folder picker's "Folder:" box sits on the dialog itself, not in a
+  // combo box like the file name box.
+  public static bool SetFolderName(IntPtr dlg, string path) {
+    IntPtr found = IntPtr.Zero;
+    EnumChildWindows(dlg, (h, l) => {
+      if (Cls(h) == "Edit" && GetParent(h) == dlg) { found = h; return false; }
+      return true; }, IntPtr.Zero);
+    if (found == IntPtr.Zero) return SetFileName(dlg, path);
+    SendMessage(found, 0x000C, IntPtr.Zero, path); return true;
+  }
   public static void Command(IntPtr dlg, int id) { PostMessage(dlg, 0x0111, (IntPtr)id, IntPtr.Zero); }
   public static int CloseMain(uint pid) {
     int n = 0;
@@ -301,6 +301,14 @@ $deadline = (Get-Date).AddSeconds(20)
 function Wait-Dialog { while ((Get-Date) -lt $deadline) { $d = [NexusSmokeWin]::Dialog($ProcessId); if ($d -ne [IntPtr]::Zero) { return $d }; Start-Sleep -Milliseconds 200 }; throw "no dialog" }
 switch ($Mode) {
   "cancel" { $d = Wait-Dialog; $t = [NexusSmokeWin]::DialogTitle($d); [NexusSmokeWin]::Command($d, 2); @{ title = $t } | ConvertTo-Json -Compress }
+  "folder" {
+    $d = Wait-Dialog; $t = [NexusSmokeWin]::DialogTitle($d)
+    if (-not [NexusSmokeWin]::SetFolderName($d, $Arg)) { throw "no folder name box" }
+    [NexusSmokeWin]::Command($d, 1)
+    # A typed path can navigate into the folder first; a second OK selects it.
+    Start-Sleep -Milliseconds 1500
+    if ([NexusSmokeWin]::Dialog($ProcessId) -ne [IntPtr]::Zero) { [NexusSmokeWin]::Command($d, 1) }
+    @{ title = $t } | ConvertTo-Json -Compress }
   "save" {
     $d = Wait-Dialog; $t = [NexusSmokeWin]::DialogTitle($d); $n = [NexusSmokeWin]::FileName($d)
     if (-not [NexusSmokeWin]::SetFileName($d, $Arg)) { throw "no file name box" }
@@ -350,11 +358,13 @@ function profileProcesses() {
 // --- Run ------------------------------------------------------------------------
 
 async function main() {
-  if (!existsSync(EXE)) throw new Error(`missing ${EXE}; run cargo build --release in desktop/src-tauri`);
+  if (!existsSync(EXE)) {
+    throw new Error(`missing ${EXE}; ${TARGET.installed ? "check NEXUS_SMOKE_EXE" : "run cargo build --release in desktop/src-tauri"}`);
+  }
   if (!FAKE_DOCKER) throw new Error("missing the fake_docker example; run cargo test in desktop/src-tauri");
   if (!FAKE_CHROME) throw new Error("missing the fake_chrome example; run cargo build --example fake_chrome in desktop/src-tauri");
   if (await fetchHead("/")) throw new Error("port 4321 is already in use; close the other Nexus AI app first");
-  const sidecarMissing = missingSidecarFiles(dirname(EXE), process.env.NEXUS_SIDECAR_DIR, existsSync);
+  const sidecarMissing = missingSidecarFiles(dirname(EXE), TARGET.sidecarOverride, existsSync);
   if (sidecarMissing.length) {
     throw new Error(`missing the bundled agent (${sidecarMissing.join(", ")}); run node rust/stage5/build-sidecar.mjs --out <exe dir>\\sidecar`);
   }
@@ -365,48 +375,17 @@ async function main() {
   // never touched) and the two steps that need the bundled agent skip.
   const agentMode = (await probeHeld(AGENT_PORT)) ? "held" : "free";
   if (agentMode === "held") console.log(`bundled agent steps skipped: port ${AGENT_PORT} held by another program`);
-  // Precondition on 8005. When the real stack is up its old Docker gateway
-  // holds the port: the run must not touch it, so the app runs anyway and
-  // asserts the new startup behavior instead (window opens, status() names
-  // the held port), and the steps needing the in-app gateway skip. When
-  // 8005 is free the in-app gateway itself must answer /api. (This script's
-  // own PATH still resolves the real docker here; the fake only ever
-  // fronts the app child's PATH.)
-  let gatewayMode = "free";
-  let dockerGatewayName = "";
-  if ((await fetchGatewayApi()) || (await probeHeld(8005))) {
-    const ps = spawnSync(
-      "docker",
-      ["ps", "--filter", "label=com.docker.compose.service=gateway", "--filter", "publish=8005", "--format", "{{.Names}}"],
-      // A hung docker must not stall the precondition: on timeout status
-      // is null and the check below counts it as "not the Docker gateway".
-      { encoding: "utf8", windowsHide: true, timeout: 10000 }
-    );
-    const names = ps.status === 0 ? ps.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : [];
-    if (names.length) {
-      gatewayMode = "docker-held";
-      dockerGatewayName = names[0];
-      console.log("in-app gateway steps skipped: port 8005 held by the Docker gateway");
-    } else {
-      gatewayMode = "other-held";
-      console.log("in-app gateway steps skipped: port 8005 held by another program");
-    }
-  }
-
-  // The same precondition per core port: free → the embedded listener
-  // must answer /api; held → the window still opens, status() names the
-  // holder (gateway, then auth, then chat), and the embedded steps for
-  // that port skip. Nothing here touches the holder.
-  const authHold = await classifyPortHolder(8001, "auth");
-  const chatHold = await classifyPortHolder(8002, "chat");
-  const authMode = authHold.mode;
-  const chatMode = chatHold.mode;
-  if (authMode !== "free") {
-    console.log(`embedded auth steps skipped: port 8001 held (${authMode === "docker-held" ? "the old Docker auth service" : "another program"})`);
-  }
-  if (chatMode !== "free") {
-    console.log(`embedded chat steps skipped: port 8002 held (${chatMode === "docker-held" ? "the old Docker chat service" : "another program"})`);
-  }
+  // Precondition on 8005 and on each core port: free → the app's own listener
+  // must answer /api; held → the holder is never touched, the window still
+  // opens, status() names the port (gateway, then auth, then chat), and the
+  // embedded steps for that port skip.
+  const holdMode = async (port) => ((await probeHeld(port)) ? "held" : "free");
+  const gatewayMode = await holdMode(8005);
+  const authMode = await holdMode(8001);
+  const chatMode = await holdMode(8002);
+  if (gatewayMode === "held") console.log("in-app gateway steps skipped: port 8005 held by another program");
+  if (authMode === "held") console.log("embedded auth steps skipped: port 8001 held by another program");
+  if (chatMode === "held") console.log("embedded chat steps skipped: port 8002 held by another program");
 
   rmSync(run, { recursive: true, force: true });
   for (const dir of [profile, bin, project, dirname(saved), pfDir, pf86Dir, dirname(chromeExe)]) {
@@ -426,10 +405,16 @@ async function main() {
       childEnv[key] = value;
     }
   }
+  // An installed executable is run against its own sidecar only.
+  if (TARGET.installed) {
+    for (const key of Object.keys(childEnv)) {
+      if (key.toLowerCase() === "nexus_sidecar_dir") delete childEnv[key];
+    }
+  }
   // The real docker, resolved from this script's own PATH (the child's
   // PATH puts the fake first). The fake passes only `run` invocations —
-  // the attendance verifier's isolated runner — through to it, so the
-  // optional live edit below executes for real; compose stays faked.
+  // the attendance verifier's isolated runner — through to it, so an
+  // attendance edit would execute for real. Every call is still logged.
   const realDocker = spawnSync("where.exe", ["docker.exe"], { encoding: "utf8" }).stdout
     ?.split(/\r?\n/)
     .find(Boolean);
@@ -439,11 +424,6 @@ async function main() {
     ...(realDocker ? { NEXUS_REAL_DOCKER: realDocker } : {}),
     NEXUS_FAKE_DOCKER: "ok",
     NEXUS_FAKE_DOCKER_LOG: fakeLog,
-    // In docker-held mode the app's own `docker ps` (fronted by the fake)
-    // must report the held port the way the real check just did.
-    ...(gatewayMode === "docker-held" ? { NEXUS_FAKE_DOCKER_PS: dockerGatewayName } : {}),
-    ...(authMode === "docker-held" ? { NEXUS_FAKE_DOCKER_PS_AUTH: authHold.name } : {}),
-    ...(chatMode === "docker-held" ? { NEXUS_FAKE_DOCKER_PS_CHAT: chatHold.name } : {}),
     ProgramFiles: pfDir,
     "ProgramFiles(x86)": pf86Dir,
     LOCALAPPDATA: localAppData,
@@ -518,17 +498,7 @@ async function main() {
       );
     } else {
       const expected =
-        gatewayMode === "docker-held"
-          ? OLD_GATEWAY_DETAIL
-          : gatewayMode === "other-held"
-            ? OTHER_PROGRAM_DETAIL
-            : authMode === "docker-held"
-              ? OLD_AUTH_DETAIL
-              : authMode === "other-held"
-                ? OTHER_AUTH_DETAIL
-                : chatMode === "docker-held"
-                  ? OLD_CHAT_DETAIL
-                  : OTHER_CHAT_DETAIL;
+        gatewayMode === "held" ? HELD_GATEWAY_DETAIL : authMode === "held" ? HELD_AUTH_DETAIL : HELD_CHAT_DETAIL;
       const status = await until("the held-port status", 15000, async () => {
         const got = await page.evaluate(() => window.nexus.status());
         return got.reachable === false && got.detail === expected ? got : undefined;
@@ -546,8 +516,8 @@ async function main() {
     }
     phase("embedded-core");
     // The embedded core listeners, per port: free → each must answer its
-    // own /api (the app bound it); held → explicit SKIP (needs the real
-    // stack retired first; this run never touches the holder).
+    // own /api (the app bound it); held → explicit SKIP (this run never
+    // touches the holder).
     for (const [svc, port, hello, mode] of [
       ["auth", 8001, "Hello from Auth", authMode],
       ["chat", 8002, "Hello from Chat", chatMode],
@@ -561,7 +531,7 @@ async function main() {
       } else {
         skip(
           `the embedded ${svc} answers GET /api on ${port}`,
-          `port ${port} held by ${mode === "docker-held" ? `the old Docker ${svc} service` : "another program"} (real stack untouched)`
+          `port ${port} held by another program (left untouched)`
         );
       }
     }
@@ -569,7 +539,7 @@ async function main() {
     const noFolder = await page.evaluate(() => window.nexus.startServices());
     step("startServices() without a folder", noFolder.code === "no-project-folder", noFolder.message);
     const noFolderStop = await page.evaluate(() => window.nexus.stopServices());
-    step("stopServices() without a folder", noFolderStop.code === "no-project-folder", noFolderStop.message);
+    step("stopServices() without a folder", noFolderStop.code === "stopped", noFolderStop.message);
 
     const pending = page.evaluate(() => window.nexus.pickProjectFolder());
     const dialog = await win32("cancel", app.pid);
@@ -578,11 +548,11 @@ async function main() {
     step("cancelling the picker", cancelled.ok === false && cancelled.code === "cancelled", cancelled.message);
 
     // The temp project gets synthetic gateway and auth envs so
-    // startServices can load the gateway's and the core's configs after
-    // the (faked) compose runs; the Mongo URI is a synthetic closed
-    // loopback endpoint (loading never connects) and the root .env is
-    // left absent for the app to create the service key in. The agent's
-    // env is synthetic too: the sidecar needs no database, Redis or Chroma.
+    // startServices can validate them and load the gateway's and the core's
+    // configs; the Mongo URI is a synthetic closed loopback endpoint (loading
+    // never connects) and the root .env is left absent for the app to create
+    // the service key in. The agent's env is synthetic too: the sidecar needs
+    // no database, Redis or Chroma.
     mkdirSync(join(project, "backend", "gateway"), { recursive: true });
     writeFileSync(join(project, "backend", "gateway", ".env"), "JWT_SECRET=tauri-smoke-synthetic\n");
     mkdirSync(join(project, "backend", "services", "auth"), { recursive: true });
@@ -592,7 +562,17 @@ async function main() {
     );
     mkdirSync(join(project, "backend", "services", "agent"), { recursive: true });
     writeFileSync(join(project, "backend", "services", "agent", ".env"), syntheticAgentEnv());
-    writeFileSync(join(profile, "settings.json"), JSON.stringify({ projectFolder: project }, null, 2));
+    const picking = page.evaluate(() => window.nexus.pickProjectFolder());
+    const chooser = await win32("folder", app.pid, project);
+    const selected = await withDeadline(picking, 30_000, "pickProjectFolder()");
+    step(
+      "choosing the project folder in the native picker",
+      selected.ok === true && samePath(selected.projectFolder, project),
+      selected.projectFolder ?? selected.message ?? chooser.error
+    );
+    const configured = selected.projectFolder;
+    const changeCheck = checkNoDockerCalls(readDockerCalls());
+    step("the folder change calls no Docker", changeCheck.ok, changeCheck.detail);
     // Start returns after the agent is healthy, which can take the app's whole
     // 120 s wait on a cold Node start; page.evaluate has no timeout of its own.
     const started = await withDeadline(page.evaluate(() => window.nexus.startServices()), START_WAIT_MS, "startServices()");
@@ -604,25 +584,17 @@ async function main() {
             return isAgentHealthy(got) ? got : undefined;
           }).catch(() => null)
         : null;
+    const startCheck = checkStart(started, readDockerCalls(), agentMode === "free" ? "started" : "agent-port-in-use");
     const stopped = await page.evaluate(() => window.nexus.stopServices());
     const agentDown = agentMode === "free" ? await agentPortClosed() : null;
-    // Only the calls made in the project folder, in order. (In docker-held
-    // mode the app also logs its background `docker ps` retries from its
-    // own working folder; those are not service commands.)
-    const projectCalls = projectCallsFrom(existsSync(fakeLog) ? readFileSync(fakeLog, "utf8") : "", project);
-    const startCheck = checkStart(started, projectCalls, agentMode === "free" ? "started" : "agent-port-in-use");
-    step(
-      "startServices() retires gateway/auth/chat/cookbook, runs no compose up, and starts the bundled agent",
-      startCheck.ok,
-      startCheck.detail
-    );
+    step("startServices() starts the bundled agent and calls no Docker", startCheck.ok, startCheck.detail);
     if (agentMode === "free") {
       step("the bundled agent answers GET /api on 8003 while started", isAgentHealthy(agentUp), agentUp ? agentUp.body.trim() : "no answer");
     } else {
       skip("the bundled agent answers GET /api on 8003 while started", `port ${AGENT_PORT} held by another program (left untouched)`);
     }
-    const stopCheck = checkStop(stopped, projectCalls);
-    step("stopServices() runs compose stop in the folder", stopCheck.ok, stopCheck.detail);
+    const stopCheck = checkStop(stopped, readDockerCalls());
+    step("stopServices() stops and calls no Docker", stopCheck.ok, stopCheck.detail);
     if (agentMode === "free") {
       step("port 8003 is closed after stopServices()", agentDown === true, agentDown ? "closed" : "still answering");
     } else {
@@ -634,7 +606,7 @@ async function main() {
       /^NEXUS_SERVICE_KEY=[A-Za-z0-9_-]{43}$/m.test(readFileSync(tempRootEnv, "utf8"));
     step("startServices() ensures the service key in the temp project's .env", keyOK, keyOK ? "one 43-char base64url key line" : "no valid key line");
     const afterStatus = await page.evaluate(() => window.nexus.status());
-    step("status() reads the configured folder", afterStatus.projectFolder === project, afterStatus.projectFolder);
+    step("status() reads the configured folder", afterStatus.projectFolder === configured, afterStatus.projectFolder);
 
     phase("bridge-ipc");
     // Direct IPC without the lease.
@@ -793,7 +765,7 @@ async function main() {
     const stillHeld = await page.evaluate(() =>
       window.nexus.status().then((s) => s.projectFolder, (e) => `rejected: ${e}`)
     );
-    step("the app document keeps its lease after the frame's attempts", stillHeld === project, stillHeld);
+    step("the app document keeps its lease after the frame's attempts", stillHeld === configured, stillHeld);
 
     phase("sign-in-handoff");
     // Browser sign-in handoff. The trusted-Chrome launch goes to the fake
@@ -939,16 +911,14 @@ async function main() {
 
     // The live-session steps (cookie read under a real session, save,
     // reopen, optional edit) need the in-app gateway on 8005 configured
-    // against the session store. In docker-held mode the app's gateway is
+    // against the session store. With 8005 held the app's gateway is
     // not listening at all; in free mode it is unconfigured against any
     // real session on this temp profile (no real project folder). Either
     // way they skip here and are covered by the Task 5 proof.
     const liveReason =
-      gatewayMode === "docker-held"
-        ? "port 8005 held by the Docker gateway; the in-app gateway is not listening"
-        : gatewayMode === "other-held"
-          ? "port 8005 held by another program; the in-app gateway is not listening"
-          : "the in-app gateway is unconfigured against a real session store on this temp profile";
+      gatewayMode === "held"
+        ? "port 8005 held by another program; the in-app gateway is not listening"
+        : "the in-app gateway is unconfigured against a real session store on this temp profile";
     skip("live cookie read: attendanceOpen() under a live session", liveReason);
     skip("live attendanceSave()/reopen/edit under a live session", liveReason);
 
@@ -1038,7 +1008,7 @@ async function main() {
       ["chat", 8002, chatMode],
     ]) {
       if (mode !== "free") {
-        skip(`port ${svcPort} is released`, `held (${mode}); not this app's to release (real stack untouched)`);
+        skip(`port ${svcPort} is released`, "held by another program; not this app's to release");
         continue;
       }
       let held = await fetchPortApi(svcPort);
@@ -1049,6 +1019,8 @@ async function main() {
       }
       step(`port ${svcPort} is released`, held === null, svc);
     }
+    const exitCheck = checkNoDockerCalls(readDockerCalls());
+    step("no Docker call from launch through exit", exitCheck.ok, exitCheck.detail);
     rmSync(run, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
   }
 }

@@ -101,6 +101,18 @@ runCase("ServicesGate offers start, retry, and folder selection", () => {
   assert(gate.includes("project-folder-missing"), "handles the folder-vanished case");
 });
 
+runCase("desktop copy does not require Docker", () => {
+  assert(gate.includes("window.__TAURI_INTERNALS__"), "the Tauri marker picks the copy");
+  assert(
+    gate.includes("Choose the folder with your Nexus AI configuration, then start services."),
+    "desktop copy asks for the configuration folder"
+  );
+  assert(
+    gate.includes("Nexus AI runs its chat, agent and model services locally in Docker."),
+    "the other build keeps the Docker copy"
+  );
+});
+
 let failed = 0;
 for (const testCase of cases) {
   try {

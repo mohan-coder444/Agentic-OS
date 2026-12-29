@@ -148,7 +148,7 @@ async fn a_busy_vectors_port_is_reported_then_recovers() {
     handle.apply_config(test_config(VECTORS_KEY));
     handle.start_vectors(port, vectors_store(&dir));
     until("vectors busy", || {
-        handle.vectors_state() == CoreState::PortBusy { by_docker: false }
+        handle.vectors_state() == CoreState::PortBusy
     })
     .await;
 

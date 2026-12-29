@@ -127,8 +127,9 @@ export default function ServicesGate({ onReady }) {
           Services are not running
         </h1>
         <p className="mx-auto mt-3 max-w-sm text-[13.5px] leading-relaxed text-muted">
-          Nexus AI runs its chat, agent and model services locally in Docker. Start them to
-          continue.
+          {window.__TAURI_INTERNALS__
+            ? "Choose the folder with your Nexus AI configuration, then start services."
+            : "Nexus AI runs its chat, agent and model services locally in Docker. Start them to continue."}
         </p>
 
         <p className="mono mt-4 text-[11.5px] text-subtle" data-testid="gateway-detail">

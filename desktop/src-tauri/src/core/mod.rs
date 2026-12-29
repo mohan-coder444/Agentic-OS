@@ -21,7 +21,7 @@ pub mod standalone;
 pub mod validate;
 pub mod vectors;
 
-pub use lifecycle::{CoreHandle, CoreState, InitCancel, OwnershipSink, PortHolderChecker};
+pub use lifecycle::{CoreHandle, CoreState, InitCancel, OwnershipSink};
 
 pub use db::{
     Db, DbError, DesiredIndex, ExistingIndex, IndexDecision, IndexError, IndexReport,

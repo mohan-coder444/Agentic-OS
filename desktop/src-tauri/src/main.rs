@@ -3,9 +3,8 @@
 // The UI server is bound before any window exists, so a failed bind never
 // shows a window that could load another program's page. The gateway on
 // port 8005 and the core pair on 8001/8002 are bound later, in the
-// background (window.rs): the old Docker containers may still hold those
-// ports, and the window must still open — the listeners retry until
-// Start services retires them.
+// background (window.rs): another program may hold those ports, and the
+// window must still open - the listeners retry until they are free.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 

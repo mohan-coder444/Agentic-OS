@@ -12,8 +12,8 @@
 //
 // The real Cookbook worker is exercised over ephemeral loopback
 // ports (`run_bind_loop` spawns it beside the auth/chat bind loop).
-// Port holders are plain TCP listeners and the Docker checker is a
-// fake: no Docker, live service or network beyond loopback is used.
+// Port holders are plain TCP listeners: no live service or network
+// beyond loopback is used.
 // Every wait is bounded (`until` and the sink waits time out in 10 s;
 // shutdown joins are wrapped in timeouts).
 
@@ -66,59 +66,6 @@ impl OwnershipTripleSink {
     }
 }
 
-struct OwnershipChecker {
-    auth: bool,
-    chat: bool,
-    cookbook: bool,
-}
-
-impl PortHolderChecker for OwnershipChecker {
-    fn docker_holds<'a>(
-        &'a self,
-        service: &'a str,
-        _port: u16,
-    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-        let held = match service {
-            "auth" => self.auth,
-            "chat" => self.chat,
-            "cookbook" => self.cookbook,
-            _ => false,
-        };
-        Box::pin(async move { held })
-    }
-}
-
-/// One-shot gate on the first Cookbook docker check: signals that the
-/// bind cycle is inside the check (its observation was captured
-/// before the binds), then waits for the test to release it. Later
-/// checks answer immediately.
-struct OwnershipGateChecker {
-    entered: Arc<AtomicBool>,
-    release: Arc<tokio::sync::Notify>,
-    armed: AtomicBool,
-    cookbook_held: bool,
-}
-
-impl PortHolderChecker for OwnershipGateChecker {
-    fn docker_holds<'a>(
-        &'a self,
-        service: &'a str,
-        _port: u16,
-    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-        let entered = self.entered.clone();
-        let release = self.release.clone();
-        let held = self.cookbook_held;
-        let gated = service == "cookbook" && self.armed.swap(false, AtomicOrdering::SeqCst);
-        Box::pin(async move {
-            if gated {
-                entered.store(true, AtomicOrdering::SeqCst);
-                release.notified().await;
-            }
-            held
-        })
-    }
-}
-
 fn ownership_handle_with_bind_retry(bind_retry: Duration) -> CoreHandle {
     CoreHandle::with_seams(
         Arc::new(|_, _| Box::pin(async { Err(()) })),
@@ -151,12 +98,11 @@ fn ownership_spawn_bind_loop(
     auth_port: u16,
     chat_port: u16,
     cookbook_ports: (u16, u16),
-    checker: Arc<dyn PortHolderChecker>,
 ) -> tokio::task::JoinHandle<()> {
     let loop_handle = handle.clone();
     tokio::spawn(async move {
         loop_handle
-            .run_bind_loop(auth_port, chat_port, cookbook_ports, checker)
+            .run_bind_loop(auth_port, chat_port, cookbook_ports)
             .await;
     })
 }
@@ -193,15 +139,10 @@ async fn cookbook_pair_conflict_does_not_stop_auth_or_chat() {
         auth_port,
         chat_port,
         (cookbook_http_port, 0),
-        Arc::new(OwnershipChecker {
-            auth: false,
-            chat: false,
-            cookbook: false,
-        }),
     );
 
     until("cookbook HTTP port busy by a stranger", || {
-        handle.cookbook_state() == CoreState::PortBusy { by_docker: false }
+        handle.cookbook_state() == CoreState::PortBusy
     })
     .await;
     let events = tokio::time::timeout(
@@ -232,7 +173,7 @@ async fn cookbook_pair_conflict_does_not_stop_auth_or_chat() {
     assert!(body.contains("Hello from Chat"), "{body}");
     assert_eq!(
         handle.cookbook_state(),
-        CoreState::PortBusy { by_docker: false }
+        CoreState::PortBusy
     );
     assert!(!sink.ownership_last().cookbook);
 
@@ -242,11 +183,8 @@ async fn cookbook_pair_conflict_does_not_stop_auth_or_chat() {
 
 #[tokio::test]
 async fn cookbook_tls_port_held_by_stranger_is_foreign_and_never_forwarded() {
-    // Both Cookbook ports are held at once. The checker would confirm
-    // the HTTP holder as Docker's cookbook, but any holder of the TLS
-    // port is foreign by construction (no legacy container ever
-    // published it), and that verdict wins over the HTTP result: the
-    // pair is PortBusy{by_docker:false} and never forwarded to.
+    // Both Cookbook ports are held at once: the pair is PortBusy and
+    // never forwarded to, while auth and chat are unaffected.
     let held_http = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let cookbook_http_port = held_http.local_addr().unwrap().port();
     let held_tls = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -264,15 +202,10 @@ async fn cookbook_tls_port_held_by_stranger_is_foreign_and_never_forwarded() {
         spare_port(),
         spare_port(),
         (cookbook_http_port, cookbook_tls_port),
-        Arc::new(OwnershipChecker {
-            auth: false,
-            chat: false,
-            cookbook: true,
-        }),
     );
 
     until("cookbook pair foreign on the TLS holder", || {
-        handle.cookbook_state() == CoreState::PortBusy { by_docker: false }
+        handle.cookbook_state() == CoreState::PortBusy
     })
     .await;
     let events = tokio::time::timeout(
@@ -291,12 +224,11 @@ async fn cookbook_tls_port_held_by_stranger_is_foreign_and_never_forwarded() {
             auth: true,
             chat: true,
             cookbook: false,
-        }),
-        "the TLS foreign verdict overrides the Docker-confirmed HTTP holder"
+        })
     );
     assert_eq!(
         handle.cookbook_state(),
-        CoreState::PortBusy { by_docker: false }
+        CoreState::PortBusy
     );
 
     ownership_finish(&handle, bind).await;
@@ -304,245 +236,120 @@ async fn cookbook_tls_port_held_by_stranger_is_foreign_and_never_forwarded() {
     drop(held_tls);
 }
 
+// ---- publication-level rules (no worker) ------------------------------------
+
 #[tokio::test]
-async fn cookbook_docker_holder_gets_forwarding_only_after_fresh_observation() {
-    // The legacy path: Docker's cookbook holds the HTTP port and the
-    // checker confirms it in the same cycle that captured its
-    // observation (the worker stamps the cycle before binding). That
-    // fresh observation grants forwarding even though we do not own
-    // the HTTP listener ourselves.
-    let held_http = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let cookbook_http_port = held_http.local_addr().unwrap().port();
+async fn busy_port_is_never_forwarded_and_rebinds_when_free() {
+    let auth_port = spare_port();
+    let chat_port = spare_port();
+    let cookbook_port = spare_port();
+    let held: Vec<_> = [auth_port, chat_port, cookbook_port]
+        .into_iter()
+        .map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).unwrap())
+        .collect();
+    let tls_port = spare_port();
+    let tls_held = std::net::TcpListener::bind(("127.0.0.1", tls_port)).unwrap();
 
     let handle = ownership_handle();
     let sink = Arc::new(OwnershipTripleSink::default());
     handle.set_ownership_sink(sink.clone());
     handle.apply_config(ownership_cookbook_config(
-        "docker-fresh",
-        "ownership-fresh-key",
+        "busy-rebind",
+        "ownership-busy-key",
     ));
-    let bind = ownership_spawn_bind_loop(
-        &handle,
-        spare_port(),
-        spare_port(),
-        (cookbook_http_port, 0),
-        Arc::new(OwnershipChecker {
-            auth: false,
-            chat: false,
-            cookbook: true,
-        }),
-    );
+    let bind = ownership_spawn_bind_loop(&handle, auth_port, chat_port, (cookbook_port, tls_port));
 
-    until("cookbook HTTP port busy by Docker", || {
-        handle.cookbook_state() == CoreState::PortBusy { by_docker: true }
+    until("all three ports busy", || {
+        handle.auth_state() == CoreState::PortBusy
+            && handle.chat_state() == CoreState::PortBusy
+            && handle.cookbook_state() == CoreState::PortBusy
     })
     .await;
-    let events = tokio::time::timeout(
+    assert!(
+        sink.ownership_snapshot()
+            .iter()
+            .all(|ownership| *ownership == Ownership::default()),
+        "a port held by another program was forwarded to"
+    );
+
+    drop(held);
+    let auth_and_chat = Ownership {
+        auth: true,
+        chat: true,
+        cookbook: false,
+    };
+    tokio::time::timeout(
         Duration::from_secs(10),
-        sink.ownership_wait_for(|events| {
-            events
-                .last()
-                .is_some_and(|ownership| ownership.auth && ownership.chat && ownership.cookbook)
-        }),
+        sink.ownership_wait_for(|events| events.last() == Some(&auth_and_chat)),
     )
     .await
-    .expect("liveness: fresh Docker observation never granted");
-    assert_eq!(
-        events.last(),
-        Some(&Ownership {
-            auth: true,
-            chat: true,
-            cookbook: true,
-        })
+    .expect("auth and chat were not rebound");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(handle.cookbook_state(), CoreState::PortBusy);
+    assert!(
+        sink.ownership_snapshot()
+            .iter()
+            .all(|ownership| !ownership.cookbook),
+        "the cookbook was forwarded while its TLS port was held"
     );
+
+    drop(tls_held);
+    let all = Ownership {
+        auth: true,
+        chat: true,
+        cookbook: true,
+    };
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        sink.ownership_wait_for(|events| events.last() == Some(&all)),
+    )
+    .await
+    .expect("freed ports were never rebound");
+    let (status, body) = tcp_get(auth_port, "/api").await.expect("auth answers");
+    assert_eq!(status, 200);
+    assert!(body.contains("Hello from Auth"), "{body}");
+    let (status, body) = tcp_get(chat_port, "/api").await.expect("chat answers");
+    assert_eq!(status, 200);
+    assert!(body.contains("Hello from Chat"), "{body}");
 
     ownership_finish(&handle, bind).await;
-    drop(held_http);
-}
-
-// ---- stale observation (real worker, gated checker) -------------------------
-
-#[tokio::test]
-async fn stale_observation_cannot_restore_cookbook_grant() {
-    // The worker captures its observation before the bind attempts,
-    // then pauses inside the docker check. Retirement begins in that
-    // interval (bumping the epoch), so when the check completes with
-    // "Docker holds it", the observation it publishes is stale: the
-    // state says by_docker:true but no grant follows — not while the
-    // guard is held, and not after it drops. Only the next fresh
-    // cycle (which begins after the longer bind retry) may grant.
-    let held_http = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let cookbook_http_port = held_http.local_addr().unwrap().port();
-
-    let entered = Arc::new(AtomicBool::new(false));
-    let release = Arc::new(tokio::sync::Notify::new());
-    let gate = Arc::new(OwnershipGateChecker {
-        entered: entered.clone(),
-        release: release.clone(),
-        armed: AtomicBool::new(true),
-        cookbook_held: true,
-    });
-    let checker: Arc<dyn PortHolderChecker> = gate;
-
-    let handle = ownership_handle_with_bind_retry(Duration::from_millis(500));
-    let sink = Arc::new(OwnershipTripleSink::default());
-    handle.set_ownership_sink(sink.clone());
-    handle.apply_config(ownership_cookbook_config(
-        "stale-observation",
-        "ownership-stale-key",
-    ));
-    let bind = ownership_spawn_bind_loop(
-        &handle,
-        spare_port(),
-        spare_port(),
-        (cookbook_http_port, 0),
-        checker,
-    );
-
-    until("cookbook docker check entered", || {
-        entered.load(AtomicOrdering::SeqCst)
-    })
-    .await;
-    let guard = handle
-        .try_begin_retirement()
-        .expect("retirement guard acquired");
-    assert!(
-        !sink.ownership_last().cookbook,
-        "retirement revokes the cookbook grant at once"
-    );
-
-    let before_release = sink.ownership_snapshot().len();
-    release.notify_one();
-    until("stale cookbook Docker state published", || {
-        handle.cookbook_state() == CoreState::PortBusy { by_docker: true }
-    })
-    .await;
-    let events = tokio::time::timeout(
-        Duration::from_secs(10),
-        sink.ownership_wait_for(move |events| events.len() > before_release),
-    )
-    .await
-    .expect("liveness: stale publication never reached the sink");
-    assert!(
-        !events.last().expect("stale event").cookbook,
-        "a pre-retirement observation granted while retiring"
-    );
-    assert_eq!(
-        handle.cookbook_state(),
-        CoreState::PortBusy { by_docker: true },
-        "the state is Docker-confirmed; only the grant is stale-suppressed"
-    );
-
-    drop(guard);
-    assert!(
-        !sink.ownership_last().cookbook,
-        "guard drop re-granted from the stale observation"
-    );
-
-    // A fresh post-retirement cycle re-checks and may grant again.
-    let events = tokio::time::timeout(
-        Duration::from_secs(10),
-        sink.ownership_wait_for(|events| events.last().is_some_and(|ownership| ownership.cookbook)),
-    )
-    .await
-    .expect("liveness: fresh post-retirement confirmation never granted");
-    assert!(events.last().expect("fresh grant").cookbook);
-
-    ownership_finish(&handle, bind).await;
-    drop(held_http);
 }
 
 // ---- publication-level rules (no worker) ------------------------------------
 
 #[test]
-fn retirement_revokes_cookbook_grant_and_stop_revokes_all_three() {
+fn the_retirement_slot_is_single_flight_and_stop_revokes_all_three() {
     let handle = ownership_handle();
     let sink = Arc::new(OwnershipTripleSink::default());
     handle.set_ownership_sink(sink.clone());
+    let all = Ownership {
+        auth: true,
+        chat: true,
+        cookbook: true,
+    };
+    let publish_all = || {
+        handle.publish_states(
+            CoreState::Listening,
+            CoreState::Listening,
+            CoreState::Listening,
+        )
+    };
 
-    // All three legacy (Docker-confirmed) on one fresh observation.
-    let obs = handle.current_observation();
-    handle.publish_states(
-        CoreState::PortBusy { by_docker: true },
-        obs,
-        CoreState::PortBusy { by_docker: true },
-        obs,
-        CoreState::PortBusy { by_docker: true },
-        obs,
-    );
-    assert_eq!(
-        sink.ownership_last(),
-        Ownership {
-            auth: true,
-            chat: true,
-            cookbook: true,
-        }
-    );
+    publish_all();
+    assert_eq!(sink.ownership_last(), all);
 
-    // Retirement suspends every legacy grant, Cookbook included, and
-    // is single-flight.
-    let guard = handle
-        .try_begin_retirement()
-        .expect("first retirement acquires the guard");
+    // One Start at a time, and it leaves our own grants alone.
+    let slot = handle.try_begin_retirement().expect("first Start takes the slot");
     assert!(handle.try_begin_retirement().is_none());
-    assert_eq!(sink.ownership_last(), Ownership::default());
-
-    // Even a freshly stamped observation cannot re-grant while held.
-    let obs_retiring = handle.current_observation();
-    handle.publish_states(
-        CoreState::PortBusy { by_docker: true },
-        obs_retiring,
-        CoreState::PortBusy { by_docker: true },
-        obs_retiring,
-        CoreState::PortBusy { by_docker: true },
-        obs_retiring,
-    );
-    assert_eq!(
-        sink.ownership_last(),
-        Ownership::default(),
-        "no legacy re-grant while retiring"
-    );
-
-    // Guard drop ends retirement without re-granting from the
-    // observation captured during it; a fresh one grants again.
-    drop(guard);
-    assert_eq!(
-        sink.ownership_last(),
-        Ownership::default(),
-        "guard drop re-granted a stale legacy observation"
-    );
-    let fresh = handle.current_observation();
-    handle.publish_states(
-        CoreState::PortBusy { by_docker: true },
-        fresh,
-        CoreState::PortBusy { by_docker: true },
-        fresh,
-        CoreState::PortBusy { by_docker: true },
-        fresh,
-    );
-    assert_eq!(
-        sink.ownership_last(),
-        Ownership {
-            auth: true,
-            chat: true,
-            cookbook: true,
-        },
-        "fresh post-retirement observation did not re-grant"
-    );
+    assert_eq!(sink.ownership_last(), all);
+    drop(slot);
+    assert!(handle.try_begin_retirement().is_some());
 
     // Stop revokes all three permanently: not even a Listening
     // publication afterwards may reauthorize anything.
     handle.stop();
     assert_eq!(sink.ownership_last(), Ownership::default());
-    let after_stop = handle.current_observation();
-    handle.publish_states(
-        CoreState::Listening,
-        after_stop,
-        CoreState::Listening,
-        after_stop,
-        CoreState::Listening,
-        after_stop,
-    );
+    publish_all();
     assert_eq!(
         sink.ownership_last(),
         Ownership::default(),
@@ -561,14 +368,10 @@ fn ownership_snapshot_is_one_coherent_struct_for_all_three_services() {
     handle.set_ownership_sink(sink.clone());
     let initial = sink.ownership_snapshot().len();
 
-    let obs = handle.current_observation();
     handle.publish_states(
-        CoreState::PortBusy { by_docker: false },
-        obs,
+        CoreState::PortBusy,
         CoreState::Listening,
-        obs,
-        CoreState::PortBusy { by_docker: true },
-        obs,
+        CoreState::Listening,
     );
     let events = sink.ownership_snapshot();
     assert_eq!(events.len(), initial + 1, "one snapshot per publication");
@@ -582,12 +385,9 @@ fn ownership_snapshot_is_one_coherent_struct_for_all_three_services() {
     );
 
     handle.publish_states(
-        CoreState::PortBusy { by_docker: true },
-        obs,
-        CoreState::PortBusy { by_docker: false },
-        obs,
         CoreState::Listening,
-        obs,
+        CoreState::PortBusy,
+        CoreState::Listening,
     );
     let events = sink.ownership_snapshot();
     assert_eq!(events.len(), initial + 2, "one snapshot per publication");

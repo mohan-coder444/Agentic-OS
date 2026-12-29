@@ -23,7 +23,7 @@ use nexus_desktop::attendance::edit::{
 use nexus_desktop::attendance::store::{Store, attendance_root};
 use nexus_desktop::attendance::worker::{BoxFut, PinnedWorker};
 use nexus_desktop::core::lifecycle::OwnershipSink;
-use nexus_desktop::core::lifecycle::{CoreHandle, Ownership, PortHolderChecker};
+use nexus_desktop::core::lifecycle::{CoreHandle, Ownership};
 use nexus_desktop::core::session_store::{PRUNE_INTERVAL, prune_loop};
 use nexus_desktop::core::standalone::{DEFAULT_VECTORS_PORT, default_vectors_dir};
 use nexus_desktop::core::vectors::VectorStore;
@@ -35,8 +35,8 @@ use nexus_desktop::policy::{
 };
 use nexus_desktop::server::Server;
 use nexus_desktop::services::{
-    AUTH_PORT, CHAT_PORT, COOKBOOK_PORT, COOKBOOK_TLS_PORT, Compose, DesktopConfigs, GATEWAY_PORT,
-    GatewayState, Health, Outcome, Settings, start_services, stop_services, with_agent_details,
+    AUTH_PORT, CHAT_PORT, COOKBOOK_PORT, COOKBOOK_TLS_PORT, DesktopConfigs, GATEWAY_PORT,
+    GatewayState, Health, Outcome, Settings, start_services, with_agent_details,
 };
 use nexus_desktop::sidecar::{STOP_BOUND, Sidecar, SidecarError, Ticket};
 use nexus_desktop::signin::SignIn;
@@ -50,7 +50,6 @@ pub struct Shell {
     leases: Leases,
     settings: Settings,
     health: Health,
-    compose: Compose,
     gateway: Gateway,
     gateway_server: Arc<Mutex<Option<Server>>>,
     gateway_state: Arc<Mutex<GatewayState>>,
@@ -209,14 +208,13 @@ async fn nexus_start_services(
     // here on supersedes this attempt's agent start, even mid-health-wait.
     let ticket = shell.sidecar.ticket();
     // Pin this attempt to a consistent (folder, generation) snapshot:
-    // a folder picked while Compose runs supersedes it, and the
+    // a folder picked while services start supersedes it, and the
     // coordinator then refuses the late publish (both configs stay
     // cleared until the new folder loads through status()).
     let (folder, generation) = shell
         .desktop_configs
         .snapshot_with(|| shell.settings.project_folder());
     let outcome = start_services(
-        &shell.compose,
         folder.as_deref(),
         &shell.gateway,
         &shell.core,
@@ -246,13 +244,9 @@ async fn nexus_stop_services(
     lease: String,
 ) -> Result<Outcome, String> {
     check(&webview, &shell, &lease)?;
-    let folder = shell.settings.project_folder();
     shell.sidecar.stop(STOP_BOUND).await;
-    let outcome = stop_services(&shell.compose, folder.as_deref()).await;
-    if outcome.ok {
-        shell.health.invalidate();
-    }
-    Ok(outcome)
+    shell.health.invalidate();
+    Ok(Outcome::succeeded("stopped", "Nexus AI services stopped."))
 }
 
 #[tauri::command]
@@ -504,13 +498,12 @@ pub fn run(
             };
             spawn_gateway_listener(
                 listener_gateway,
-                Compose::docker(),
                 listener_state.clone(),
                 listener_server.clone(),
                 listener_stop.clone(),
             );
             listener_core.set_ownership_sink(Arc::new(GatewayOwnership(listener_ownership)));
-            spawn_core_listener(listener_core, Compose::docker());
+            spawn_core_listener(listener_core);
             // The app owns the one session store (shared by the core's auth
             // and the gateway), so it prunes it hourly.
             let desktop_configs = DesktopConfigs::new();
@@ -539,7 +532,6 @@ pub fn run(
                 leases: leases.clone(),
                 settings: Settings::new(&profile.settings),
                 health: Health::services(),
-                compose: Compose::docker(),
                 gateway,
                 gateway_server: listener_server,
                 gateway_state: listener_state,
@@ -566,8 +558,8 @@ pub fn run(
     };
     app.run(move |app, event| {
         if let RunEvent::Exit = event {
-            // Stop the bind-retry loop first: left running it would keep
-            // spawning `docker ps` (and hold the runtime) past exit.
+            // Stop the bind-retry loop first: left running it would hold
+            // the runtime past exit.
             if let Some(shell) = app.try_state::<Shell>() {
                 shell.gateway_stop.store(true, Ordering::SeqCst);
                 shell.sidecar.invalidate();
@@ -608,13 +600,10 @@ fn set_gateway_state(state: &Arc<Mutex<GatewayState>>, next: GatewayState) {
 }
 
 /// Binds the gateway on 8005 in the background, retrying every 2 s until it
-/// binds. A port held by the old Docker gateway is not a launch failure:
-/// the state records who holds it (one `docker ps` per retry cycle, off the
-/// UI thread) and `status()` shows the matching detail until Start services
-/// retires that container and a retry binds.
+/// binds. A busy port is not a launch failure: `status()` says so until
+/// the other program frees it and a retry binds.
 fn spawn_gateway_listener(
     gateway: Gateway,
-    compose: Compose,
     state: Arc<Mutex<GatewayState>>,
     server_slot: Arc<Mutex<Option<Server>>>,
     stop: Arc<AtomicBool>,
@@ -633,27 +622,12 @@ fn spawn_gateway_listener(
                     return;
                 }
                 Err(error) => {
-                    if error.kind() == std::io::ErrorKind::AddrInUse {
-                        // Say so at once; the docker check below refines who
-                        // holds it, and status() must not wait on `docker ps`
-                        // (or keep showing the previous state) until it does.
-                        set_gateway_state(
-                            &state,
-                            GatewayState::PortBusy {
-                                by_docker_gateway: false,
-                            },
-                        );
-                        if compose.docker_gateway_holds_port().await {
-                            set_gateway_state(
-                                &state,
-                                GatewayState::PortBusy {
-                                    by_docker_gateway: true,
-                                },
-                            );
-                        }
+                    let next = if error.kind() == std::io::ErrorKind::AddrInUse {
+                        GatewayState::PortBusy
                     } else {
-                        set_gateway_state(&state, GatewayState::Failed);
-                    }
+                        GatewayState::Failed
+                    };
+                    set_gateway_state(&state, next);
                     // Retry every 2 s, in slices so Exit stops promptly.
                     for _ in 0..20 {
                         if stop.load(Ordering::SeqCst) {
@@ -668,20 +642,12 @@ fn spawn_gateway_listener(
 }
 
 /// Binds the core pair (8001/8002) in the background via the handle's
-/// retry loop, started before the window like the gateway: ports held
-/// by the old Docker containers are not a launch failure — the handle
-/// records who holds each port and `status()` shows the matching
-/// detail until Start services retires those containers.
-fn spawn_core_listener(core: CoreHandle, compose: Compose) {
-    let checker: Arc<dyn PortHolderChecker> = Arc::new(compose);
+/// retry loop, started before the window like the gateway: a busy port is
+/// not a launch failure, and `status()` says so until a retry binds.
+fn spawn_core_listener(core: CoreHandle) {
     tauri::async_runtime::spawn(async move {
-        core.run_bind_loop(
-            AUTH_PORT,
-            CHAT_PORT,
-            (COOKBOOK_PORT, COOKBOOK_TLS_PORT),
-            checker,
-        )
-        .await;
+        core.run_bind_loop(AUTH_PORT, CHAT_PORT, (COOKBOOK_PORT, COOKBOOK_TLS_PORT))
+            .await;
     });
 }
 

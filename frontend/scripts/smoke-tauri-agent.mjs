@@ -1,11 +1,9 @@
 // Pure helpers for the bundled-agent part of smoke-tauri.mjs (Stage 5): the
-// synthetic agent .env, the sidecar layout the app needs beside its exe, and
-// the checks on the fake docker's call log. No network, no processes.
+// synthetic agent .env, the executable and sidecar layout under test, and
+// the fake docker sentinel's call log. No network, no processes.
 import { join } from "node:path";
 
 export const AGENT_PORT = 8003;
-export const RETIRE_CALL = "compose|rm|-sf|gateway|auth|chat|cookbook";
-export const STOP_CALL = "compose|stop";
 export const AGENT_HEALTH_BODY = "Hello from Agent";
 
 // Start services returns only after the agent is healthy, and the app waits
@@ -43,32 +41,41 @@ export function missingSidecarFiles(exeDir, override, exists) {
   return [join(base, "node", "node.exe"), join(base, "agent", "index.js")].filter((path) => !exists(path));
 }
 
-// The calls the fake docker logged for the project folder, in order.
-export function projectCallsFrom(logText, project) {
-  const prefix = `${project}\t`;
-  return String(logText ?? "")
-    .trim()
-    .split(/\r?\n/)
-    .filter((line) => line.startsWith(prefix))
-    .map((line) => line.slice(prefix.length));
+// The executable under test. NEXUS_SMOKE_EXE names an installed one, which is
+// checked against the sidecar installed beside it: NEXUS_SIDECAR_DIR applies
+// only to the built executable.
+export function smokeTarget(env, builtExe) {
+  const installed = Boolean(env.NEXUS_SMOKE_EXE);
+  return {
+    exe: installed ? env.NEXUS_SMOKE_EXE : builtExe,
+    sidecarOverride: installed ? undefined : env.NEXUS_SIDECAR_DIR,
+    installed,
+  };
 }
 
-// Start: the outcome code, the retire call first, and no `compose up` at all
-// (the agent is the app's sidecar, not a Compose service).
+// Every call the fake docker logged, from any working folder, in order.
+export function dockerCalls(logText) {
+  return String(logText ?? "").split(/\r?\n/).filter(Boolean);
+}
+
+export function checkNoDockerCalls(calls) {
+  return { ok: calls.length === 0, detail: calls.length ? calls.join(" ; ") : "no Docker call" };
+}
+
+function checkOutcome(outcome, expectedCode, calls) {
+  const docker = checkNoDockerCalls(calls);
+  return {
+    ok: outcome?.code === expectedCode && docker.ok,
+    detail: `${outcome?.code ?? "no outcome"}; ${docker.detail}`,
+  };
+}
+
 export function checkStart(started, calls, expectedCode = "started") {
-  const noUp = !calls.some((call) => call.startsWith("compose|up"));
-  return {
-    ok: started?.code === expectedCode && calls[0] === RETIRE_CALL && noUp,
-    detail: `${started?.code ?? "no outcome"}; ${calls.join(" ; ")}`,
-  };
+  return checkOutcome(started, expectedCode, calls);
 }
 
-// Stop: the outcome code and `compose stop` as the next project call.
-export function checkStop(stopped, calls, index = 1) {
-  return {
-    ok: stopped?.code === "stopped" && calls[index] === STOP_CALL,
-    detail: `${stopped?.code ?? "no outcome"}; ${calls.join(" ; ")}`,
-  };
+export function checkStop(stopped, calls) {
+  return checkOutcome(stopped, "stopped", calls);
 }
 
 // The agent's own GET /api: 200 with its greeting.

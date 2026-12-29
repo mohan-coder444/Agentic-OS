@@ -1456,7 +1456,7 @@ async fn health_status_precedence_is_gateway_then_auth_then_chat() {
             GatewayState::PortBusy,
             CoreState::PortBusy,
             CoreState::Listening,
-            CoreState::Listening,
+            CoreState::Listening.into(),
             None,
         )
         .await;
@@ -1470,7 +1470,7 @@ async fn health_status_precedence_is_gateway_then_auth_then_chat() {
             GatewayState::Listening,
             CoreState::PortBusy,
             CoreState::Listening,
-            CoreState::Listening,
+            CoreState::Listening.into(),
             None,
         )
         .await;
@@ -1484,7 +1484,7 @@ async fn health_status_precedence_is_gateway_then_auth_then_chat() {
             GatewayState::Listening,
             CoreState::PortBusy,
             CoreState::Listening,
-            CoreState::Listening,
+            CoreState::Listening.into(),
             Some("Choose the Nexus AI project folder first.".to_string()),
         )
         .await;
@@ -1497,7 +1497,7 @@ async fn health_status_precedence_is_gateway_then_auth_then_chat() {
             GatewayState::Listening,
             CoreState::Starting,
             CoreState::PortBusy,
-            CoreState::Listening,
+            CoreState::Listening.into(),
             None,
         )
         .await;
@@ -1512,7 +1512,7 @@ async fn health_status_precedence_is_gateway_then_auth_then_chat() {
             GatewayState::Listening,
             CoreState::Listening,
             CoreState::Listening,
-            CoreState::Listening,
+            CoreState::Listening.into(),
             Some("Choose the Nexus AI project folder first.".to_string()),
         )
         .await;
@@ -1527,7 +1527,7 @@ async fn health_status_precedence_is_gateway_then_auth_then_chat() {
             GatewayState::Listening,
             CoreState::Listening,
             CoreState::Listening,
-            CoreState::Starting,
+            CoreState::Starting.into(),
             Some("Choose the Nexus AI project folder first.".to_string()),
         )
         .await;
@@ -1540,7 +1540,7 @@ async fn health_status_precedence_is_gateway_then_auth_then_chat() {
             GatewayState::Listening,
             CoreState::Listening,
             CoreState::Listening,
-            CoreState::Listening,
+            CoreState::Listening.into(),
             None,
         )
         .await;
@@ -1557,7 +1557,7 @@ async fn status_precedence_cookbook_follows_auth_and_chat() {
             GatewayState::Listening,
             CoreState::Listening,
             CoreState::Listening,
-            CoreState::PortBusy,
+            CoreState::PortBusy.into(),
             Some("config unavailable".to_string()),
         )
         .await;
@@ -1579,7 +1579,7 @@ async fn cookbook_failure_warns_but_does_not_gate_a_healthy_agent() {
                 GatewayState::Listening,
                 CoreState::Listening,
                 CoreState::Listening,
-                cookbook,
+                cookbook.into(),
                 None,
             )
             .await;
@@ -1598,7 +1598,7 @@ async fn cookbook_failure_does_not_hide_an_unhealthy_agent_or_other_gate_failure
             GatewayState::Listening,
             CoreState::Listening,
             CoreState::Listening,
-            CoreState::Failed,
+            CoreState::Failed.into(),
             None,
         )
         .await;
@@ -1617,7 +1617,7 @@ async fn cookbook_failure_does_not_hide_an_unhealthy_agent_or_other_gate_failure
                 GatewayState::Listening,
                 auth,
                 chat,
-                CoreState::Failed,
+                CoreState::Failed.into(),
                 Some("config unavailable".into()),
             )
             .await;

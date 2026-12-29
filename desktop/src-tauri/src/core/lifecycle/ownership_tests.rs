@@ -241,6 +241,57 @@ async fn cookbook_tls_port_held_by_stranger_is_foreign_and_never_forwarded() {
     drop(held_tls);
 }
 
+// Defect: a selected Cookbook whose worker has not decided yet reads as failed,
+// so the start screen warns about a Cookbook that is still starting.
+#[tokio::test]
+async fn a_selected_cookbook_is_starting_until_its_worker_decides() {
+    let starting = CookbookListener::from(CoreState::Starting);
+    let failed = CookbookListener::from(CoreState::Failed);
+    let handle = ownership_handle();
+    let config = ownership_cookbook_config("pending", "pending-key");
+    handle.apply_config(config.clone());
+    assert_eq!(handle.cookbook_listener(), starting);
+    assert!(!handle.cookbook_owned());
+
+    // An earlier selection's port must not survive into the next one.
+    handle.publish_cookbook_for(
+        handle.generation(),
+        CookbookListener {
+            state: CoreState::PortBusy,
+            busy_port: Some(1),
+        },
+    );
+    handle.apply_config(config.clone());
+    assert_eq!(handle.cookbook_listener(), starting);
+
+    handle.publish_cookbook_for(handle.generation(), CoreState::Failed);
+    assert_eq!(handle.cookbook_listener(), failed, "a final failure");
+
+    let mut without = config.clone();
+    without.cookbook = None;
+    handle.apply_config(without);
+    assert_eq!(handle.cookbook_listener(), failed, "no Cookbook");
+    handle.clear();
+    assert_eq!(handle.cookbook_listener(), failed, "no folder");
+
+    // A worker that has ended never decides, so nothing is starting.
+    handle.start_cookbook_worker((0, 0));
+    handle.inner.stop.store(true, Ordering::SeqCst);
+    until("the Cookbook worker ends", || {
+        handle
+            .inner
+            .cookbook_worker
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(tokio::task::JoinHandle::is_finished)
+    })
+    .await;
+    handle.apply_config(config);
+    assert_eq!(handle.cookbook_listener(), failed, "no worker");
+    handle.stop();
+}
+
 // ---- publication-level rules (no worker) ------------------------------------
 
 #[tokio::test]

@@ -943,7 +943,20 @@ impl CoreHandle {
             .cookbook
             .as_ref()
             .map(|_| (generation, config.clone()));
-        lock_forwarding(&self.inner).cookbook = CoreState::Failed;
+        // A selected Cookbook is starting until its worker decides, unless
+        // that worker has already ended.
+        let worker_ended = self
+            .inner
+            .cookbook_worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(tokio::task::JoinHandle::is_finished);
+        lock_forwarding(&self.inner).cookbook = if config.cookbook.is_some() && !worker_ended {
+            CoreState::Starting
+        } else {
+            CoreState::Failed
+        };
         if config.cookbook.is_none() {
             self.inner
                 .cookbook_settled

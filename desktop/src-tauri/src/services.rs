@@ -245,7 +245,7 @@ impl Health {
             state,
             CoreState::Listening,
             CoreState::Listening,
-            CoreState::Listening,
+            CoreState::Listening.into(),
             None,
         )
         .await
@@ -262,7 +262,7 @@ impl Health {
         gateway: GatewayState,
         auth: CoreState,
         chat: CoreState,
-        cookbook: impl Into<CookbookListener>,
+        cookbook: CookbookListener,
         config_detail: Option<String>,
     ) -> Status {
         if let Some(detail) = gateway.unavailable_detail() {
@@ -295,7 +295,6 @@ impl Health {
                 detail,
             };
         }
-        let cookbook = cookbook.into();
         let cookbook_port = cookbook.busy_port.unwrap_or(COOKBOOK_PORT);
         let cookbook_busy = cookbook.state.busy_detail(cookbook_port);
         // Without a usable configuration the Cookbook cannot start, so only

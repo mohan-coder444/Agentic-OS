@@ -23,12 +23,12 @@ import {
   statfsSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PUBLIC_FIREBASE_VALUES, parseFirebaseEnv } from "../../desktop/build-tauri.mjs";
 import { REQUIRED_FIREBASE_VALUES } from "../../desktop/build-guard.js";
 import { STAGE_OUTPUT_ROOT, assertNoLinkedAncestors, assertStageOutput, stagePayload } from "./stage-payload.mjs";
+import { toolEnv } from "./tool-env.mjs";
 import { checkImages, listFiles, scanSecrets, sha256, verifyPayload } from "./verify-payload.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -40,6 +40,8 @@ const FIXTURE_ROOT = [".superpowers", "sdd", "2026-12-28-stage-7-installer", "fi
 export const STAGE7_TARGET = "C:\\nexus-target\\stage3\\stage7";
 const RELEASE_DIR = join(STAGE7_TARGET, TRIPLE, "release");
 const MIN_FREE = 8 * 1024 ** 3;
+// What must stay free beside the checkout after the bundle inputs are copied.
+const DRIVE_FLOOR = 1024 ** 3;
 const PRODUCT = "Nexus AI Desktop";
 const MAIN_BINARY = "nexus-ai-desktop.exe";
 const MANIFEST = "install-manifest.txt";
@@ -59,29 +61,6 @@ const INSTALLER_ENTRIES = [
 
 const ordinal = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const pathKey = (path) => resolve(path.replace(/^\\\\\?\\/, "")).toLowerCase();
-
-// Child processes get only what a build tool needs, so nothing else in the
-// shell (tokens, VITE_* values, cargo overrides) can reach the artifacts.
-const TOOL_ENVIRONMENT = new Set(
-  [
-    "SystemRoot", "WINDIR", "ComSpec", "PATHEXT", "OS", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
-    "SystemDrive", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "CommonProgramFiles",
-    "CommonProgramFiles(x86)", "CommonProgramW6432", "ALLUSERSPROFILE", "PUBLIC", "TEMP", "TMP", "USERPROFILE",
-    "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN",
-  ].map((name) => name.toLowerCase())
-);
-
-export function toolEnv(env) {
-  const child = {};
-  let path = "";
-  for (const [key, value] of Object.entries(env)) {
-    if (key.toLowerCase() === "path") path = value;
-    else if (TOOL_ENVIRONMENT.has(key.toLowerCase())) child[key] = value;
-  }
-  // desktop/src-tauri/build.rs runs `node`.
-  child.PATH = `${dirname(process.execPath)};${path}`;
-  return child;
-}
 
 // An explicit --target puts host artifacts in <target>/release, so the target
 // directory must not be the shared one that holds the Stage 5 executable.
@@ -270,8 +249,14 @@ export function checkScript(script, { mainBinary, sources }) {
 // `tauri bundle` drops the drive letter from `bundle.resources` and
 // `bundle.icon` and resolves them on the drive it runs from, so its inputs are
 // copied into this checkout.
-export function copyBundleInputs(parent, { sidecar, manifest, icon }) {
+export function copyBundleInputs(parent, { sidecar, manifest, icon }, { freeBytes = driveFree, created } = {}) {
+  const sizes = [...listFiles(sidecar).map((file) => join(sidecar, file)), manifest, icon];
+  const needed = sizes.reduce((sum, file) => sum + statSync(file).size, 0) + DRIVE_FLOOR;
+  if (freeBytes(parent) < needed) {
+    throw new Error(`Not enough free space beside ${parent}: the bundle inputs need ${needed} bytes`);
+  }
   const root = mkdtempSync(join(parent, ".bundle-"));
+  created?.(root);
   const inputs = {
     root,
     sidecar: join(root, "sidecar"),
@@ -296,15 +281,16 @@ export function bundleConfig(version, { sidecar, manifest, icon }) {
   };
 }
 
-function freeBytes() {
-  const { bavail, bsize } = statfsSync("C:\\");
+function driveFree(path) {
+  const { bavail, bsize } = statfsSync(path);
   return bavail * bsize;
 }
 
-function step(message) {
-  const free = freeBytes();
+// `needed` is what the step is about to write to C:.
+function step(message, needed = 0) {
+  const free = driveFree("C:\\");
   console.log(`== ${message} (C: ${(free / 1024 ** 3).toFixed(2)} GiB free)`);
-  if (free < MIN_FREE) throw new Error("Less than 8 GiB is free on C:");
+  if (free - needed < MIN_FREE) throw new Error("Less than 8 GiB is free on C:");
 }
 
 // Runs a child and keeps its output in a log that is scanned with the rest.
@@ -367,9 +353,9 @@ function readScript(path) {
   return content.toString("utf8").replace(/^\uFEFF/, "");
 }
 
-async function signature(file, env, log) {
+export async function signature(file, env, log, runner = run) {
   const powershell = join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  const output = await run(
+  const output = await runner(
     powershell,
     [
       "-NoProfile",
@@ -408,85 +394,80 @@ function parseArguments(args) {
   return options;
 }
 
-async function build(args) {
-  const { version, out } = parseArguments(args);
-  const { root, values } = checkBuildGuards(process.env, freeBytes(), out);
-  const cliDir = join(here, "node_modules", "@tauri-apps", "cli");
-  const cli = JSON.parse(readFileSync(join(cliDir, "package.json"), "utf8"));
-  if (cli.version !== CLI_VERSION) throw new Error(`Run npm ci in rust/stage7: the CLI must be ${CLI_VERSION}`);
-
-  // Values no artifact may contain. A hit means the shell leaked into a build.
-  const canaries = [
-    "VITE_NEXUS_CANARY", "VITE_FIREBASE_PRIVATE_CANARY", "NEXUS_CANARY_SECRET", "NEXUS_CANARY_API_KEY",
-  ].map((name) => (process.env[name] = `canary-${randomBytes(16).toString("hex")}`));
-
-  mkdirSync(STAGE_OUTPUT_ROOT, { recursive: true });
-  const work = mkdtempSync(join(STAGE_OUTPUT_ROOT, "w-"));
-  const logs = join(work, "logs");
-  mkdirSync(logs);
-  const log = (name) => join(logs, `${name}.log`);
-  const env = toolEnv(process.env);
-  console.log(`Work directory: ${work}`);
-
-  const commit = (await run("git", ["rev-parse", "HEAD"], { env: process.env, quiet: true })).trim();
-  const dirty = (await run("git", ["status", "--porcelain"], { env: process.env, quiet: true })).trim() !== "";
-
-  step("Frontend");
-  await run(process.execPath, [join(REPO_ROOT, "desktop", "build-tauri.mjs"), "--frontend-only"], {
-    env: { ...env, NEXUS_TEST_ROOT: root },
-    log: log("frontend"),
-  });
-
-  step("cargo build --release");
-  const messages = await run(
+export const cargoBuild = ({ env, log }, runner = run) =>
+  runner(
     "cargo",
     ["build", "--release", "--locked", "--target", TRIPLE, "--message-format=json-render-diagnostics"],
-    { cwd: TAURI_DIR, env: cargoEnv(process.env), log: log("cargo"), quiet: true }
+    { cwd: TAURI_DIR, env: cargoEnv(env), log, quiet: true }
   );
-  const { executable, icon } = cargoArtifacts(messages);
 
-  step("Stage the sidecar");
-  const stage = await stagePayload({ out: join(work, "stage") });
-
-  const manifestPath = join(work, MANIFEST);
-  writeFileSync(manifestPath, installManifest(stage.inventory.files.map((file) => file.path)), { flag: "wx" });
-  const main = bundledExecutable(executable);
-  const inventory = {
-    node: stage.inventory.node,
-    dependencies: stage.inventory.dependencies,
-    nativeModules: stage.inventory.nativeModules,
-    files: [
-      ...stage.inventory.files,
-      { path: MAIN_BINARY, size: main.length, sha256: sha256(main) },
-      { path: MANIFEST, ...fileRecord(manifestPath) },
-    ].sort((a, b) => ordinal(a.path, b.path)),
-  };
-
-  step("tauri bundle");
-  const config = join(work, "tauri.bundle.json");
-  const inputs = copyBundleInputs(here, { sidecar: join(stage.root, "sidecar"), manifest: manifestPath, icon });
-  writeFileSync(config, JSON.stringify(bundleConfig(version, inputs), null, 2), { flag: "wx" });
-  const started = Date.now();
-  await run(
+export const tauriBundle = ({ env, cliDir, config, log }, runner = run) =>
+  runner(
     process.execPath,
     [
       join(cliDir, "tauri.js"), "bundle", "--bundles", "nsis", "--target", TRIPLE,
       "--config", join(here, "tauri.stage7.conf.json"), "--config", config, "--ci",
     ],
-    { cwd: TAURI_DIR, env: bundleEnv(process.env), log: log("bundle") }
+    { cwd: TAURI_DIR, env: bundleEnv(env), log }
   );
-  const bundleDir = join(RELEASE_DIR, "bundle", "nsis");
-  const setup = join(bundleDir, `${PRODUCT}_${version}_x64-setup.exe`);
-  if (statSync(setup).mtimeMs < started - 2000) throw new Error(`The bundler did not write ${setup}`);
-  const scriptDir = join(RELEASE_DIR, "nsis", "x64");
 
-  step("Compare the installer script and the extracted payload");
-  const sources = new Map(stage.inventory.files.map((file) => [file.path, join(inputs.root, file.path)]));
-  sources.set(MANIFEST, inputs.manifest);
-  checkScript(readScript(join(scriptDir, "installer.nsi")), { mainBinary: executable, sources });
+// git also needs the places its user configuration can live, or the dirty check
+// would apply different ignore and line-ending rules.
+export async function sourceState(env, runner = run) {
+  const child = toolEnv(env);
+  for (const name of ["HOME", "XDG_CONFIG_HOME"]) if (env[name]) child[name] = env[name];
+  const git = async (...args) => (await runner("git", args, { env: child, quiet: true })).trim();
+  return { commit: await git("rev-parse", "HEAD"), dirty: (await git("status", "--porcelain")) !== "" };
+}
 
-  const extracted = mkdtempSync(join(tmpdir(), "s7x-"));
-  await run(SEVEN_ZIP, ["x", "-y", "-bd", `-o${extracted}`, setup], { env, log: log("extract") });
+export async function toolRecords(
+  { env, cliDir, node = process.execPath, sevenZip = SEVEN_ZIP, makensis },
+  runner = run
+) {
+  const nativeDir = join(cliDir, "..", "cli-win32-x64-msvc");
+  const [cli, native] = [cliDir, nativeDir].map(
+    (dir) => JSON.parse(readFileSync(join(dir, "package.json"), "utf8")).version
+  );
+  if (cli !== CLI_VERSION || native !== CLI_VERSION) {
+    throw new Error(`Run npm ci in rust/stage7: the CLI must be ${CLI_VERSION}`);
+  }
+  const options = { cwd: TAURI_DIR, env: toolEnv(env), quiet: true };
+  const output = async (command, ...args) => (await runner(command, args, options)).trim();
+  // rustup puts proxies on PATH, so the compiler and cargo are identified where
+  // the toolchain that cargo build used keeps them.
+  const sysroot = await output("rustc", "--print", "sysroot");
+  const rustc = join(sysroot, "bin", "rustc.exe");
+  const cargo = join(sysroot, "bin", "cargo.exe");
+  return {
+    node: process.version,
+    tauriCli: cli,
+    rustc: await output(rustc, "-V"),
+    cargo: await output(cargo, "-V"),
+    sevenZip: { version: /^7-Zip \S+/m.exec(await output(sevenZip, "i"))?.[0], ...fileRecord(sevenZip) },
+    makensis: { version: await output(makensis, "/VERSION"), ...fileRecord(makensis) },
+    hashes: {
+      node: fileRecord(node),
+      tauriCli: fileRecord(join(cliDir, "tauri.js")),
+      tauriCliNative: fileRecord(join(nativeDir, "cli.win32-x64-msvc.node")),
+      rustc: fileRecord(rustc),
+      cargo: fileRecord(cargo),
+    },
+  };
+}
+
+// Everything that can withhold the package runs here, before `out` is created.
+export async function checkAndPublish(release, runner = run) {
+  const { version, commit, dirty, out, work, distDir, scriptDir, bundleDir, setup } = release;
+  const { mainBinary, sources, inventory, env, canaries, allowed, tools } = release;
+  const log = (name) => join(work, "logs", `${name}.log`);
+  const total = (files) => files.reduce((sum, file) => sum + file.size, 0);
+
+  step("Compare the installer script and the extracted payload", total(inventory.files));
+  checkScript(readScript(join(scriptDir, "installer.nsi")), { mainBinary, sources });
+  // A short path inside this run's work directory.
+  const extracted = join(work, "x");
+  mkdirSync(extracted);
+  await runner(SEVEN_ZIP, ["x", "-y", "-bd", `-o${extracted}`, setup], { env, log: log("extract") });
   const internal = (file) => INSTALLER_ENTRIES.some((pattern) => pattern.test(file));
   const drift = verifyPayload(extracted, inventory);
   drift.unexpected = drift.unexpected.filter((file) => !internal(file));
@@ -508,29 +489,12 @@ async function build(args) {
   }
   const bootstrapper = {
     ...fileRecord(join(extracted, BOOTSTRAPPER)),
-    ...(await signature(join(extracted, BOOTSTRAPPER), env, log("signature"))),
-  };
-
-  step("Tool versions");
-  const nsis = join(STAGE7_TARGET, ".tauri", "NSIS");
-  const version7z = /^7-Zip \S+/m.exec(await run(SEVEN_ZIP, ["i"], { env, quiet: true }))?.[0];
-  const tools = {
-    node: process.version,
-    tauriCli: cli.version,
-    rustc: (await run("rustc", ["-V"], { env, quiet: true })).trim(),
-    cargo: (await run("cargo", ["-V"], { env, quiet: true })).trim(),
-    sevenZip: { version: version7z, ...fileRecord(SEVEN_ZIP) },
-    makensis: {
-      version: (await run(join(nsis, "makensis.exe"), ["/VERSION"], { env, quiet: true })).trim(),
-      ...fileRecord(join(nsis, "makensis.exe")),
-    },
-    plugins: installerEntries.filter((entry) => entry.path.startsWith("$PLUGINSDIR/")),
+    ...(await signature(join(extracted, BOOTSTRAPPER), env, log("signature"), runner)),
   };
 
   step("Secret scan");
-  const scanned = [work, join(REPO_ROOT, "frontend", "dist"), extracted, scriptDir, bundleDir];
-  const allowed = Object.values(values);
-  const findings = scanned.flatMap((dir) =>
+  // `work` holds the stage, the logs and the extracted payload.
+  const findings = [work, distDir, scriptDir, bundleDir].flatMap((dir) =>
     scanSecrets(dir, canaries, { allowed }).map((finding) => ({ dir, ...finding }))
   );
   if (findings.length > 0) throw new Error(`Secret scan failed: ${JSON.stringify(findings, null, 1)}`);
@@ -539,7 +503,6 @@ async function build(args) {
   mkdirSync(out, { recursive: true });
   copyFileSync(setup, join(out, SETUP), constants.COPYFILE_EXCL);
   const artifact = fileRecord(join(out, SETUP));
-  const total = (files) => files.reduce((sum, file) => sum + file.size, 0);
   const record = {
     label: "LOCAL TEST BUILD: synthetic Firebase configuration, sign-in does not work",
     signIn: "synthetic",
@@ -553,7 +516,7 @@ async function build(args) {
     installerEntries,
     images,
     bootstrapper,
-    tools,
+    tools: { ...tools, plugins: installerEntries.filter((entry) => entry.path.startsWith("$PLUGINSDIR/")) },
   };
   const publish = (name, content) => writeFileSync(join(out, name), content, { flag: "wx" });
   publish("payload-inventory.json", `${JSON.stringify(inventory, null, 2)}\n`);
@@ -564,17 +527,123 @@ async function build(args) {
       .map((name) => `${fileRecord(join(out, name)).sha256}  ${name}\n`)
       .join("")
   );
-  // Both are this run's own scratch copies of the payload.
+  // This run's own scratch copy of the payload.
   rmSync(extracted, { recursive: true, force: true });
+  return record;
+}
+
+// A failed run keeps its scratch for inspection and names it, with anything it
+// had already written to `out`. The guards refused an `out` that held artifacts.
+export async function reportingLeftovers({ scratch, out, log = console.error }, action) {
+  try {
+    return await action();
+  } catch (error) {
+    const left = [...scratch, ...ARTIFACTS.map((name) => join(out, name))].filter((path) => existsSync(path));
+    if (left.length > 0) log(`Left in place by this failed run:\n${left.map((path) => `  ${path}`).join("\n")}`);
+    throw error;
+  }
+}
+
+async function build(args) {
+  const { version, out } = parseArguments(args);
+  const { root, values } = checkBuildGuards(process.env, driveFree("C:\\"), out);
+  const cliDir = join(here, "node_modules", "@tauri-apps", "cli");
+  const cli = JSON.parse(readFileSync(join(cliDir, "package.json"), "utf8"));
+  if (cli.version !== CLI_VERSION) throw new Error(`Run npm ci in rust/stage7: the CLI must be ${CLI_VERSION}`);
+  const scratch = [];
+  await reportingLeftovers({ scratch, out }, () => buildPackage({ version, out, root, values, cliDir, scratch }));
+}
+
+async function buildPackage({ version, out, root, values, cliDir, scratch }) {
+  // Values no artifact may contain. A hit means the shell leaked into a build.
+  const canaries = [
+    "VITE_NEXUS_CANARY", "VITE_FIREBASE_PRIVATE_CANARY", "NEXUS_CANARY_SECRET", "NEXUS_CANARY_API_KEY",
+  ].map((name) => (process.env[name] = `canary-${randomBytes(16).toString("hex")}`));
+
+  mkdirSync(STAGE_OUTPUT_ROOT, { recursive: true });
+  const work = mkdtempSync(join(STAGE_OUTPUT_ROOT, "w-"));
+  scratch.push(work);
+  const logs = join(work, "logs");
+  mkdirSync(logs);
+  const log = (name) => join(logs, `${name}.log`);
+  const env = toolEnv(process.env);
+  console.log(`Work directory: ${work}`);
+
+  const { commit, dirty } = await sourceState(process.env);
+
+  step("Frontend");
+  await run(process.execPath, [join(REPO_ROOT, "desktop", "build-tauri.mjs"), "--frontend-only"], {
+    env: { ...env, NEXUS_TEST_ROOT: root },
+    log: log("frontend"),
+  });
+
+  step("cargo build --release");
+  const { executable, icon } = cargoArtifacts(await cargoBuild({ env: process.env, log: log("cargo") }));
+
+  step("Stage the sidecar");
+  const stage = await stagePayload({ out: join(work, "stage") });
+
+  const manifestPath = join(work, MANIFEST);
+  writeFileSync(manifestPath, installManifest(stage.inventory.files.map((file) => file.path)), { flag: "wx" });
+  const main = bundledExecutable(executable);
+  const inventory = {
+    node: stage.inventory.node,
+    dependencies: stage.inventory.dependencies,
+    nativeModules: stage.inventory.nativeModules,
+    files: [
+      ...stage.inventory.files,
+      { path: MAIN_BINARY, size: main.length, sha256: sha256(main) },
+      { path: MANIFEST, ...fileRecord(manifestPath) },
+    ].sort((a, b) => ordinal(a.path, b.path)),
+  };
+
+  step("tauri bundle");
+  const config = join(work, "tauri.bundle.json");
+  const bundled = { sidecar: join(stage.root, "sidecar"), manifest: manifestPath, icon };
+  const inputs = copyBundleInputs(here, bundled, { created: (path) => scratch.push(path) });
+  writeFileSync(config, JSON.stringify(bundleConfig(version, inputs), null, 2), { flag: "wx" });
+  const started = Date.now();
+  await tauriBundle({ env: process.env, cliDir, config, log: log("bundle") });
+  const bundleDir = join(RELEASE_DIR, "bundle", "nsis");
+  const setup = join(bundleDir, `${PRODUCT}_${version}_x64-setup.exe`);
+  if (statSync(setup).mtimeMs < started - 2000) throw new Error(`The bundler did not write ${setup}`);
+
+  step("Tool versions");
+  const tools = await toolRecords({
+    env: process.env,
+    cliDir,
+    makensis: join(STAGE7_TARGET, ".tauri", "NSIS", "makensis.exe"),
+  });
+
+  const sources = new Map(stage.inventory.files.map((file) => [file.path, join(inputs.root, file.path)]));
+  sources.set(MANIFEST, inputs.manifest);
+  const record = await checkAndPublish({
+    version,
+    commit,
+    dirty,
+    out,
+    work,
+    distDir: join(REPO_ROOT, "frontend", "dist"),
+    scriptDir: join(RELEASE_DIR, "nsis", "x64"),
+    bundleDir,
+    setup,
+    mainBinary: executable,
+    sources,
+    inventory,
+    env,
+    canaries,
+    allowed: Object.values(values),
+    tools,
+  });
+  // This run's own copy of the bundle inputs.
   rmSync(inputs.root, { recursive: true, force: true });
 
   step("Done");
   console.log(`${record.label}`);
-  console.log(`${join(out, SETUP)} size=${artifact.size} sha256=${artifact.sha256}`);
+  console.log(`${join(out, SETUP)} size=${record.artifact.size} sha256=${record.artifact.sha256}`);
   console.log(`payload files=${record.payload.files} bytes=${record.payload.bytes}`);
   console.log(`build tree: ${relative(REPO_ROOT, here)} commit=${commit}${dirty ? " (dirty)" : ""}`);
 }
-
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   build(process.argv.slice(2)).catch((error) => {
     console.error(error.message);

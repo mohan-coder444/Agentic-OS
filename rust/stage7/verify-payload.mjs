@@ -66,7 +66,7 @@ const CONTENT_RULES = [
   ],
   [
     "provider-token",
-    /(?<![A-Za-z0-9])(?!AKIAIOSFODNN7EXAMPLE)(?:AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{60,}|sk-ant-[A-Za-z0-9_-]{40,}|sk-proj-[A-Za-z0-9_-]{40,}|gsk_[A-Za-z0-9]{48,})(?![A-Za-z0-9])/,
+    /(?<![A-Za-z0-9])(?!AKIAIOSFODNN7EXAMPLE)(?:AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{60,}|sk-ant-[A-Za-z0-9_-]{40,}|sk-proj-[A-Za-z0-9_-]{40,}|gsk_[A-Za-z0-9]{48,}|sk-or-v1-[A-Za-z0-9]{40,}|hf_[A-Za-z0-9]{30,}|tvly-(?:(?:dev|prod)-)?[A-Za-z0-9]{32,})(?![A-Za-z0-9])/,
   ],
 ];
 const GOOGLE_KEY = /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])/g;

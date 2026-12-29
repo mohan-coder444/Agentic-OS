@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { NODE_ARCHIVE_SHA256, NODE_VERSION, buildSidecar } from "../stage5/build-sidecar.mjs";
+import { toolEnv } from "./tool-env.mjs";
 
 export const STAGE_OUTPUT_ROOT = "C:\\nexus-target\\stage7-out";
 
@@ -33,7 +34,6 @@ const PRIVATE_FILES = [
 ];
 const EXECUTABLE = /\.(?:exe|com|scr|dll|cpl|sys|msi|msp|bat|cmd|ps1|psm1|vbs|vbe|jse|wsf|wsh|hta)$/i;
 const PACKAGE_DIR = /^node_modules\/(?:@[^/]+\/[^/]+|[^@./][^/]*)(?:\/node_modules\/(?:@[^/]+\/[^/]+|[^@./][^/]*))*$/;
-const NPM_ENVIRONMENT = /^(?:npm_config_.*|NPM_TOKEN|NODE_AUTH_TOKEN)$/i;
 
 const ordinal = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
@@ -195,27 +195,32 @@ function shippedDependencies(agentRoot, entries) {
   return dependencies;
 }
 
-// The user's npm files and tokens must not reach the build, and nothing it
-// downloads may come from an existing cache.
-async function withIsolatedNpm(action) {
-  const inherited = Object.entries(process.env).filter(([key]) => NPM_ENVIRONMENT.test(key));
+function replaceEnvironment(entries) {
+  for (const key of Object.keys(process.env)) delete process.env[key];
+  for (const [key, value] of entries) process.env[key] = value;
+}
+
+// npm and its install scripts inherit this process's environment. They get only
+// the build-tool variables, a fresh temp directory and empty npm files, so no
+// token reaches them and nothing downloaded comes from an existing cache.
+async function withStagingEnvironment(action) {
+  const inherited = Object.entries(process.env);
   const tempRoot = join(tmpdir(), "opencode");
   mkdirSync(tempRoot, { recursive: true });
-  const scratch = mkdtempSync(join(tempRoot, "nexus-stage7-npm-"));
+  // Short, because the sidecar is built below it.
+  const scratch = mkdtempSync(join(tempRoot, "s7n-"));
   try {
-    for (const [key] of inherited) delete process.env[key];
+    const env = { ...toolEnv(process.env), TEMP: scratch, TMP: scratch };
     for (const key of ["userconfig", "globalconfig"]) {
       writeFileSync(join(scratch, key), "");
-      process.env[`npm_config_${key}`] = join(scratch, key);
+      env[`npm_config_${key}`] = join(scratch, key);
     }
     mkdirSync(join(scratch, "cache"));
-    process.env.npm_config_cache = join(scratch, "cache");
+    env.npm_config_cache = join(scratch, "cache");
+    replaceEnvironment(Object.entries(env));
     return await action();
   } finally {
-    for (const key of Object.keys(process.env)) {
-      if (NPM_ENVIRONMENT.test(key)) delete process.env[key];
-    }
-    for (const [key, value] of inherited) process.env[key] = value;
+    replaceEnvironment(inherited);
     rmSync(scratch, { recursive: true, force: true });
   }
 }
@@ -223,7 +228,7 @@ async function withIsolatedNpm(action) {
 // A stage that fails a check is left where it is, without an inventory.json.
 export async function stagePayload({ out, build = buildSidecar } = {}) {
   const root = assertStageOutput(out, { allowTemporary: build !== buildSidecar });
-  await withIsolatedNpm(() => build({ out: root }));
+  await withStagingEnvironment(() => build({ out: root }));
 
   assertNoLinkedAncestors(root);
   if (lstatSync(root).isSymbolicLink()) throw new Error(`Refusing link in stage: ${root}`);

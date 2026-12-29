@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import fs, {
+  existsSync,
   linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -20,11 +22,18 @@ import {
   STAGE7_TARGET,
   bundleConfig,
   bundleEnv,
+  cargoBuild,
   cargoEnv,
+  checkAndPublish,
   checkBuildGuards,
   checkScript,
   copyBundleInputs,
   installManifest,
+  reportingLeftovers,
+  signature,
+  sourceState,
+  tauriBundle,
+  toolRecords,
 } from "./build-installer.mjs";
 import { STAGE_OUTPUT_ROOT } from "./stage-payload.mjs";
 import { checkImages, scanSecrets, verifyPayload } from "./verify-payload.mjs";
@@ -526,4 +535,342 @@ test("bundle_inputs_are_copied_beside_the_tauri_project", () => {
   for (const path of paths) assert.ok(resolve(path).startsWith(inputs.root), path);
   assert.deepEqual(Object.values(config.bundle.resources), ["sidecar/", "install-manifest.txt"]);
   assert.match(read("rust/stage7/build-installer.mjs"), /copyBundleInputs\(here, /);
+});
+
+// Records each child instead of starting it.
+function fakeRunner(reply = () => "") {
+  const calls = [];
+  const runner = async (command, args, options) => {
+    calls.push({ command, args, options });
+    return reply(command, args, options);
+  };
+  return { calls, runner };
+}
+
+const SECRET_ENV = {
+  Path: "C:\\tools",
+  SystemRoot: "C:\\Windows",
+  USERPROFILE: "C:\\Users\\someone",
+  OPENAI_API_KEY: "canary",
+  VITE_SECRET: "canary",
+  TAURI_SIGNING_PRIVATE_KEY: "canary",
+  GIT_DIR: "canary",
+  RUSTFLAGS: "canary",
+};
+
+test("cargo_and_bundle_get_the_triple_and_the_isolated_env", async () => {
+  const { calls, runner } = fakeRunner();
+  await cargoBuild({ env: SECRET_ENV, log: "cargo.log" }, runner);
+  await tauriBundle({ env: SECRET_ENV, cliDir: "C:\\cli", config: "C:\\w\\bundle.json", log: "b.log" }, runner);
+
+  const [cargo, bundle] = calls;
+  assert.equal(cargo.command, "cargo");
+  assert.deepEqual(cargo.args.slice(0, 5), ["build", "--release", "--locked", "--target", "x86_64-pc-windows-msvc"]);
+  assert.equal(bundle.command, process.execPath);
+  assert.equal(bundle.args[0], join("C:\\cli", "tauri.js"));
+  assert.equal(bundle.args[bundle.args.indexOf("--target") + 1], "x86_64-pc-windows-msvc");
+  assert.equal(bundle.args[bundle.args.indexOf("--bundles") + 1], "nsis");
+  assert.ok(bundle.args.includes("C:\\w\\bundle.json"));
+  for (const { options } of calls) {
+    assert.deepEqual(options.env, cargoEnv(SECRET_ENV));
+    assert.equal(options.cwd, resolve(repo, "desktop/src-tauri"));
+    assert.ok(!Object.values(options.env).includes("canary"));
+  }
+});
+
+test("git_runs_with_the_restricted_env_and_its_config_locations", async () => {
+  const env = { ...SECRET_ENV, HOME: "C:\\home", XDG_CONFIG_HOME: "C:\\xdg" };
+  for (const [status, dirty] of [["", false], [" M file\n", true]]) {
+    const { calls, runner } = fakeRunner((command, args) => (args[0] === "status" ? status : "abc123\n"));
+    assert.deepEqual(await sourceState(env, runner), { commit: "abc123", dirty });
+    assert.equal(calls.length, 2);
+    for (const { command, options } of calls) {
+      assert.equal(command, "git");
+      assert.equal(options.env.HOME, "C:\\home");
+      assert.equal(options.env.XDG_CONFIG_HOME, "C:\\xdg");
+      assert.equal(options.env.USERPROFILE, env.USERPROFILE);
+      assert.ok(!Object.values(options.env).includes("canary"));
+    }
+  }
+});
+
+test("scan_finds_the_app_provider_tokens_without_echoing_them", () => {
+  const root = tempDir();
+  const tokens = {
+    "openrouter.js": `sk-or-v1-${"0a".repeat(32)}`,
+    "huggingface.js": `hf_${"Ab".repeat(17)}`,
+    "tavily.js": `tvly-${"Cd".repeat(16)}`,
+    "tavily-dev.js": `tvly-dev-${"Ef".repeat(16)}`,
+  };
+  for (const [name, token] of Object.entries(tokens)) put(root, name, `const key = "${token}";`);
+  put(root, "names.js", "hf_hub_download(); hf_xxx; 'sk-or-v1-...'; 'tvly-YOUR_API_KEY';");
+
+  const findings = scanSecrets(root);
+
+  assert.deepEqual(findings.map((f) => `${f.file} ${f.rule}`), Object.keys(tokens).sort().map((n) => `${n} provider-token`));
+  for (const token of Object.values(tokens)) assert.ok(!JSON.stringify(findings).includes(token));
+});
+
+// Adds a delay-load table (data directory 13) to an image from peImage.
+function delayLoads(image, dlls) {
+  image.writeUInt32LE(0x1200, 0x98 + 112 + 13 * 8);
+  dlls.forEach((name, index) => {
+    image.writeUInt32LE(0x1300 + index * 32, 0x400 + index * 32 + 4);
+    image.write(`${name}\0`, 0x500 + index * 32);
+  });
+  return image;
+}
+
+test("delay_loaded_dynamic_crt_is_refused", () => {
+  const root = tempDir();
+  put(root, "app.exe", delayLoads(peImage(["KERNEL32.dll"]), ["USER32.dll", "MSVCP140.dll"]));
+
+  const { images, problems } = checkImages(root, ["app.exe"]);
+
+  assert.deepEqual(images[0].imports, ["kernel32.dll", "user32.dll", "msvcp140.dll"]);
+  assert.deepEqual(problems, [{ file: "app.exe", rule: "dynamic-crt" }]);
+});
+
+const MICROSOFT = "Valid|CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US";
+
+test("bootstrapper_signature_must_be_valid_and_from_microsoft", async () => {
+  const file = "C:\\w\\x\\$TEMP\\boot'; strap.exe";
+  const env = { SystemRoot: "C:\\Windows" };
+  const check = (reply) => {
+    const { calls, runner } = fakeRunner(() => reply);
+    return signature(file, env, "s.log", runner).finally(() => {
+      assert.equal(calls[0].options.env.NEXUS_SIGNED_FILE, file);
+      assert.ok(!calls[0].args.join(" ").includes(file), "the path is not part of the command text");
+    });
+  };
+  assert.equal((await check(MICROSOFT)).status, "Valid");
+  for (const reply of [
+    "NotSigned|",
+    MICROSOFT.replace("Valid", "HashMismatch"),
+    "Valid|CN=Microsoft Corporation, O=Other, C=US",
+    "Valid|CN=x, O=Microsoft Corporation Impostor",
+    "",
+  ]) {
+    await assert.rejects(check(reply), /not validly signed by Microsoft/, reply);
+  }
+});
+
+// A synthetic finished bundle. `files` is what the installer would install.
+function releaseWorld(files = {}) {
+  const base = tempDir();
+  const dir = (name) => {
+    mkdirSync(join(base, name), { recursive: true });
+    return join(base, name);
+  };
+  const payload = {
+    "install-manifest.txt": "install-manifest.txt\r\n",
+    "nexus-ai-desktop.exe": peImage(["KERNEL32.dll"]),
+    "sidecar/node/node.exe": peImage(["KERNEL32.dll"]),
+    "sidecar/agent/index.js": "export {};\n",
+    ...files,
+  };
+  const internal = {
+    "$TEMP/MicrosoftEdgeWebview2Setup.exe": "bootstrapper",
+    "$PLUGINSDIR/System.dll": "plugin",
+    "uninstall.exe": "uninstaller",
+  };
+  const mainBinary = join(base, "target", "nexus-ai-desktop.exe");
+  const sources = new Map(
+    Object.keys(payload).filter((path) => path !== "nexus-ai-desktop.exe").map((path) => [path, join(base, "in", path)])
+  );
+  const script = [
+    `!define MAINBINARYSRCPATH "${mainBinary}"`,
+    'File "${MAINBINARYSRCPATH}"',
+    ...[...sources].map(([to, from]) => `File /a "/oname=${to.replaceAll("/", "\\")}" "${from}"`),
+  ];
+  const world = { payload, internal, script, reply: MICROSOFT };
+  const release = {
+    version: "1.0.1",
+    commit: "abc123",
+    dirty: false,
+    out: join(base, "out"),
+    work: dir("work"),
+    distDir: dir("dist"),
+    scriptDir: dir("nsis"),
+    bundleDir: dir("bundle"),
+    setup: put(base, "bundle/setup.exe", "setup bytes"),
+    mainBinary,
+    sources,
+    inventory: {
+      nativeModules: [],
+      files: Object.entries(payload).map(([path, content]) => ({
+        path,
+        size: Buffer.from(content).length,
+        sha256: digest(content),
+      })),
+    },
+    env: { SystemRoot: "C:\\Windows" },
+    canaries: ["synthetic-canary-value"],
+    allowed: [],
+    tools: { node: "v0.0.0" },
+  };
+  mkdirSync(join(release.work, "logs"));
+  const { calls, runner } = fakeRunner((command, args) => {
+    if (args[0] !== "x") return world.reply;
+    const target = args.find((arg) => arg.startsWith("-o")).slice(2);
+    for (const [path, content] of Object.entries({ ...world.payload, ...world.internal })) put(target, path, content);
+    return "";
+  });
+  const publish = () => {
+    put(release.scriptDir, "installer.nsi", world.script.join("\n"));
+    return checkAndPublish(release, runner);
+  };
+  return Object.assign(world, { release, calls, publish });
+}
+
+test("checked_release_is_published_with_its_record", async () => {
+  const world = releaseWorld();
+  const { release } = world;
+
+  await world.publish();
+
+  assert.deepEqual(readdirSync(release.out).sort(), [
+    "Nexus-AI-Setup.exe", "SHA256SUMS", "build-record.json", "payload-inventory.json",
+  ]);
+  const record = JSON.parse(readFileSync(join(release.out, "build-record.json"), "utf8"));
+  assert.match(record.label, /^LOCAL TEST BUILD/);
+  assert.equal(record.commit, "abc123");
+  assert.equal(record.tools.node, "v0.0.0");
+  assert.deepEqual(record.tools.plugins.map((file) => file.path), ["$PLUGINSDIR/System.dll"]);
+  assert.equal(record.artifact.sha256, digest("setup bytes"));
+  for (const line of readFileSync(join(release.out, "SHA256SUMS"), "utf8").trim().split("\n")) {
+    const [hash, name] = line.split("  ");
+    assert.equal(hash, digest(readFileSync(join(release.out, name))), name);
+  }
+  // Extracted inside this run's work directory, and removed after publication.
+  const extract = world.calls.find((call) => call.args[0] === "x");
+  assert.ok(extract.args.includes(`-o${join(release.work, "x")}`));
+  assert.equal(existsSync(join(release.work, "x")), false);
+});
+
+test("a_failed_check_writes_nothing_to_the_output", async () => {
+  const canary = "synthetic-canary-value";
+  const cases = {
+    script: [(w) => w.script.push('File /a "/oname=extra.txt" "C:\\extra.txt"'), /not in the inventory/],
+    drift: [(w) => (w.payload["sidecar/agent/index.js"] = "tampered"), /differs from the inventory/],
+    stray: [(w) => (w.internal["stray.txt"] = "x"), /differs from the inventory/],
+    bootstrapper: [(w) => delete w.internal["$TEMP/MicrosoftEdgeWebview2Setup.exe"], /does not embed/],
+    signature: [(w) => (w.reply = "NotSigned|"), /not validly signed/],
+    "secret in the installer": [(w) => (w.internal["uninstall.exe"] = canary), /Secret scan failed/],
+    "secret in a log": [(w) => put(w.release.work, "logs/cargo.log", canary), /Secret scan failed/],
+    "secret in dist": [(w) => put(w.release.distDir, "a.js", canary), /Secret scan failed/],
+    "secret in the script folder": [(w) => put(w.release.scriptDir, "a.nsh", canary), /Secret scan failed/],
+    "secret beside the bundle": [(w) => put(w.release.bundleDir, "a.log", canary), /Secret scan failed/],
+  };
+  for (const [name, [mutate, expected]] of Object.entries(cases)) {
+    const world = releaseWorld();
+    mutate(world);
+    await assert.rejects(world.publish(), expected, name);
+    assert.equal(existsSync(world.release.out), false, name);
+  }
+  const image = releaseWorld({ "nexus-ai-desktop.exe": "not an image" });
+  await assert.rejects(image.publish(), /PE check failed/);
+  assert.equal(existsSync(image.release.out), false);
+});
+
+test("bundle_inputs_need_room_on_the_checkout_drive", () => {
+  const work = tempDir();
+  put(work, "sidecar/agent/index.js", "x".repeat(1000));
+  const files = {
+    sidecar: join(work, "sidecar"),
+    manifest: put(work, "install-manifest.txt", "y".repeat(100)),
+    icon: put(work, "icon.ico", "z".repeat(10)),
+  };
+  const parent = tempDir();
+  const needed = 1110 + 1024 ** 3;
+  const asked = [];
+  const created = [];
+  const freeBytes = (free) => (path) => (asked.push(path), free);
+
+  assert.throws(
+    () => copyBundleInputs(parent, files, { freeBytes: freeBytes(needed - 1), created: (r) => created.push(r) }),
+    /free space/
+  );
+  assert.deepEqual(readdirSync(parent), []);
+  assert.deepEqual(created, []);
+  const inputs = copyBundleInputs(parent, files, { freeBytes: freeBytes(needed), created: (r) => created.push(r) });
+  assert.deepEqual(created, [inputs.root]);
+  assert.deepEqual(asked, [parent, parent]);
+});
+
+test("failed_build_names_what_it_left_behind", async () => {
+  const base = tempDir();
+  const work = put(base, "work/file", "x");
+  const out = join(base, "out");
+  const lines = [];
+  const scratch = [];
+
+  await assert.rejects(
+    reportingLeftovers({ scratch, out, log: (line) => lines.push(line) }, async () => {
+      scratch.push(dirname(work), join(base, "never-created"));
+      put(out, "Nexus-AI-Setup.exe", "partial");
+      throw new Error("synthetic failure");
+    }),
+    /synthetic failure/
+  );
+
+  const report = lines.join("\n");
+  assert.ok(report.includes(dirname(work)));
+  assert.ok(report.includes(join(out, "Nexus-AI-Setup.exe")));
+  assert.ok(!report.includes("never-created"));
+  assert.equal(existsSync(work), true, "nothing is removed");
+
+  lines.length = 0;
+  await reportingLeftovers({ scratch: [], out, log: (line) => lines.push(line) }, async () => {});
+  assert.deepEqual(lines, []);
+});
+
+test("tool_records_hash_the_toolchain_not_the_rustup_proxy", async () => {
+  const base = tempDir();
+  const cliDir = join(base, "node_modules", "@tauri-apps", "cli");
+  put(cliDir, "package.json", '{"version":"2.11.4"}');
+  put(cliDir, "tauri.js", "cli entry");
+  put(base, "node_modules/@tauri-apps/cli-win32-x64-msvc/package.json", '{"version":"2.11.4"}');
+  put(base, "node_modules/@tauri-apps/cli-win32-x64-msvc/cli.win32-x64-msvc.node", "cli native");
+  const sysroot = join(base, "toolchain");
+  const rustc = put(sysroot, "bin/rustc.exe", "real rustc");
+  const cargo = put(sysroot, "bin/cargo.exe", "real cargo");
+  const paths = {
+    env: SECRET_ENV,
+    cliDir,
+    node: put(base, "node.exe", "node bytes"),
+    sevenZip: put(base, "7z.exe", "7z bytes"),
+    makensis: put(base, "makensis.exe", "makensis bytes"),
+  };
+  const { calls, runner } = fakeRunner((command, args) => {
+    if (args[0] === "--print") return `${sysroot}\r\n`;
+    if (command === rustc) return "rustc 1.0.0\n";
+    if (command === cargo) return "cargo 1.0.0\n";
+    if (command === paths.sevenZip) return "\r\n7-Zip 1.00 (x64)\r\n";
+    return "v3.11\r\n";
+  });
+
+  const tools = await toolRecords(paths, runner);
+
+  const record = (content) => ({ size: content.length, sha256: digest(content) });
+  assert.equal(tools.node, process.version);
+  assert.equal(tools.tauriCli, "2.11.4");
+  assert.equal(tools.rustc, "rustc 1.0.0");
+  assert.equal(tools.cargo, "cargo 1.0.0");
+  assert.deepEqual(tools.sevenZip, { version: "7-Zip 1.00", ...record("7z bytes") });
+  assert.deepEqual(tools.makensis, { version: "v3.11", ...record("makensis bytes") });
+  assert.deepEqual(tools.hashes, {
+    node: record("node bytes"),
+    tauriCli: record("cli entry"),
+    tauriCliNative: record("cli native"),
+    rustc: record("real rustc"),
+    cargo: record("real cargo"),
+  });
+  const print = calls.find((call) => call.args[0] === "--print");
+  // The same directory as the build, so a toolchain override resolves alike.
+  assert.equal(print.options.cwd, resolve(repo, "desktop/src-tauri"));
+  assert.ok(calls.every((call) => !Object.values(call.options.env).includes("canary")));
+
+  put(base, "node_modules/@tauri-apps/cli-win32-x64-msvc/package.json", '{"version":"2.0.0"}');
+  await assert.rejects(toolRecords(paths, runner), /npm ci/);
 });

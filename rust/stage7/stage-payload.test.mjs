@@ -477,3 +477,42 @@ test("npm_configuration_is_isolated_and_restored", async () => {
     }
   }
 });
+
+test("staging_gets_an_explicit_environment_and_a_fresh_temp", async () => {
+  const synthetic = {
+    OPENROUTER_API_KEY: `sk-or-v1-${"0".repeat(64)}`,
+    JWT_SECRET: "synthetic-secret",
+    MONGO_URI: "mongodb://synthetic.invalid",
+    NEXUS_CANARY_SECRET: "synthetic-canary",
+    NODE_OPTIONS: "--max-old-space-size=4096",
+  };
+  const before = { ...process.env };
+  Object.assign(process.env, synthetic);
+  const parent = { ...process.env };
+  try {
+    for (const fail of [false, true]) {
+      let seen;
+      let temp;
+      const build = fakeBuild(() => {
+        seen = { ...process.env };
+        temp = tmpdir();
+        if (fail) throw new Error("synthetic build failure");
+      });
+      const staging = stagePayload({ out: join(tempDir(), "out"), build });
+      if (fail) await assert.rejects(staging, /synthetic build failure/);
+      else await staging;
+
+      for (const key of Object.keys(synthetic)) assert.equal(key in seen, false, key);
+      for (const value of Object.values(synthetic)) assert.ok(!Object.values(seen).includes(value));
+      const names = Object.keys(seen).map((key) => key.toLowerCase());
+      for (const name of ["path", "systemroot", "temp", "tmp"]) assert.ok(names.includes(name), name);
+      assert.equal(temp, dirname(seen.npm_config_userconfig));
+      assert.notEqual(temp.toLowerCase(), String(parent.TEMP).toLowerCase());
+      assert.equal(existsSync(temp), false);
+      assert.deepEqual({ ...process.env }, parent);
+    }
+  } finally {
+    for (const key of Object.keys(synthetic)) delete process.env[key];
+    Object.assign(process.env, before);
+  }
+});

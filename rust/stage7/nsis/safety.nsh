@@ -432,6 +432,14 @@ Function ${un}NexusRegisterPrevious
   ${OrIf} $R2 == "foreign"
     Return
   ${EndIf}
+  ReadRegStr $3 HKCU "${UNINSTKEY}" "DisplayVersion"
+  ReadRegStr $4 HKCU "${UNINSTKEY}" "ManifestSha256"
+  ; A rollback before the swap never touched the entry: leave it as it is.
+  ${If} $R2 == "ours"
+  ${AndIf} $3 == $NexusNewVersion
+  ${AndIf} $4 == $NexusOldDigest
+    Return
+  ${EndIf}
   StrCpy $NexusNewDigest $NexusOldDigest
   Call ${un}NexusRegister
   ${If} ${Errors}
@@ -439,12 +447,17 @@ Function ${un}NexusRegisterPrevious
   ${EndIf}
 FunctionEnd
 
-; Every file the new list names is below $NexusRoot. $NexusBad names one that is
-; not.
+; Every file the new list names, and the uninstaller, which it may not name, is
+; below $NexusRoot. $NexusBad names one that is not.
 Function ${un}CheckComplete
   StrCpy $0 "${NEXUS_SETUP}\new.manifest"
   StrCpy $3 $NexusNewDigest
   Call ${un}NexusOpenList
+  StrCpy $0 "$NexusRoot\uninstall.exe"
+  System::Call 'kernel32::GetFileAttributesW(w r0) i .r1'
+  IntCmp $1 -1 absent
+  IntOp $2 $1 & 0x410
+  IntCmp $2 0 0 absent absent
   StrCpy $R9 0
   entry:
     IntCmp $R9 $NexusListCount done 0 done

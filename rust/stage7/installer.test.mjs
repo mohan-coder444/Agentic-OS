@@ -1321,3 +1321,31 @@ test("file_attributes_are_always_read_from_the_path_in_$0", () => {
 test("a_refusal_that_would_repeat_says_what_to_move", () => {
   assert.match(body(safety(), "RecoverInterrupted"), /!insertmacro NexusFail 3 "[^\n]*file list is damaged[^\n]*[Mm]ove this folder away[^\n]*\$INSTDIR"/);
 });
+
+// A rollback before the swap changed nothing in the uninstall key. Rewriting it
+// would put the new build's size and links on the old version.
+test("a_correct_registration_is_not_rewritten_on_rollback", () => {
+  inOrder(body(safety(), "NexusRegisterPrevious"), [
+    /\$\{OrIf\} \$R2 == "foreign"\n\s*Return\n/,
+    /ReadRegStr \$3 HKCU "\$\{UNINSTKEY\}" "DisplayVersion"\n\s*ReadRegStr \$4 HKCU "\$\{UNINSTKEY\}" "ManifestSha256"\n/,
+    // All three, so that a partly overwritten entry is still repaired.
+    /\$\{If\} \$R2 == "ours"\n\s*\$\{AndIf\} \$3 == \$NexusNewVersion\n\s*\$\{AndIf\} \$4 == \$NexusOldDigest\n\s*Return\n/,
+    /Call \$\{un\}NexusRegister\n/,
+  ]);
+  // The version is written before the digest, so half a write never passes.
+  inOrder(body(safety(), "NexusRegister"), [/"DisplayVersion"/, /"ManifestSha256"/]);
+});
+
+// The list may not name the uninstaller, so completeness has to ask for it.
+test("a_replacement_without_its_uninstaller_is_not_complete", () => {
+  assert.match(code(safety()), /^Function \$\{un\}CheckComplete$/m);
+  inOrder(body(safety(), "CheckComplete"), [
+    /StrCpy \$0 "\$NexusRoot\\uninstall\.exe"\n\s*System::Call 'kernel32::GetFileAttributesW\(w r0\) i \.r1'\n\s*IntCmp \$1 -1 absent\n\s*IntOp \$2 \$1 & 0x410\n\s*IntCmp \$2 0 0 absent absent\n/,
+    /entry:\n/,
+    /absent:\n\s*StrCpy \$NexusBad \$0\n/,
+  ]);
+  assert.match(body(safety(), "NexusTryOpenList"), /\$\{AndIf\} \$R4 <> 1/);
+  // Both the staging tree and the tree that already has the live name.
+  inOrder(body(template(), "Install", "Section"), [/StrCpy \$NexusRoot "\$INSTDIR\.new"\n\s*Call CheckComplete/]);
+  inOrder(body(safety(), "RecoverInterrupted"), [/StrCpy \$NexusRoot "\$INSTDIR"\n/, /Call \$\{un\}CheckComplete/]);
+});

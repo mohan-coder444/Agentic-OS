@@ -39,18 +39,20 @@ fn main() {
         append(&format!("env\tNEXUS_COOKBOOK_CA_SHA256={fingerprint}"));
     }
 
-    // Which executable ran, and the folder leading its PATH, for the verifier
-    // tests: `exe <verb> <own path> <first PATH entry>`.
+    // Which executable ran, and the two folders leading its PATH, for the
+    // verifier tests: `exe <verb> <own path> <first PATH entry> <second>`.
     if std::env::var_os("NEXUS_FAKE_DOCKER_RECORD_EXE").is_some() {
         let exe = std::env::current_exe().expect("own path");
-        let first = std::env::var_os("PATH")
-            .and_then(|path| std::env::split_paths(&path).next())
-            .unwrap_or_default();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut dirs = std::env::split_paths(&path);
+        let first = dirs.next().unwrap_or_default();
+        let second = dirs.next().unwrap_or_default();
         append(&format!(
-            "exe\t{}\t{}\t{}",
+            "exe\t{}\t{}\t{}\t{}",
             args.first().map(String::as_str).unwrap_or_default(),
             exe.display(),
-            first.display()
+            first.display(),
+            second.display()
         ));
     }
 

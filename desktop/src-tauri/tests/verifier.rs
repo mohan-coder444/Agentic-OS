@@ -410,6 +410,23 @@ async fn an_already_cancelled_token_blocks_before_docker() {
 
 #[tokio::test]
 async fn arbitrary_source_and_invalid_records_are_refused_before_staging() {
+    let Some(root) = child_root() else {
+        // A docker.exe is within reach, so a regressed gate would run it.
+        let root = staging_parent("refused-input");
+        let bin = root.join("on path");
+        install_fake_docker(&bin);
+        let path = std::env::join_paths([bin]).unwrap();
+        let log = rerun_isolated(
+            "arbitrary_source_and_invalid_records_are_refused_before_staging",
+            &root,
+            &path,
+            &[("NEXUS_FAKE_DOCKER", "missing-image")],
+        );
+        assert_eq!(log, "", "docker ran for refused input");
+        let _ = std::fs::remove_dir_all(root);
+        return;
+    };
+    isolated_lookup(&root).expect("fake docker");
     let bogus = Revision {
         source: "process.exit(0)",
         revision_id: "bogus".to_string(),
@@ -721,7 +738,7 @@ async fn run_and_kill_use_the_same_executable() {
             ("NEXUS_FAKE_DOCKER_RECORD_EXE", "1"),
         ],
     );
-    // `exe <verb> <own path> <first PATH entry>`
+    // `exe <verb> <own path> <first PATH entry> <second PATH entry>`
     let calls: Vec<Vec<&str>> = log
         .lines()
         .filter_map(|line| line.strip_prefix("exe\t"))
@@ -742,6 +759,8 @@ async fn run_and_kill_use_the_same_executable() {
             canonical(installed.parent().unwrap()),
             "{log}"
         );
+        // The inherited PATH follows it.
+        assert_eq!(canonical(Path::new(call[3])), canonical(&early), "{log}");
     }
     let _ = std::fs::remove_dir_all(root);
 }

@@ -381,8 +381,9 @@ fn container_name() -> Option<String> {
 }
 
 /// The first `docker.exe` on an absolute PATH entry, else in Docker Desktop's
-/// two install folders. Relative and empty entries are ignored everywhere, so
-/// nothing is ever found through the working folder.
+/// two install folders: Windows can drop an over-long user PATH from Explorer's
+/// session. Relative and empty entries are ignored everywhere, so nothing is
+/// ever found through the working folder.
 pub fn docker_program(
     path: Option<&OsStr>,
     program_files: Option<&OsStr>,

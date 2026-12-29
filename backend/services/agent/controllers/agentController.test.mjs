@@ -416,3 +416,49 @@ test("Build without a conversation still saves artifacts without conversation lo
   assert.equal(axiosCalls[0][0], `${process.env.CHAT_SERVICE_URL}/builds`);
   assert.deepEqual(axiosCalls[0][1].files, files);
 });
+
+// --- keyed traffic ---------------------------------------------------------
+
+test("keyed_chat_requests_refuse_redirects_and_proxies", async (t) => {
+  t.after(() => __resetControllerDepsForTest());
+  const configs = [];
+  const record = (kind, url, config) => configs.push({ kind, url, config });
+  const answer = async () => ({
+    aiResponse: "answer",
+    artifacts: [{ files: [{ name: "a.js", content: "x" }] }],
+  });
+  // A first turn in a conversation: store the prompt, read the history
+  // (cold cache), store the answer.
+  const gets = [];
+  __setControllerDepsForTest({
+    graph: { invoke: answer },
+    addMessage: async () => {},
+    getMemory: async () => null,
+    setMemory: async () => {},
+    invalidateMemory: async () => {},
+    checkAgentLimit: async () => {},
+    axios: {
+      post: async (url, _body, config) => {
+        record("post", url, config);
+        return { data: {} };
+      },
+      get: async (url, config) => {
+        record("get", url, config);
+        gets.push(url);
+        return { data: { messages: [] } };
+      },
+    },
+  });
+  await runAgent(fakeReq(), fakeRes());
+
+  // A Build request saves the session.
+  await runAgent(fakeReq({ agent: "coding", conversationId: undefined }), fakeRes());
+
+  assert.equal(gets.length, 1);
+  assert.equal(configs.length, 4, "all four keyed calls ran");
+  for (const { kind, url, config } of configs) {
+    assert.equal(config.maxRedirects, 0, `${kind} ${url} follows redirects`);
+    assert.equal(config.proxy, false, `${kind} ${url} uses an environment proxy`);
+    assert.equal(config.headers["x-nexus-service-key"], SERVICE_KEY);
+  }
+});

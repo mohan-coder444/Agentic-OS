@@ -119,3 +119,33 @@ test("service_key_header_sent", async () => {
   assert.equal(requests[0].headers["x-nexus-service-key"], SERVICE_KEY);
   assert.equal(requests[0].url, "/vectors/cortex_docs/count?userId=owner%201");
 });
+
+test("vector_requests_refuse_redirects", async (t) => {
+  // A listener that answers with a redirect must not get the service key and
+  // the user's text resent to the Location it names.
+  const redirected = [];
+  const target = createServer((req, res) => {
+    redirected.push(req.headers);
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ added: 1, documents: [], count: 0 }));
+  });
+  await new Promise((resolve) => target.listen(0, "127.0.0.1", resolve));
+  let asked = 0;
+  const redirector = createServer((req, res) => {
+    asked += 1;
+    req.resume();
+    res.writeHead(307, { location: `http://127.0.0.1:${target.address().port}${req.url}` });
+    res.end();
+  });
+  await new Promise((resolve) => redirector.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    await new Promise((resolve) => redirector.close(resolve));
+    await new Promise((resolve) => target.close(resolve));
+  });
+  process.env.VECTOR_SERVICE_URL = `http://127.0.0.1:${redirector.address().port}`;
+
+  await assert.rejects(() => addDocuments([{ content: "private text", metadata: {} }], "owner-1"));
+
+  assert.equal(asked, 1);
+  assert.equal(redirected.length, 0, "the redirect target must receive nothing");
+});

@@ -90,6 +90,8 @@ function vectorServiceUrl() {
 async function vectorRequest(path, options = {}) {
   const response = await fetch(`${vectorServiceUrl()}${path}`, {
     ...options,
+    // Following a redirect would resend the service key and the user's text.
+    redirect: "error",
     headers: {
       "Content-Type": "application/json",
       "x-nexus-service-key": process.env.NEXUS_SERVICE_KEY || "",

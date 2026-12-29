@@ -12,6 +12,7 @@
 
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { lookup } from "node:dns/promises";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import https from "node:https";
 import { tmpdir } from "node:os";
@@ -55,12 +56,12 @@ function material(tag) {
 }
 
 /**
- * A local HTTPS server with the given material. `host` defaults to IPv4
- * loopback; `"::"` binds the IPv6 wildcard (which includes `::1`) so the one
- * case that dials the name `localhost` resolves to an address that is actually
- * bound, without depending on Node's family auto-selection.
+ * A local HTTPS server with the given material on a loopback address, IPv4 by
+ * default. The one case that dials the name `localhost` binds whatever that
+ * name resolves to first here and asks for the name in its URL, without
+ * depending on Node's family auto-selection.
  */
-async function serve(material, handler, { host = "127.0.0.1" } = {}) {
+async function serve(material, handler, { host = "127.0.0.1", name = host } = {}) {
   const requests = [];
   const server = https.createServer({ cert: material.cert, key: material.key }, (req, res) => {
     requests.push({ method: req.method, url: req.url, headers: req.headers });
@@ -75,8 +76,7 @@ async function serve(material, handler, { host = "127.0.0.1" } = {}) {
   return {
     port,
     requests,
-    // The address to dial: the name only where it is pinned by the bind.
-    url: `https://${host === "::" ? "localhost" : host}:${port}`,
+    url: `https://${name}:${port}`,
     async close() {
       await new Promise((resolve) => server.close(resolve));
     },
@@ -143,15 +143,16 @@ async function settle() {
 test("sends_key_and_uses_error_redirect", async (t) => {
   const trusted = material("trusted");
   t.after(() => trusted.remove());
-  // The one case that dials the name `localhost`; the IPv6 wildcard makes it
-  // independent of how this machine orders `localhost`'s addresses.
+  // The one case that dials the name `localhost`.
+  const { address } = await lookup("localhost");
+  assert.ok(["127.0.0.1", "::1"].includes(address), `localhost is not loopback: ${address}`);
   const server = await serve(
     trusted,
     (req, res) => {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ name: "qwen2.5-coder:3b" }));
     },
-    { host: "::" }
+    { host: address, name: "localhost" }
   );
   t.after(() => server.close());
 

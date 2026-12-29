@@ -81,9 +81,12 @@ export function shouldSaveUserMessage({ retry, conversationId }) {
 }
 
 const CHAT_TIMEOUT_MS = 10_000;
+// Every call to chat carries the service key and user data. A redirect or an
+// environment proxy would hand both to a listener the app does not own.
+const KEYED_REQUEST = { maxRedirects: 0, proxy: false };
 
 async function readChatHistory(url, headers) {
-  const response = await deps.axios.get(url, { headers, timeout: CHAT_TIMEOUT_MS });
+  const response = await deps.axios.get(url, { ...KEYED_REQUEST, headers, timeout: CHAT_TIMEOUT_MS });
   const messages = response.data?.messages;
   if (!Array.isArray(messages)) throw new Error("Chat returned invalid history");
   return messages.slice(-MAX_HISTORY_MESSAGES).map(({ role, content }) => ({ role, content }));
@@ -125,6 +128,7 @@ export const runAgent = async (req, res) => {
         // history without posting the prompt again or consulting the cache.
         if (saveUserMessage) {
           await deps.axios.post(url, { content: prompt }, {
+            ...KEYED_REQUEST,
             headers: { ...headers, "x-from-agent": "true" },
             timeout: CHAT_TIMEOUT_MS,
           });
@@ -180,7 +184,7 @@ export const runAgent = async (req, res) => {
             modelUsed: result.artifacts[0].modelUsed || model || "auto",
             title: prompt.slice(0, 60),
           },
-          { headers: { "x-user-id": user.userId, "x-nexus-service-key": process.env.NEXUS_SERVICE_KEY } }
+          { ...KEYED_REQUEST, headers: { "x-user-id": user.userId, "x-nexus-service-key": process.env.NEXUS_SERVICE_KEY } }
         );
         savedBuildId = saveRes.data.build?._id;
         console.log(`[agent] saved build session ${savedBuildId}`);
@@ -195,6 +199,7 @@ export const runAgent = async (req, res) => {
           `${process.env.CHAT_SERVICE_URL}/conversations/${conversationId}/messages`,
           { content: result.aiResponse, artifacts: result.artifacts || [] },
           {
+            ...KEYED_REQUEST,
             headers: { "x-user-id": user.userId, "x-from-agent": "true", "x-role": "assistant", "x-nexus-service-key": process.env.NEXUS_SERVICE_KEY },
             timeout: CHAT_TIMEOUT_MS,
             signal: AbortSignal.timeout(CHAT_TIMEOUT_MS),

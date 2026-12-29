@@ -960,6 +960,7 @@ async fn session_happy_path_sends_only_the_session_cookie() {
         Some("test-session-value".to_string()),
         &gateway.endpoint(),
         Duration::from_secs(4),
+        &|| true,
     )
     .await;
     assert_eq!(owner.as_deref(), Some("u1"));
@@ -974,6 +975,32 @@ async fn session_happy_path_sends_only_the_session_cookie() {
         "{request}"
     );
     gateway.stop().await;
+}
+
+// Another program may hold 8005 while the app's gateway is not bound: it must
+// get neither a connection nor the cookie.
+#[tokio::test]
+async fn session_is_never_sent_to_a_port_the_app_does_not_hold() {
+    let leases = Leases::default();
+    let lease = make_owner(&leases);
+    // Refused from the start, then lost between the connect and the send.
+    for (owned_checks, connections) in [(0, 0), (1, 1)] {
+        let gateway = Gateway::start(200, r#"{"user":{"_id":"u1"}}"#, Duration::ZERO).await;
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let owner = resolve_owner_at(
+            &lease,
+            Some("test-session-value".to_string()),
+            &gateway.endpoint(),
+            Duration::from_secs(4),
+            &|| asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < owned_checks,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(owner, None, "{owned_checks}");
+        assert_eq!(gateway.hits(), connections, "{owned_checks}");
+        assert_eq!(gateway.first_request(), "", "nothing was sent");
+        gateway.stop().await;
+    }
 }
 
 #[tokio::test]
@@ -994,6 +1021,7 @@ async fn session_rejects_everything_but_a_clean_200() {
             Some("test-session-value".to_string()),
             &gateway.endpoint(),
             Duration::from_secs(4),
+            &|| true,
         )
         .await;
         assert_eq!(owner, None, "{status} {body}");
@@ -1019,6 +1047,7 @@ async fn session_times_out_and_never_requests_with_a_stale_lease_or_bad_cookie()
         Some("test-session-value".to_string()),
         &slow.endpoint(),
         Duration::from_millis(150),
+        &|| true,
     )
     .await;
     assert_eq!(owner, None);
@@ -1031,7 +1060,14 @@ async fn session_times_out_and_never_requests_with_a_stale_lease_or_bad_cookie()
     // No cookie: no request at all.
     let gateway = Gateway::start(200, r#"{"user":{"_id":"u1"}}"#, Duration::ZERO).await;
     assert_eq!(
-        resolve_owner_at(&lease, None, &gateway.endpoint(), Duration::from_secs(4)).await,
+        resolve_owner_at(
+            &lease,
+            None,
+            &gateway.endpoint(),
+            Duration::from_secs(4),
+            &|| true
+        )
+        .await,
         None
     );
     assert_eq!(
@@ -1039,7 +1075,8 @@ async fn session_times_out_and_never_requests_with_a_stale_lease_or_bad_cookie()
             &lease,
             Some(String::new()),
             &gateway.endpoint(),
-            Duration::from_secs(4)
+            Duration::from_secs(4),
+            &|| true
         )
         .await,
         None
@@ -1050,7 +1087,8 @@ async fn session_times_out_and_never_requests_with_a_stale_lease_or_bad_cookie()
             &lease,
             Some("x\r\nInjected: 1".to_string()),
             &gateway.endpoint(),
-            Duration::from_secs(4)
+            Duration::from_secs(4),
+            &|| true
         )
         .await,
         None
@@ -1072,7 +1110,8 @@ async fn session_times_out_and_never_requests_with_a_stale_lease_or_bad_cookie()
             &stale,
             Some("test-session-value".to_string()),
             &gateway.endpoint(),
-            Duration::from_secs(4)
+            Duration::from_secs(4),
+            &|| true
         )
         .await,
         None

@@ -11,7 +11,8 @@
 // only while the caller's document lease is still current — checked both
 // before the request and after the response, so a logout, account switch or
 // reload during verification cannot promote the old answer. Redirects are
-// never followed: a 302 is not a 200.
+// never followed: a 302 is not a 200. The cookie goes only to a port the app
+// holds, asked before connecting and again before it is sent.
 //
 // Task 6 (attendance) is the first caller. Nothing here is reachable from
 // the renderer.
@@ -44,10 +45,15 @@ pub fn owner_from_response(status: u16, body: &[u8]) -> Option<String> {
 
 /// Resolves the signed-in owner for `lease` from the gateway `sessionId`
 /// cookie value. `None` when the lease is stale, the cookie is absent or
-/// unusable, the gateway does not answer a clean 200 in time, or the lease
-/// went stale while the request was in flight.
-pub async fn resolve_owner(lease: &WindowLease, cookie: Option<String>) -> Option<String> {
-    resolve_owner_at(lease, cookie, SESSION_ENDPOINT, SESSION_TIMEOUT).await
+/// unusable, the app does not hold the gateway port (`owned`), the gateway
+/// does not answer a clean 200 in time, or the lease went stale while the
+/// request was in flight.
+pub async fn resolve_owner(
+    lease: &WindowLease,
+    cookie: Option<String>,
+    owned: &(dyn Fn() -> bool + Send + Sync),
+) -> Option<String> {
+    resolve_owner_at(lease, cookie, SESSION_ENDPOINT, SESSION_TIMEOUT, owned).await
 }
 
 /// `resolve_owner` against an explicit endpoint and deadline — the same
@@ -58,12 +64,13 @@ pub async fn resolve_owner_at(
     cookie: Option<String>,
     endpoint: &str,
     timeout: Duration,
+    owned: &(dyn Fn() -> bool + Send + Sync),
 ) -> Option<String> {
     if !lease.current() {
         return None;
     }
     let cookie = cookie.filter(|value| usable_cookie(value))?;
-    let (status, body) = tokio::time::timeout(timeout, exchange(endpoint, &cookie))
+    let (status, body) = tokio::time::timeout(timeout, exchange(endpoint, &cookie, owned))
         .await
         .ok()??;
     let owner = owner_from_response(status, &body)?;
@@ -126,9 +133,19 @@ fn target(endpoint: &str) -> Option<Target> {
 /// No redirect is followed and no TLS is involved: the gateway is HTTP on
 /// this machine only. Chunked bodies are decoded; anything malformed is
 /// simply no answer.
-async fn exchange(endpoint: &str, cookie: &str) -> Option<(u16, Vec<u8>)> {
+async fn exchange(
+    endpoint: &str,
+    cookie: &str,
+    owned: &(dyn Fn() -> bool + Send + Sync),
+) -> Option<(u16, Vec<u8>)> {
     let target = target(endpoint)?;
+    if !owned() {
+        return None;
+    }
     let mut stream = tokio::net::TcpStream::connect(target.addr).await.ok()?;
+    if !owned() {
+        return None;
+    }
     let request = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nCookie: {SESSION_COOKIE}={cookie}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
         target.path, target.host_header

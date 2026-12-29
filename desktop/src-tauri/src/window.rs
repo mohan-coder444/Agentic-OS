@@ -347,20 +347,22 @@ impl IsCurrent for LeaseCurrent {
 struct WindowSession {
     window: tauri::WebviewWindow,
     lease: WindowLease,
+    gateway: Arc<Mutex<Option<Server>>>,
 }
 
 impl SessionResolver for WindowSession {
     fn resolve_owner(&self) -> BoxFut<'_, Option<String>> {
         let window = self.window.clone();
         let lease = self.lease.clone();
+        let gateway = self.gateway.clone();
         Box::pin(async move {
             #[cfg(windows)]
             {
-                resolve_window_owner(&window, &lease).await
+                resolve_window_owner(&window, &lease, &gateway).await
             }
             #[cfg(not(windows))]
             {
-                let _ = (&window, &lease);
+                let _ = (&window, &lease, &gateway);
                 None
             }
         })
@@ -377,6 +379,7 @@ fn attendance_build(
         Arc::new(WindowSession {
             window: window.clone(),
             lease: held.clone(),
+            gateway: shell.gateway_server.clone(),
         }),
         Arc::new(PinnedWorker::new()),
         Arc::new(RealVerifier),
@@ -807,9 +810,17 @@ fn save_as(window: &tauri::Window, suggested: &std::path::Path) -> Option<PathBu
 async fn resolve_window_owner(
     window: &tauri::WebviewWindow,
     lease: &WindowLease,
+    gateway: &Mutex<Option<Server>>,
 ) -> Option<String> {
     let cookie = session_cookie(window).await;
-    nexus_desktop::session::resolve_owner(lease, cookie).await
+    // 8005 is this app's only while its own gateway server is bound there.
+    nexus_desktop::session::resolve_owner(lease, cookie, &|| {
+        gateway
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    })
+    .await
 }
 
 // Asks WebView2's cookie manager for the cookies of the gateway session

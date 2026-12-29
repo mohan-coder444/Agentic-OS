@@ -166,13 +166,56 @@ async fn root_serves_the_app_with_popup_friendly_coop() {
     assert_eq!(response["content-type"], *"text/html; charset=utf-8");
     assert_eq!(response["cache-control"], *"no-store");
     assert_eq!(response["x-content-type-options"], *"nosniff");
-    assert_eq!(
-        response.header("content-security-policy"),
-        None,
-        "the app document has no CSP"
-    );
     assert_eq!(response.header("referrer-policy"), None);
     assert_eq!(response.text(), INDEX);
+    s.stop().await;
+}
+
+// The session cookie is host-only for "localhost" and ignores ports, so the
+// app document may name no loopback port but the gateway's and Tauri's IPC
+// host, and no scheme that would reach any of them (`http:`, `ws:`, `*`).
+#[tokio::test]
+async fn the_app_document_only_reaches_the_gateway_on_loopback() {
+    let s = start(fixture(), Callback::none()).await;
+    for target in ["/", "/index.html", "/some/route"] {
+        let response = s.get(target).await;
+        let policy: HashMap<&str, Vec<&str>> = response["content-security-policy"]
+            .split(';')
+            .map(|directive| {
+                let mut words = directive.split_whitespace();
+                (words.next().expect("a directive name"), words.collect())
+            })
+            .collect();
+        // Whatever a directive does not name falls back to default-src.
+        assert!(policy.contains_key("default-src"), "{target}");
+        for (name, sources) in &policy {
+            for source in sources {
+                let remote_or_local = matches!(
+                    *source,
+                    "'self'" | "'none'" | "'unsafe-inline'" | "'unsafe-eval'"
+                );
+                let no_cleartext = matches!(*source, "https:" | "wss:" | "data:" | "blob:");
+                let named = *name == "connect-src"
+                    && matches!(
+                        *source,
+                        "http://localhost:8005" | "ipc:" | "http://ipc.localhost"
+                    );
+                assert!(
+                    remote_or_local || no_cleartext || named,
+                    "{target}: {name} must not allow {source}"
+                );
+            }
+        }
+        // The app's own calls: the gateway and Tauri's IPC.
+        for source in ["'self'", "http://localhost:8005", "http://ipc.localhost"] {
+            assert!(
+                policy["connect-src"].contains(&source),
+                "{target}: {source}"
+            );
+        }
+        // form-action does not fall back to default-src.
+        assert!(policy.contains_key("form-action"), "{target}");
+    }
     s.stop().await;
 }
 

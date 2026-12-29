@@ -1558,6 +1558,7 @@ async fn a_chunked_body_with_an_overflowing_chunk_size_is_no_answer_not_a_panic(
             Some("test-cookie".to_string()),
             &endpoint,
             Duration::from_secs(4),
+            &|| true,
         ),
     )
     .await

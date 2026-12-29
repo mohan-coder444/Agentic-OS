@@ -30,6 +30,16 @@ pub const SIGN_IN_CSP: &str = "default-src 'none'; script-src 'self' https://api
 connect-src 'self' https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com; \
 frame-src https:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
+/// The policy on the app document. Model output and fetched content render
+/// there (Markdown, and `srcdoc` previews, which inherit it), and the session
+/// cookie is for `localhost` on every port. So nothing may be fetched over
+/// plain http or ws except the gateway and Tauri's IPC. The rest stays open:
+/// previews need inline, eval and https sources, and `https:` on localhost is
+/// another site to an http page, so the cookie stays behind.
+pub const APP_CSP: &str = "default-src 'self' https: data: blob: 'unsafe-inline' 'unsafe-eval'; \
+connect-src 'self' http://localhost:8005 https: wss: data: blob: ipc: http://ipc.localhost; \
+form-action 'self' https:";
+
 const MISSING_DIST: &str = "frontend/dist not found — run the frontend build first";
 
 /// The bundled frontend: request paths ("/assets/app-AbCd1234.js") to bytes.
@@ -604,11 +614,14 @@ async fn handle(state: &State, request: Request) -> Response {
                 HeaderValue::from_static("same-origin-allow-popups"),
             );
         }
-        if is_sign_in {
+        if is_document {
+            let policy = if is_sign_in { SIGN_IN_CSP } else { APP_CSP };
             headers.insert(
                 header::CONTENT_SECURITY_POLICY,
-                HeaderValue::from_static(SIGN_IN_CSP),
+                HeaderValue::from_static(policy),
             );
+        }
+        if is_sign_in {
             headers.insert(
                 header::REFERRER_POLICY,
                 HeaderValue::from_static("no-referrer"),
@@ -628,6 +641,10 @@ async fn handle(state: &State, request: Request) -> Response {
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(APP_CSP),
     );
     headers.insert(
         "cross-origin-opener-policy",

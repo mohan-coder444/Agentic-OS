@@ -58,7 +58,8 @@ async function open(body) {
   return { context, page, seen };
 }
 
-const settle = (page) => page.waitForTimeout(400);
+// Long enough for a download to arrive; one from a rewritten page is slow.
+const settle = (page) => page.waitForTimeout(1500);
 
 const GESTURES = {
   click: (link) => link.click(),
@@ -164,5 +165,60 @@ test("an Alt+click in a sandboxed preview sends no cookie", async () => {
   await frame.locator("#plain").click();
   await settle(page);
   assert.deepEqual(hits, [{ url: "/plain", cookie: "" }]);
+  await context.close();
+});
+
+// The preview sandbox, with the given page in it.
+const framed = (html) =>
+  `<iframe sandbox="allow-scripts allow-forms" style="width:500px;height:200px" srcdoc='${html.replaceAll("&", "&amp;").replaceAll("'", "&#39;")}'></iframe>`;
+
+async function menuCancelled(page, locator) {
+  const frame = page.frames()[1];
+  await frame.evaluate(() => {
+    window.menuCancelled = undefined;
+    window.addEventListener("contextmenu", (event) => (window.menuCancelled = event.defaultPrevented));
+  });
+  await locator.click({ button: "right" });
+  return frame.evaluate(() => window.menuCancelled);
+}
+
+test("a preview that rewrites itself keeps the guard", async () => {
+  const link = `<a id=l href="${away}/rewritten">report</a>`;
+  const rewrites = {
+    open: "document.open(); document.write(a); document.write(b); document.close()",
+    write: "document.write(a); document.write(b); document.close()",
+    writeln: "document.writeln(a); document.writeln(b); document.close()",
+  };
+  for (const [name, rewrite] of Object.entries(rewrites)) {
+    const { context, page, seen } = await open(
+      framed(`<body><script>setTimeout(() => {
+        const a = ${JSON.stringify(link)}, b = "<p id=second>second</p>";
+        ${rewrite};
+      }, 50)</script>`),
+    );
+    const frame = page.frameLocator("iframe");
+    // Both writes are still there, so the page behaves as it did.
+    await frame.locator("#second").waitFor();
+    await frame.locator("#l").click({ modifiers: ["Alt"] });
+    await settle(page);
+    assert.deepEqual(hits, [], name);
+    assert.equal(seen.downloads, 0, name);
+    assert.equal(await menuCancelled(page, frame.locator("#l")), true, name);
+    await context.close();
+  }
+});
+
+test("a preview has no context menu at all", async () => {
+  // Neither link can be read from the click: one is in a closed shadow root,
+  // the other gets its address from an SVG animation.
+  const { context, page } = await open(
+    framed(`<div id=shadow></div>
+      <svg width="80" height="40"><a id=animated href="/in"><set attributeName="href" to="${away}/set"/><text x="2" y="20">node</text></a></svg>
+      <p id=text>text</p>
+      <script>shadow.attachShadow({mode:"closed"}).innerHTML = '<a href="${away}/shadow">shadow</a>'</script>`),
+  );
+  for (const id of ["shadow", "animated", "text"]) {
+    assert.equal(await menuCancelled(page, page.frameLocator("iframe").locator(`#${id}`)), true, id);
+  }
   await context.close();
 });

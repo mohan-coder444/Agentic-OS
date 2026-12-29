@@ -48,17 +48,29 @@
     event.preventDefault();
     window.open(url, "_blank", "noopener,noreferrer");
   };
+  // A preview can hide where a link goes, so it gets no context menu at all.
+  const guardMenu = (event) => {
+    if (window.top !== window || linkOut(event) !== null) event.preventDefault();
+  };
   // Registered at document creation, in the capture phase, so no page script
-  // runs before it.
-  window.addEventListener("click", guardClick, true);
-  window.addEventListener("auxclick", guardClick, true);
-  window.addEventListener(
-    "contextmenu",
-    (event) => {
-      if (linkOut(event) !== null) event.preventDefault();
-    },
-    true
-  );
+  // runs before it. Adding a listener twice does nothing.
+  const arm = () => {
+    window.addEventListener("click", guardClick, true);
+    window.addEventListener("auxclick", guardClick, true);
+    window.addEventListener("contextmenu", guardMenu, true);
+  };
+  arm();
+  // In a preview, a page that rewrites itself erases every listener.
+  if (window.top !== window) {
+    for (const name of ["open", "write", "writeln"]) {
+      const native = Document.prototype[name];
+      Document.prototype[name] = function (...args) {
+        const result = native.apply(this, args);
+        arm();
+        return result;
+      };
+    }
+  }
 
   if (window.top !== window || window.location.href !== APP_DOCUMENT) return;
   const internals = window.__TAURI_INTERNALS__;

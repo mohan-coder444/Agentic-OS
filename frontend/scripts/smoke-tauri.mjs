@@ -411,17 +411,9 @@ async function main() {
       if (key.toLowerCase() === "nexus_sidecar_dir") delete childEnv[key];
     }
   }
-  // The real docker, resolved from this script's own PATH (the child's
-  // PATH puts the fake first). The fake passes only `run` invocations —
-  // the attendance verifier's isolated runner — through to it, so an
-  // attendance edit would execute for real. Every call is still logged.
-  const realDocker = spawnSync("where.exe", ["docker.exe"], { encoding: "utf8" }).stdout
-    ?.split(/\r?\n/)
-    .find(Boolean);
   Object.assign(childEnv, {
     NEXUS_USER_DATA: profile,
     PATH: `${bin};${process.env.PATH}`,
-    ...(realDocker ? { NEXUS_REAL_DOCKER: realDocker } : {}),
     NEXUS_FAKE_DOCKER: "ok",
     NEXUS_FAKE_DOCKER_LOG: fakeLog,
     ProgramFiles: pfDir,

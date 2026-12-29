@@ -9,6 +9,7 @@
 // a reported check failure is `failed`. Source text, records, container
 // stdout and stderr are never logged.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -227,7 +228,8 @@ pub fn assess(exit_code: Option<i32>, stdout: &str, cancelled: bool, timed_out: 
     parse_report(stdout)
 }
 
-/// The fixed `docker run` arguments, exactly as RC3's `dockerArgs`.
+/// The fixed `docker run` arguments: RC3's `dockerArgs`, plus `--pull=never`
+/// so a missing image blocks the run instead of being fetched.
 pub fn docker_args(staging: &Path, name: &str) -> Vec<String> {
     let mount = format!(
         "type=bind,source={},target=/source,readonly",
@@ -236,6 +238,7 @@ pub fn docker_args(staging: &Path, name: &str) -> Vec<String> {
     let args: &[&str] = &[
         "run",
         "--rm",
+        "--pull=never",
         "--init",
         "--name",
         name,
@@ -377,8 +380,39 @@ fn container_name() -> Option<String> {
     ))
 }
 
+/// The first `docker.exe` on an absolute PATH entry, else in Docker Desktop's
+/// two install folders. Relative and empty entries are ignored everywhere, so
+/// nothing is ever found through the working folder.
+pub fn docker_program(
+    path: Option<&OsStr>,
+    program_files: Option<&OsStr>,
+    local_app_data: Option<&OsStr>,
+) -> Option<PathBuf> {
+    let desktop = [
+        program_files.map(|base| Path::new(base).join(r"Docker\Docker\resources\bin")),
+        local_app_data.map(|base| Path::new(base).join(r"Programs\DockerDesktop\resources\bin")),
+    ];
+    path.into_iter()
+        .flat_map(std::env::split_paths)
+        .chain(desktop.into_iter().flatten())
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("docker.exe"))
+        .find(|binary| binary.is_file())
+}
+
 fn command(program: &Path) -> Command {
     let mut command = Command::new(program);
+    // Docker's helpers sit beside it and may not be on this process's PATH.
+    if program.is_absolute()
+        && let Some(dir) = program.parent()
+    {
+        let inherited = std::env::var_os("PATH");
+        let dirs = std::iter::once(dir.to_path_buf())
+            .chain(inherited.iter().flat_map(std::env::split_paths));
+        if let Ok(path) = std::env::join_paths(dirs) {
+            command.env("PATH", path);
+        }
+    }
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -457,8 +491,16 @@ async fn terminate(child: &mut Child, program: &Path, name: &str) {
 /// source must be one of the three exact reviewed sources.
 pub async fn verify(revision: &Revision, records: &[Record], cancel: CancellationToken) -> Verdict {
     let parent = std::env::temp_dir();
+    // Resolved once, so `run` and `kill` use the same program. With none found
+    // the empty path cannot spawn, and the run blocks without any search.
+    let program = docker_program(
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("ProgramFiles").as_deref(),
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+    )
+    .unwrap_or_default();
     verify_with(
-        Path::new("docker"),
+        &program,
         DEFAULT_TIMEOUT,
         &parent,
         revision.source,

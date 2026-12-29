@@ -1,6 +1,7 @@
-// A stand-in for `docker` used by tests/services.rs. It records its working
-// folder and arguments, then behaves as NEXUS_FAKE_DOCKER asks. It never runs
-// anything else.
+// A stand-in for `docker` used by tests/verifier.rs and, as a sentinel that
+// must stay unused, by the Tauri smoke. It records its working folder and
+// arguments, then behaves as NEXUS_FAKE_DOCKER asks. It never runs anything
+// else.
 
 use std::io::Write;
 use std::time::Duration;
@@ -38,18 +39,19 @@ fn main() {
         append(&format!("env\tNEXUS_COOKBOOK_CA_SHA256={fingerprint}"));
     }
 
-    // The Tauri smoke points this shim at the real docker for `run` calls
-    // only (the attendance verifier's isolated runner), so a live edit can
-    // execute for real while compose up/stop stay faked. Unset elsewhere:
-    // the service tests never set it and keep the behaviour below.
-    if args.first().map(String::as_str) == Some("run")
-        && let Ok(real) = std::env::var("NEXUS_REAL_DOCKER")
-        && !real.is_empty()
-    {
-        match std::process::Command::new(&real).args(&args).status() {
-            Ok(status) => std::process::exit(status.code().unwrap_or(1)),
-            Err(_) => std::process::exit(1),
-        }
+    // Which executable ran, and the folder leading its PATH, for the verifier
+    // tests: `exe <verb> <own path> <first PATH entry>`.
+    if std::env::var_os("NEXUS_FAKE_DOCKER_RECORD_EXE").is_some() {
+        let exe = std::env::current_exe().expect("own path");
+        let first = std::env::var_os("PATH")
+            .and_then(|path| std::env::split_paths(&path).next())
+            .unwrap_or_default();
+        append(&format!(
+            "exe\t{}\t{}\t{}",
+            args.first().map(String::as_str).unwrap_or_default(),
+            exe.display(),
+            first.display()
+        ));
     }
 
     // `docker ps` (the port-holder checks): the publish port's variable
@@ -116,6 +118,13 @@ fn main() {
             std::process::exit(1);
         }
         Ok("fail-silent") => std::process::exit(1),
+        // `run --pull=never` without the local image: docker's own exit code.
+        Ok("missing-image") => {
+            eprintln!(
+                "docker: Error response from daemon: No such image: nexus-attendance-runner:desktop-v1."
+            );
+            std::process::exit(125);
+        }
         Ok("hang") => {
             std::thread::sleep(Duration::from_secs(2));
             append("done");

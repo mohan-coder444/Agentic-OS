@@ -2,15 +2,21 @@
 // contract, and staging cleanup. Real Docker runs only in the #[ignore]d
 // test at the bottom (cargo test --test verifier -- --include-ignored).
 
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use nexus_desktop::attendance::store::Record;
+use nexus_desktop::attendance::edit::{Build, IsCurrent, RealStore, RealVerifier, SessionResolver};
+use nexus_desktop::attendance::store::{Record, Store};
 use nexus_desktop::attendance::template::{Revision, Status as TemplateStatus, render};
 use nexus_desktop::attendance::verify::{
-    IMAGE, REQUIRED_CHECKS, VerdictStatus, assess, docker_args, parse_report, seed_file, verify,
-    verify_with,
+    IMAGE, REQUIRED_CHECKS, VerdictStatus, assess, docker_args, docker_program, parse_report,
+    seed_file, verify, verify_with,
 };
+use nexus_desktop::attendance::worker::{BoxFut, Propose, WorkerError};
+use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 fn complete_fragments() -> Vec<String> {
@@ -76,10 +82,10 @@ fn assert_no_staging(parent: &Path) {
     let _ = std::fs::remove_dir_all(parent);
 }
 
-// The fake sleeping docker, an example of this package. A full `cargo test`
-// builds it up front; `cargo test --test verifier` alone does not, so build
-// it on demand in that case.
-fn fake_sleep() -> PathBuf {
+// The fake dockers, examples of this package. A full `cargo test` builds them
+// up front; `cargo test --test verifier` alone does not, so build one on
+// demand in that case.
+fn example(name: &str) -> PathBuf {
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
@@ -91,17 +97,17 @@ fn fake_sleep() -> PathBuf {
     let fake = target
         .join(profile)
         .join("examples")
-        .join(format!("fake_sleep{}", std::env::consts::EXE_SUFFIX));
+        .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
     if !fake.is_file() {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         let status = std::process::Command::new(env!("CARGO"))
-            .args(["build", "--example", "fake_sleep"])
+            .args(["build", "--example", name])
             .arg("--manifest-path")
             .arg(&manifest)
             .env("CARGO_BUILD_JOBS", "2")
             .env("CARGO_INCREMENTAL", "0")
             .status()
-            .expect("cargo build --example fake_sleep");
+            .expect("cargo build --example");
         assert!(
             status.success() && fake.is_file(),
             "missing {} after on-demand build",
@@ -322,6 +328,7 @@ fn docker_args_match_the_rc3_contract_exactly() {
     let expected: Vec<String> = [
         "run",
         "--rm",
+        "--pull=never",
         "--init",
         "--name",
         "nexus-attendance-test",
@@ -474,7 +481,7 @@ async fn a_missing_docker_binary_blocks_and_removes_staging() {
 #[tokio::test]
 async fn cancellation_kills_the_run_and_removes_staging() {
     let parent = staging_parent("cancel-cleanup");
-    let program = fake_sleep();
+    let program = example("fake_sleep");
     let token = CancellationToken::new();
     let task_token = token.clone();
     let task_parent = parent.clone();
@@ -506,7 +513,7 @@ async fn timeout_blocks_and_removes_staging() {
     let verdict = tokio::time::timeout(
         Duration::from_secs(10),
         verify_with(
-            &fake_sleep(),
+            &example("fake_sleep"),
             Duration::from_millis(300),
             &parent,
             render(None).source,
@@ -519,6 +526,302 @@ async fn timeout_blocks_and_removes_staging() {
     assert_eq!(verdict.status, VerdictStatus::Blocked);
     assert_eq!(verdict.reason.as_deref(), Some("verification timed out"));
     assert_no_staging(&parent);
+}
+
+const PROGRAM_FILES_BIN: &str = r"Docker\Docker\resources\bin";
+const LOCAL_APP_DATA_BIN: &str = r"Programs\DockerDesktop\resources\bin";
+
+/// An empty `docker.exe` in `dir`, for lookups that never run it.
+fn plant(dir: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let binary = dir.join("docker.exe");
+    std::fs::write(&binary, b"").unwrap();
+    binary
+}
+
+/// The fake docker, installed as `docker.exe` in `dir`.
+fn install_fake_docker(dir: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let binary = dir.join("docker.exe");
+    std::fs::copy(example("fake_docker"), &binary).unwrap();
+    binary
+}
+
+#[test]
+fn path_docker_wins_and_is_absolute() {
+    let root = staging_parent("path-wins");
+    let first = plant(&root.join("first on path"));
+    let second = plant(&root.join("second"));
+    let program_files = root.join("Program Files");
+    plant(&program_files.join(PROGRAM_FILES_BIN));
+    let path = std::env::join_paths([
+        root.join("empty"),
+        first.parent().unwrap().to_path_buf(),
+        second.parent().unwrap().to_path_buf(),
+    ])
+    .unwrap();
+
+    let found = docker_program(Some(&path), Some(program_files.as_os_str()), None).unwrap();
+    assert!(found.is_absolute());
+    assert_eq!(found, first);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn finds_docker_desktop_outside_path() {
+    let root = staging_parent("desktop-folders");
+    let program_files = root.join("Program Files");
+    let local = root.join("Local App Data");
+    let machine = plant(&program_files.join(PROGRAM_FILES_BIN));
+    let per_user = plant(&local.join(LOCAL_APP_DATA_BIN));
+    let path = std::env::join_paths([root.join("empty")]).unwrap();
+    let find = |path: Option<&OsStr>| {
+        docker_program(
+            path,
+            Some(program_files.as_os_str()),
+            Some(local.as_os_str()),
+        )
+    };
+
+    assert_eq!(find(Some(&path)), Some(machine.clone()));
+    assert_eq!(find(None), Some(machine.clone()));
+    std::fs::remove_file(&machine).unwrap();
+    assert_eq!(find(Some(&path)), Some(per_user.clone()));
+    // A directory with that name is not a program.
+    std::fs::create_dir(&machine).unwrap();
+    assert_eq!(find(Some(&path)), Some(per_user.clone()));
+    std::fs::remove_file(&per_user).unwrap();
+    assert_eq!(find(Some(&path)), None);
+    assert_eq!(docker_program(None, None, None), None);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+// `verify()` finds docker through its own process environment, so the tests
+// below run their body in a second copy of this test binary with a private one.
+const CHILD_ROOT: &str = "NEXUS_VERIFIER_CHILD";
+const CHILD_LOG: &str = "NEXUS_FAKE_DOCKER_LOG";
+
+fn child_root() -> Option<PathBuf> {
+    std::env::var_os(CHILD_ROOT).map(PathBuf::from)
+}
+
+/// Run `test` again with PATH, the install folders, the temp folder and the
+/// working folder all inside `root`. Returns the fake docker's log.
+fn rerun_isolated(test: &str, root: &Path, path: &OsStr, envs: &[(&str, &str)]) -> String {
+    let cwd = root.join("cwd");
+    let tmp = root.join("tmp");
+    let log = root.join("docker-calls.log");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&tmp).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .current_dir(&cwd)
+        .env(CHILD_ROOT, root)
+        .env("PATH", path)
+        .env("ProgramFiles", root.join("Program Files"))
+        // With it set, Windows restores the real ProgramFiles in the child.
+        .env_remove("ProgramW6432")
+        .env("LOCALAPPDATA", root.join("Local App Data"))
+        .env("TEMP", &tmp)
+        .env("TMP", &tmp)
+        .env(CHILD_LOG, &log)
+        .envs(envs.iter().copied())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_no_staging(&tmp);
+    std::fs::read_to_string(log).unwrap_or_default()
+}
+
+/// What this child would resolve. Refuses to go on if that is not a fixture.
+fn isolated_lookup(root: &Path) -> Option<PathBuf> {
+    let found = docker_program(
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("ProgramFiles").as_deref(),
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+    );
+    assert!(
+        found.as_deref().is_none_or(|path| path.starts_with(root)),
+        "docker outside the fixture: {found:?}"
+    );
+    found
+}
+
+#[tokio::test]
+async fn absent_docker_blocks_with_docker_could_not_start() {
+    if let Some(root) = child_root() {
+        assert_eq!(isolated_lookup(&root), None);
+        let verdict = verify(&render(None), &saved_records(), CancellationToken::new()).await;
+        assert_eq!(verdict.status, VerdictStatus::Blocked);
+        assert_eq!(verdict.reason.as_deref(), Some("docker could not start"));
+        assert!(verdict.duration.is_some());
+        return;
+    }
+    // Every docker.exe here is reachable only from the working folder.
+    let root = staging_parent("absent-docker");
+    let cwd = root.join("cwd");
+    for dir in ["", "relative", PROGRAM_FILES_BIN, LOCAL_APP_DATA_BIN] {
+        install_fake_docker(&cwd.join(dir));
+    }
+    install_fake_docker(&cwd.join("relative base").join(PROGRAM_FILES_BIN));
+    let log = rerun_isolated(
+        "absent_docker_blocks_with_docker_could_not_start",
+        &root,
+        OsStr::new(".;relative;;"),
+        &[("ProgramFiles", "relative base"), ("LOCALAPPDATA", "")],
+    );
+    assert_eq!(log, "", "a docker under the working folder ran");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn run_and_kill_use_the_same_executable() {
+    if let Some(root) = child_root() {
+        let resolved = isolated_lookup(&root).expect("fake docker");
+        let token = CancellationToken::new();
+        let task_token = token.clone();
+        let task =
+            tokio::spawn(async move { verify(&render(None), &saved_records(), task_token).await });
+        let log = PathBuf::from(std::env::var_os(CHILD_LOG).unwrap());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .contains("exe\trun\t")
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("docker run never started");
+        // A docker appearing earlier on PATH mid-run must not get the kill.
+        std::fs::copy(&resolved, root.join("early").join("docker.exe")).unwrap();
+        token.cancel();
+        let verdict = tokio::time::timeout(Duration::from_secs(20), task)
+            .await
+            .expect("verification ignored cancellation")
+            .unwrap();
+        assert_eq!(verdict.reason.as_deref(), Some("verification cancelled"));
+        return;
+    }
+    let root = staging_parent("run-and-kill");
+    let installed = install_fake_docker(&root.join("Program Files").join(PROGRAM_FILES_BIN));
+    let early = root.join("early");
+    std::fs::create_dir_all(&early).unwrap();
+    let log = rerun_isolated(
+        "run_and_kill_use_the_same_executable",
+        &root,
+        early.as_os_str(),
+        &[
+            ("NEXUS_FAKE_DOCKER", "hang"),
+            ("NEXUS_FAKE_DOCKER_RECORD_EXE", "1"),
+        ],
+    );
+    // `exe <verb> <own path> <first PATH entry>`
+    let calls: Vec<Vec<&str>> = log
+        .lines()
+        .filter_map(|line| line.strip_prefix("exe\t"))
+        .map(|line| line.split('\t').collect())
+        .collect();
+    let verbs: Vec<&str> = calls.iter().map(|call| call[0]).collect();
+    assert_eq!(verbs, ["run", "kill"], "{log}");
+    let canonical = |path: &Path| std::fs::canonicalize(path).unwrap();
+    for call in &calls {
+        assert_eq!(
+            canonical(Path::new(call[1])),
+            canonical(&installed),
+            "{log}"
+        );
+        // Docker's helpers sit beside it, so its folder leads the child PATH.
+        assert_eq!(
+            canonical(Path::new(call[2])),
+            canonical(installed.parent().unwrap()),
+            "{log}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// One signed-in, current document whose worker always proposes "absent".
+struct Editor;
+
+impl SessionResolver for Editor {
+    fn resolve_owner(&self) -> BoxFut<'_, Option<String>> {
+        Box::pin(async { Some("room-north".to_string()) })
+    }
+}
+
+impl IsCurrent for Editor {
+    fn is_current(&self) -> BoxFut<'_, bool> {
+        Box::pin(async { true })
+    }
+}
+
+impl Propose for Editor {
+    fn propose(
+        &self,
+        _brief: String,
+        _feedback: Option<Vec<String>>,
+    ) -> BoxFut<'_, Result<Value, WorkerError>> {
+        Box::pin(async { Ok(json!({ "operation": "add-status-filter", "status": "absent" })) })
+    }
+}
+
+#[tokio::test]
+async fn missing_image_blocks() {
+    if let Some(root) = child_root() {
+        isolated_lookup(&root).expect("fake docker");
+        let verdict = verify(&render(None), &saved_records(), CancellationToken::new()).await;
+        assert_eq!(verdict.status, VerdictStatus::Blocked);
+        assert_eq!(verdict.reason.as_deref(), Some("container exited 125"));
+
+        let store = Store::new(root.join("store"));
+        let accepted = store.open("room-north").await.unwrap();
+        let editor = Arc::new(Editor);
+        let build = Build::new(
+            Arc::new(RealStore(store.clone())),
+            editor.clone(),
+            editor.clone(),
+            Arc::new(RealVerifier),
+            editor,
+            Arc::new(Mutex::new(HashSet::new())),
+        );
+        let request = json!({
+            "snapshotId": accepted.snapshot_id,
+            "brief": "Add an Absent view",
+        });
+        assert_eq!(
+            build.edit(Some(&request)).await,
+            json!({ "ok": false, "code": "verification-unavailable", "checks": [] })
+        );
+        assert_eq!(store.open("room-north").await.unwrap(), accepted);
+        return;
+    }
+    let root = staging_parent("missing-image");
+    let bin = root.join("on path");
+    install_fake_docker(&bin);
+    let path: OsString = std::env::join_paths([bin]).unwrap();
+    let log = rerun_isolated(
+        "missing_image_blocks",
+        &root,
+        &path,
+        &[("NEXUS_FAKE_DOCKER", "missing-image")],
+    );
+    let calls: Vec<&str> = log
+        .lines()
+        .filter_map(|line| line.split_once('\t').map(|(_, args)| args))
+        .collect();
+    // One run for the direct verification and one for the edit; a missing
+    // image is never pulled, built or retried.
+    assert_eq!(calls.len(), 2, "{log}");
+    for call in calls {
+        assert!(call.starts_with("run|--rm|--pull=never|"), "{call}");
+    }
+    let _ = std::fs::remove_dir_all(root);
 }
 
 // Opt-in Docker integration proof against the already-built isolated runner

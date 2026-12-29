@@ -1,0 +1,7 @@
+{
+  "name": "nexus-stage7-installer",
+  "private": true,
+  "devDependencies": {
+    "@tauri-apps/cli": "2.11.4"
+  }
+}

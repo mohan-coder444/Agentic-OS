@@ -1,0 +1,17 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Nexus AI Desktop",
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "Nexus AI",
+    "useLocalToolsDir": true,
+    "windows": {
+      "webviewInstallMode": { "type": "embedBootstrapper" },
+      "nsis": {
+        "installMode": "currentUser",
+        "template": "../../rust/stage7/nsis/installer.nsi"
+      }
+    }
+  }
+}

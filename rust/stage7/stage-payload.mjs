@@ -71,7 +71,7 @@ function isInside(root, path) {
   return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
 }
 
-function assertNoLinkedAncestors(path) {
+export function assertNoLinkedAncestors(path) {
   let current = parse(path).root;
   let existing = current;
   for (const segment of path.slice(current.length).split(sep).slice(0, -1)) {

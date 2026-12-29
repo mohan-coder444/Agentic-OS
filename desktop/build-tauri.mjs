@@ -5,14 +5,17 @@
 //   node desktop/build-tauri.mjs                   both, then cargo build --release
 //
 // The frontend needs the public Firebase web configuration. It is read from
-// $NEXUS_TEST_ROOT/frontend/.env, and only its VITE_FIREBASE_* lines reach the
-// Vite child. Nothing is written to disk and no value is ever printed.
+// $NEXUS_TEST_ROOT/frontend/.env, and only the six public VITE_FIREBASE_*
+// values reach the Vite child. Every other VITE_* variable is dropped, and the
+// build refuses frontend/.env* files that Vite would read on its own. Nothing
+// is written to disk and no value is ever printed.
 //
 // The guard is the same checkFrontendConfig RC3's packaging uses, plus the
 // app's own entry page. desktop/src-tauri/build.rs calls --check-dist on every
 // release build, so a direct `cargo build --release` is guarded too.
 
 import { spawn } from "node:child_process";
+import { readdirSync, readFileSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,6 +26,18 @@ const FRONTEND_DIR = resolve(here, "..", "frontend");
 const TAURI_DIR = resolve(here, "src-tauri");
 const DEFAULT_ROOT = "D:/MY PROJECTS/CLG projects/Multi Agentic platform/1.cortexAI";
 const FIREBASE_LINE = /^\s*(?:export\s+)?(VITE_FIREBASE_[A-Z0-9_]+)\s*=\s*(.*?)\s*$/;
+// What frontend/src/firebaseConfig.js reads. All of it is public web config.
+export const PUBLIC_FIREBASE_VALUES = [
+  "VITE_FIREBASE_API_KEY",
+  "VITE_FIREBASE_AUTH_DOMAIN",
+  "VITE_FIREBASE_PROJECT_ID",
+  "VITE_FIREBASE_STORAGE_BUCKET",
+  "VITE_FIREBASE_MESSAGING_SENDER_ID",
+  "VITE_FIREBASE_APP_ID",
+];
+// The tracked env files. Vite reads .env.desktop, never .env.example.
+const TRACKED_ENV_FILES = [".env.desktop", ".env.example"];
+const DESKTOP_ENV_LINE = /^\s*(?:(?:export\s+)?VITE_SERVER_URL\s*=[^$]*|#.*)?$/;
 
 export function parseFirebaseEnv(text) {
   const values = {};
@@ -38,8 +53,21 @@ export function parseFirebaseEnv(text) {
   return values;
 }
 
-async function readFirebaseEnv() {
-  const root = process.env.NEXUS_TEST_ROOT || DEFAULT_ROOT;
+export function assertFrontendEnvFiles(frontendDir) {
+  for (const name of readdirSync(frontendDir)) {
+    if (/^\.env/i.test(name) && !TRACKED_ENV_FILES.includes(name)) {
+      throw new Error(`Refusing to build with ${resolve(frontendDir, name)}: Vite would read it.`);
+    }
+    // A "$" would let Vite expand an inherited variable into the bundle.
+    if (name === ".env.desktop"
+      && !readFileSync(resolve(frontendDir, name), "utf8").split(/\r?\n/).every((line) => DESKTOP_ENV_LINE.test(line))) {
+      throw new Error(`${resolve(frontendDir, name)} may only set a literal VITE_SERVER_URL.`);
+    }
+  }
+}
+
+async function readFirebaseEnv(environment) {
+  const root = environment.NEXUS_TEST_ROOT || DEFAULT_ROOT;
   const file = resolve(root, "frontend", ".env");
   let text;
   try {
@@ -87,19 +115,28 @@ async function guard(distDir) {
   if (!result.ok) throw new Error(result.message);
 }
 
-async function buildFrontend() {
-  const firebase = await readFirebaseEnv();
-  // Inherited VITE_FIREBASE_* values are dropped so only the configured root
-  // decides what is baked in.
+export async function buildFrontend({
+  env: environment = process.env,
+  frontendDir = FRONTEND_DIR,
+  run: runner = run,
+  guardDist = guard,
+  log = console.log,
+} = {}) {
+  assertFrontendEnvFiles(frontendDir);
+  const firebase = await readFirebaseEnv(environment);
+  // Inherited VITE_* values are dropped so only the configured root and the
+  // tracked env file decide what is baked in.
   const env = Object.fromEntries(
-    Object.entries(process.env).filter(([key]) => !key.toUpperCase().startsWith("VITE_FIREBASE_"))
+    Object.entries(environment).filter(([key]) => !key.toUpperCase().startsWith("VITE_"))
   );
-  Object.assign(env, firebase);
-  const vite = resolve(FRONTEND_DIR, "node_modules", "vite", "bin", "vite.js");
-  console.log("Building the frontend for the desktop target.");
-  await run(process.execPath, [vite, "build", "--mode", "desktop"], FRONTEND_DIR, env);
-  await guard(FRONTEND_DIST);
-  console.log("frontend/dist passed the build guard.");
+  for (const name of PUBLIC_FIREBASE_VALUES) {
+    if (firebase[name]) env[name] = firebase[name];
+  }
+  const vite = resolve(frontendDir, "node_modules", "vite", "bin", "vite.js");
+  log("Building the frontend for the desktop target.");
+  await runner(process.execPath, [vite, "build", "--mode", "desktop"], frontendDir, env);
+  await guardDist(FRONTEND_DIST);
+  log("frontend/dist passed the build guard.");
 }
 
 async function main(args) {

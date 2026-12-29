@@ -1,0 +1,489 @@
+// Builds the per-user Windows installer and publishes it only if the extracted
+// payload matches the inventory and carries no secret.
+//
+//   node rust/stage7/build-installer.mjs [--version X.Y.Z] [--out <dir>]
+//
+// NEXUS_TEST_ROOT names the folder whose frontend/.env holds the public
+// Firebase web configuration. Nothing built here is ever run.
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import {
+  appendFileSync,
+  constants,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  statfsSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { PUBLIC_FIREBASE_VALUES, parseFirebaseEnv } from "../../desktop/build-tauri.mjs";
+import { REQUIRED_FIREBASE_VALUES } from "../../desktop/build-guard.js";
+import { STAGE_OUTPUT_ROOT, assertNoLinkedAncestors, assertStageOutput, stagePayload } from "./stage-payload.mjs";
+import { checkImages, listFiles, scanSecrets, sha256, verifyPayload } from "./verify-payload.mjs";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(here, "..", "..");
+const TAURI_DIR = join(REPO_ROOT, "desktop", "src-tauri");
+const TRIPLE = "x86_64-pc-windows-msvc";
+const SHARED_TARGET = "C:\\nexus-target\\stage3";
+export const STAGE7_TARGET = "C:\\nexus-target\\stage3\\stage7";
+const RELEASE_DIR = join(STAGE7_TARGET, TRIPLE, "release");
+const MIN_FREE = 8 * 1024 ** 3;
+const PRODUCT = "Nexus AI Desktop";
+const MAIN_BINARY = "nexus-ai-desktop.exe";
+const MANIFEST = "install-manifest.txt";
+const SETUP = "Nexus-AI-Setup.exe";
+const ARTIFACTS = [SETUP, "payload-inventory.json", "SHA256SUMS", "build-record.json"];
+const CLI_VERSION = "2.11.4";
+const SEVEN_ZIP = "C:\\Program Files\\7-Zip\\7z.exe";
+const BOOTSTRAPPER = "$TEMP/MicrosoftEdgeWebview2Setup.exe";
+
+// What 7-Zip shows of the installer itself, beside the payload.
+const INSTALLER_ENTRIES = [
+  /^\$PLUGINSDIR\/(?:System|nsDialogs|NSISdl|StartMenu|LangDLL|nsis_tauri_utils)\.dll$/,
+  /^\$PLUGINSDIR\/modern-(?:wizard|header)\.bmp$/,
+  /^\$TEMP\/MicrosoftEdgeWebview2Setup\.exe$/,
+  /^uninstall\.exe(?:\.nsis)?$/,
+];
+
+const ordinal = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+const pathKey = (path) => resolve(path.replace(/^\\\\\?\\/, "")).toLowerCase();
+
+// Child processes get only what a build tool needs, so nothing else in the
+// shell (tokens, VITE_* values, cargo overrides) can reach the artifacts.
+const TOOL_ENVIRONMENT = new Set(
+  [
+    "SystemRoot", "WINDIR", "ComSpec", "PATHEXT", "OS", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+    "SystemDrive", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "CommonProgramFiles",
+    "CommonProgramFiles(x86)", "CommonProgramW6432", "ALLUSERSPROFILE", "PUBLIC", "TEMP", "TMP", "USERPROFILE",
+    "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN",
+  ].map((name) => name.toLowerCase())
+);
+
+export function toolEnv(env) {
+  const child = {};
+  let path = "";
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === "path") path = value;
+    else if (TOOL_ENVIRONMENT.has(key.toLowerCase())) child[key] = value;
+  }
+  // desktop/src-tauri/build.rs runs `node`.
+  child.PATH = `${dirname(process.execPath)};${path}`;
+  return child;
+}
+
+// An explicit --target puts host artifacts in <target>/release, so the target
+// directory must not be the shared one that holds the Stage 5 executable.
+export function cargoEnv(env) {
+  return {
+    ...toolEnv(env),
+    CARGO_TARGET_DIR: STAGE7_TARGET,
+    CARGO_BUILD_BUILD_DIR: STAGE7_TARGET,
+    CARGO_BUILD_JOBS: "2",
+    CARGO_INCREMENTAL: "0",
+    CARGO_PROFILE_RELEASE_DEBUG: "0",
+    RUSTFLAGS: "-C target-feature=+crt-static",
+  };
+}
+
+// `tauri bundle` reads cargo metadata and looks for the binary in the same place.
+export const bundleEnv = (env) => cargoEnv(env);
+
+export function checkBuildGuards(env, freeBytes, outDir, { repoRoot = REPO_ROOT } = {}) {
+  const shared = [SHARED_TARGET, STAGE7_TARGET].map(pathKey);
+  if (env.CARGO_TARGET_DIR && !shared.includes(pathKey(env.CARGO_TARGET_DIR))) {
+    throw new Error(`Refusing inherited CARGO_TARGET_DIR: ${env.CARGO_TARGET_DIR}`);
+  }
+  for (const name of ["CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_BUILD_DIR", "CARGO_BUILD_TARGET", "CARGO_ENCODED_RUSTFLAGS"]) {
+    if (env[name]) throw new Error(`Refusing inherited ${name}`);
+  }
+  if (!(freeBytes >= MIN_FREE)) throw new Error("Less than 8 GiB is free on C:");
+
+  const out = resolve(outDir);
+  if (pathKey(out) === pathKey(STAGE_OUTPUT_ROOT)) {
+    assertNoLinkedAncestors(join(out, SETUP));
+  } else {
+    assertStageOutput(out);
+    for (let parent = dirname(out); pathKey(parent) !== pathKey(STAGE_OUTPUT_ROOT); parent = dirname(parent)) {
+      if (["inventory.json", "sidecar", "build-record.json"].some((name) => existsSync(join(parent, name)))) {
+        throw new Error(`Output directory is inside an earlier stage: ${parent}`);
+      }
+    }
+  }
+  for (const name of ARTIFACTS) {
+    if (existsSync(join(out, name))) throw new Error(`Output already holds ${name}; refusing to overwrite`);
+  }
+  assertNoLinkedAncestors(join(STAGE7_TARGET, "release"));
+
+  const localTarget = join(repoRoot, "desktop", "src-tauri", "target");
+  if (existsSync(localTarget)) throw new Error(`A local target directory exists: ${localTarget}`);
+
+  // build-tauri.mjs falls back to another checkout when this is unset.
+  const root = env.NEXUS_TEST_ROOT;
+  if (!root || !isAbsolute(root)) throw new Error("NEXUS_TEST_ROOT must be set to an absolute directory");
+  const values = readPublicFirebase(root).values;
+  const missing = REQUIRED_FIREBASE_VALUES.filter(({ env: name }) => !values[name]);
+  if (missing.length > 0) {
+    throw new Error("NEXUS_TEST_ROOT has no frontend/.env with the public Firebase web configuration");
+  }
+}
+
+function readPublicFirebase(root) {
+  let text = "";
+  try {
+    text = readFileSync(join(root, "frontend", ".env"), "utf8");
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  const parsed = parseFirebaseEnv(text);
+  const values = Object.fromEntries(
+    PUBLIC_FIREBASE_VALUES.filter((name) => parsed[name]).map((name) => [name, parsed[name]])
+  );
+  return { values, synthetic: /SYNTHETIC FIXTURE/.test(text) };
+}
+
+export function installManifest(sidecarFiles) {
+  const lines = [...sidecarFiles, MAIN_BINARY, MANIFEST].map((path) => {
+    if (/[^\x20-\x7e]/.test(path)) throw new Error(`Manifest paths must be ASCII: ${path}`);
+    if (path.split(/[\\/]/).some((part) => part === "" || part === "." || part === ".." || part.includes(":"))) {
+      throw new Error(`Manifest paths must be plain relative paths: ${path}`);
+    }
+    return path.replaceAll("/", "\\");
+  });
+  return `${lines.sort(ordinal).join("\r\n")}\r\n`;
+}
+
+// The generated script must put exactly the inventory into $INSTDIR, each file
+// from the place it was reviewed in.
+export function checkScript(script, { mainBinary, sources }) {
+  const seen = new Set();
+  let main = false;
+  for (const line of script.split(/\r?\n/).map((raw) => raw.trim())) {
+    const define = /^!define MAINBINARYSRCPATH "(.*)"$/.exec(line);
+    if (define) {
+      if (pathKey(define[1]) !== pathKey(mainBinary)) throw new Error(`Unexpected main binary: ${define[1]}`);
+      main = true;
+    }
+    if (!/^File(?:\s|$)/i.test(line)) continue;
+    if (line === 'File "${MAINBINARYSRCPATH}"') continue;
+    if (/^File "\/oname=\$TEMP\\MicrosoftEdgeWeb[Vv]iew2\w*\.exe" "\$\{WEBVIEW2\w+PATH\}"$/.test(line)) continue;
+    const match = /^File \/a "\/oname=([^"]+)" "([^"]+)"$/.exec(line);
+    if (!match) throw new Error(`Unexpected File instruction: ${line}`);
+    const destination = match[1].replaceAll("$$", "$").replace(/\\+/g, "/");
+    const source = match[2].replaceAll("$$", "$");
+    if (!sources.has(destination)) throw new Error(`Script installs a file that is not in the inventory: ${destination}`);
+    if (seen.has(destination)) throw new Error(`Script installs a file twice: ${destination}`);
+    if (pathKey(source) !== pathKey(sources.get(destination))) {
+      throw new Error(`Unexpected source for ${destination}: ${source}`);
+    }
+    if (source.length >= 260) throw new Error(`Source path is too long for NSIS: ${source}`);
+    seen.add(destination);
+  }
+  if (!main) throw new Error("Script does not name the main binary");
+  for (const destination of sources.keys()) {
+    if (!seen.has(destination)) throw new Error(`Script does not install ${destination}`);
+  }
+}
+
+function freeBytes() {
+  const { bavail, bsize } = statfsSync("C:\\");
+  return bavail * bsize;
+}
+
+function step(message) {
+  const free = freeBytes();
+  console.log(`== ${message} (C: ${(free / 1024 ** 3).toFixed(2)} GiB free)`);
+  if (free < MIN_FREE) throw new Error("Less than 8 GiB is free on C:");
+}
+
+// Runs a child and keeps its output in a log that is scanned with the rest.
+function run(command, args, { cwd = REPO_ROOT, env, log, quiet = false }) {
+  return new Promise((done, fail) => {
+    const child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    const chunks = [];
+    child.stdout.on("data", (chunk) => {
+      chunks.push(chunk);
+      if (log) appendFileSync(log, chunk);
+      if (!quiet) process.stdout.write(chunk);
+    });
+    child.stderr.on("data", (chunk) => {
+      if (log) appendFileSync(log, chunk);
+      process.stderr.write(chunk);
+    });
+    child.on("error", fail);
+    child.on("close", (code) => {
+      if (code === 0) done(Buffer.concat(chunks).toString("utf8"));
+      else fail(new Error(`${command} exited with code ${code}`));
+    });
+  });
+}
+
+function cargoArtifacts(output) {
+  let executable;
+  let outDir;
+  for (const line of output.split("\n")) {
+    if (!line.startsWith("{")) continue;
+    const message = JSON.parse(line);
+    if (message.reason === "compiler-artifact" && message.target.name === "nexus-ai-desktop"
+      && message.target.kind.includes("bin")) executable = message.executable;
+    if (message.reason === "build-script-executed" && message.package_id.includes("nexus-ai-desktop")) {
+      outDir = message.out_dir;
+    }
+  }
+  if (!executable || !outDir) throw new Error("cargo did not report the desktop executable and its out_dir");
+  if (pathKey(executable) !== pathKey(join(RELEASE_DIR, MAIN_BINARY))) {
+    throw new Error(`The executable is not in the isolated target: ${executable}`);
+  }
+  return { executable, icon: join(outDir, "icon.ico") };
+}
+
+// `tauri bundle` writes the bundle type into the executable while packaging and
+// restores it afterwards, so the installed file differs from the built one.
+function bundledExecutable(path) {
+  const content = readFileSync(path);
+  const marker = "__TAURI_BUNDLE_TYPE_VAR_UNK";
+  const at = content.indexOf(marker);
+  if (at < 0 || content.indexOf(marker, at + 1) >= 0) {
+    throw new Error("The executable does not hold exactly one bundle type marker");
+  }
+  content.write("__TAURI_BUNDLE_TYPE_VAR_NSS", at, "latin1");
+  return content;
+}
+
+function readScript(path) {
+  const content = readFileSync(path);
+  if (content[0] === 0xff && content[1] === 0xfe) return content.toString("utf16le", 2);
+  return content.toString("utf8").replace(/^\uFEFF/, "");
+}
+
+async function signature(file, env, log) {
+  const powershell = join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const output = await run(
+    powershell,
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      "$s = Get-AuthenticodeSignature -LiteralPath $env:NEXUS_SIGNED_FILE; " +
+        "[Console]::Out.Write(\"$($s.Status)|$($s.SignerCertificate.Subject)\")",
+    ],
+    { env: { ...env, NEXUS_SIGNED_FILE: file }, log }
+  );
+  const [status, subject = ""] = output.trim().split("|");
+  if (status !== "Valid" || !/(?:^|, )O=Microsoft Corporation(?:,|$)/.test(subject)) {
+    throw new Error(`The WebView2 bootstrapper is not validly signed by Microsoft: ${status} ${subject}`);
+  }
+  return { status, subject };
+}
+
+const fileRecord = (path) => {
+  const content = readFileSync(path);
+  return { size: content.length, sha256: sha256(content) };
+};
+
+function parseArguments(args) {
+  const base = JSON.parse(readFileSync(join(TAURI_DIR, "tauri.conf.json"), "utf8"));
+  const options = { version: base.version, out: STAGE_OUTPUT_ROOT };
+  for (let index = 0; index < args.length; index += 2) {
+    const name = { "--version": "version", "--out": "out" }[args[index]];
+    if (!name || !args[index + 1]) {
+      throw new Error("Usage: node rust/stage7/build-installer.mjs [--version X.Y.Z] [--out <dir>]");
+    }
+    options[name] = args[index + 1];
+  }
+  if (!/^(?:0|[1-9]\d{0,4})(?:\.(?:0|[1-9]\d{0,4})){2}$/.test(options.version)) {
+    throw new Error("--version must be X.Y.Z");
+  }
+  return options;
+}
+
+async function build(args) {
+  const { version, out } = parseArguments(args);
+  checkBuildGuards(process.env, freeBytes(), out);
+  const root = process.env.NEXUS_TEST_ROOT;
+  const firebase = readPublicFirebase(root);
+  const cliDir = join(here, "node_modules", "@tauri-apps", "cli");
+  const cli = JSON.parse(readFileSync(join(cliDir, "package.json"), "utf8"));
+  if (cli.version !== CLI_VERSION) throw new Error(`Run npm ci in rust/stage7: the CLI must be ${CLI_VERSION}`);
+
+  // Values no artifact may contain. A hit means the shell leaked into a build.
+  const canaries = [
+    "VITE_NEXUS_CANARY", "VITE_FIREBASE_PRIVATE_CANARY", "NEXUS_CANARY_SECRET", "NEXUS_CANARY_API_KEY",
+  ].map((name) => (process.env[name] = `canary-${randomBytes(16).toString("hex")}`));
+
+  mkdirSync(STAGE_OUTPUT_ROOT, { recursive: true });
+  const work = mkdtempSync(join(STAGE_OUTPUT_ROOT, "w-"));
+  const logs = join(work, "logs");
+  mkdirSync(logs);
+  const log = (name) => join(logs, `${name}.log`);
+  const env = toolEnv(process.env);
+  console.log(`Work directory: ${work}`);
+
+  const commit = (await run("git", ["rev-parse", "HEAD"], { env: process.env, quiet: true })).trim();
+  const dirty = (await run("git", ["status", "--porcelain"], { env: process.env, quiet: true })).trim() !== "";
+
+  step("Frontend");
+  await run(process.execPath, [join(REPO_ROOT, "desktop", "build-tauri.mjs"), "--frontend-only"], {
+    env: { ...env, NEXUS_TEST_ROOT: root },
+    log: log("frontend"),
+  });
+
+  step("cargo build --release");
+  const messages = await run(
+    "cargo",
+    ["build", "--release", "--locked", "--target", TRIPLE, "--message-format=json-render-diagnostics"],
+    { cwd: TAURI_DIR, env: cargoEnv(process.env), log: log("cargo"), quiet: true }
+  );
+  const { executable, icon } = cargoArtifacts(messages);
+
+  step("Stage the sidecar");
+  const stage = await stagePayload({ out: join(work, "stage") });
+
+  const manifestPath = join(work, MANIFEST);
+  writeFileSync(manifestPath, installManifest(stage.inventory.files.map((file) => file.path)), { flag: "wx" });
+  const main = bundledExecutable(executable);
+  const inventory = {
+    node: stage.inventory.node,
+    dependencies: stage.inventory.dependencies,
+    nativeModules: stage.inventory.nativeModules,
+    files: [
+      ...stage.inventory.files,
+      { path: MAIN_BINARY, size: main.length, sha256: sha256(main) },
+      { path: MANIFEST, ...fileRecord(manifestPath) },
+    ].sort((a, b) => ordinal(a.path, b.path)),
+  };
+
+  step("tauri bundle");
+  const config = join(work, "tauri.bundle.json");
+  const resources = {
+    [`${join(stage.root, "sidecar").replaceAll("\\", "/")}/`]: "sidecar/",
+    [manifestPath.replaceAll("\\", "/")]: MANIFEST,
+  };
+  writeFileSync(
+    config,
+    JSON.stringify({ version, bundle: { resources, icon: [icon], windows: { nsis: { installerIcon: icon } } } }, null, 2),
+    { flag: "wx" }
+  );
+  const started = Date.now();
+  await run(
+    process.execPath,
+    [
+      join(cliDir, "tauri.js"), "bundle", "--bundles", "nsis", "--target", TRIPLE,
+      "--config", join(here, "tauri.stage7.conf.json"), "--config", config, "--ci",
+    ],
+    { cwd: TAURI_DIR, env: bundleEnv(process.env), log: log("bundle") }
+  );
+  const bundleDir = join(RELEASE_DIR, "bundle", "nsis");
+  const setup = join(bundleDir, `${PRODUCT}_${version}_x64-setup.exe`);
+  if (statSync(setup).mtimeMs < started - 2000) throw new Error(`The bundler did not write ${setup}`);
+  const scriptDir = join(RELEASE_DIR, "nsis", "x64");
+
+  step("Compare the installer script and the extracted payload");
+  const sources = new Map(stage.inventory.files.map((file) => [file.path, join(stage.root, file.path)]));
+  sources.set(MANIFEST, manifestPath);
+  checkScript(readScript(join(scriptDir, "installer.nsi")), { mainBinary: executable, sources });
+
+  const extracted = mkdtempSync(join(tmpdir(), "s7x-"));
+  await run(SEVEN_ZIP, ["x", "-y", "-bd", `-o${extracted}`, setup], { env, log: log("extract") });
+  const internal = (file) => INSTALLER_ENTRIES.some((pattern) => pattern.test(file));
+  const drift = verifyPayload(extracted, inventory);
+  drift.unexpected = drift.unexpected.filter((file) => !internal(file));
+  if (drift.missing.length + drift.unexpected.length + drift.changed.length > 0) {
+    throw new Error(`The extracted payload differs from the inventory: ${JSON.stringify(drift).slice(0, 4000)}`);
+  }
+  const installerEntries = listFiles(extracted)
+    .filter(internal)
+    .map((path) => ({ path, ...fileRecord(join(extracted, path)) }));
+
+  step("PE headers and imports");
+  const { images, problems } = checkImages(extracted, [MAIN_BINARY, "sidecar/node/node.exe", ...inventory.nativeModules]);
+  const imageProblems = problems.filter((problem) => !internal(problem.file));
+  if (imageProblems.length > 0) throw new Error(`PE check failed: ${JSON.stringify(imageProblems)}`);
+
+  step("Bootstrapper signature");
+  if (!installerEntries.some((entry) => entry.path === BOOTSTRAPPER)) {
+    throw new Error("The installer does not embed the WebView2 bootstrapper");
+  }
+  const bootstrapper = {
+    ...fileRecord(join(extracted, BOOTSTRAPPER)),
+    ...(await signature(join(extracted, BOOTSTRAPPER), env, log("signature"))),
+  };
+
+  step("Tool versions");
+  const nsis = join(STAGE7_TARGET, ".tauri", "NSIS");
+  const version7z = /^7-Zip \S+/m.exec(await run(SEVEN_ZIP, ["i"], { env, quiet: true }))?.[0];
+  const tools = {
+    node: process.version,
+    tauriCli: cli.version,
+    rustc: (await run("rustc", ["-V"], { env, quiet: true })).trim(),
+    cargo: (await run("cargo", ["-V"], { env, quiet: true })).trim(),
+    sevenZip: { version: version7z, ...fileRecord(SEVEN_ZIP) },
+    makensis: {
+      version: (await run(join(nsis, "makensis.exe"), ["/VERSION"], { env, quiet: true })).trim(),
+      ...fileRecord(join(nsis, "makensis.exe")),
+    },
+    plugins: installerEntries.filter((entry) => entry.path.startsWith("$PLUGINSDIR/")),
+  };
+
+  step("Secret scan");
+  const scanned = [work, join(REPO_ROOT, "frontend", "dist"), extracted, scriptDir, bundleDir];
+  const allowed = Object.values(firebase.values);
+  const findings = scanned.flatMap((dir) =>
+    scanSecrets(dir, canaries, { allowed }).map((finding) => ({ dir, ...finding }))
+  );
+  if (findings.length > 0) throw new Error(`Secret scan failed: ${JSON.stringify(findings, null, 1)}`);
+
+  step("Publish");
+  mkdirSync(out, { recursive: true });
+  copyFileSync(setup, join(out, SETUP), constants.COPYFILE_EXCL);
+  const artifact = fileRecord(join(out, SETUP));
+  const total = (files) => files.reduce((sum, file) => sum + file.size, 0);
+  const record = {
+    label: firebase.synthetic
+      ? "LOCAL TEST BUILD: synthetic Firebase configuration, sign-in does not work"
+      : "Unsigned private build",
+    signIn: firebase.synthetic ? "synthetic" : "configured",
+    commit,
+    dirty,
+    version,
+    target: TRIPLE,
+    builtAt: new Date().toISOString(),
+    artifact: { name: SETUP, ...artifact },
+    payload: { files: inventory.files.length, bytes: total(inventory.files) },
+    installerEntries,
+    images,
+    bootstrapper,
+    tools,
+  };
+  const publish = (name, content) => writeFileSync(join(out, name), content, { flag: "wx" });
+  publish("payload-inventory.json", `${JSON.stringify(inventory, null, 2)}\n`);
+  publish("build-record.json", `${JSON.stringify(record, null, 2)}\n`);
+  publish(
+    "SHA256SUMS",
+    [SETUP, "payload-inventory.json", "build-record.json"]
+      .map((name) => `${fileRecord(join(out, name)).sha256}  ${name}\n`)
+      .join("")
+  );
+  // The extraction is this run's own scratch copy of the payload.
+  rmSync(extracted, { recursive: true, force: true });
+
+  step("Done");
+  console.log(`${record.label}`);
+  console.log(`${join(out, SETUP)} size=${artifact.size} sha256=${artifact.sha256}`);
+  console.log(`payload files=${record.payload.files} bytes=${record.payload.bytes}`);
+  console.log(`build tree: ${relative(REPO_ROOT, here)} commit=${commit}${dirty ? " (dirty)" : ""}`);
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  build(process.argv.slice(2)).catch((error) => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+}

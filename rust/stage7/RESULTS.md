@@ -107,12 +107,32 @@ What affects the next change:
 - The public web configuration is also in the release exe and the 1.0.1 bundled setup under `C:\nexus-target\stage3\stage7`, until the next build, and in `kit-c36ef09-b2465c44\release`.
 - `testkit/CHECKLIST.md` calls a repair the remedy for a short file. That does not cover a damaged `install-manifest.txt`. The checklist is unchanged so that it matches the built kits.
 
-Found during Stage 7, older than it and unchanged (static trace, nothing run):
+## Fixed after the final build (2026-12-29)
 
-- `desktop/src-tauri/src/session.rs` can send the session cookie to port 8005 without checking that this app holds it. No practical path to this was found (low severity).
-- The app document has no content security policy. A Markdown image in model output can send the session cookie to a program listening on a localhost port.
+The owner approved fixes for two older gaps. **The setups and kits listed above were built at `c36ef09` and do not contain them.** A new build does.
 
-A fix for either needs the owner's approval.
+**Content security policy on the app document** (`APP_CSP` in `desktop/src-tauri/src/server.rs`). The app's own server sends it; Tauri's CSP setting would not reach this page. It blocks every plain `http:` and `ws:` request except the gateway (`http://localhost:8005`, connections only), Tauri's IPC and the app's own origin. That covers images, styles, frames, fetches, sockets, forms and redirects, in chat Markdown and in the HTML and artifact previews. `https:`, inline script and `eval` stay allowed.
+
+What looks different: an image or other resource on a plain `http:` address no longer loads, and a preview can no longer call a local server such as `http://localhost:3000` or open an `http:` page inside its frame.
+
+**Session cookie and port 8005** (`desktop/src-tauri/src/session.rs`). The cookie is sent only while the app's own gateway server is bound there, checked before connecting and again before sending.
+
+Checked at this change: `cargo fmt --check` and clippy `-D warnings` clean; `cargo test --locked` 895 passed, 0 failed, 3 ignored, 3 excluded by the wrapper, 32 groups; frontend `test:gate` 20/20.
+
+The policy was also checked offline in headless Chrome, with the frontend built from synthetic configuration, a faked gateway and a second loopback listener:
+
+| Run | Result |
+|---|---|
+| Hostile content, no policy | The second listener got the session cookie three times: a Markdown image, an `https:` image redirected to `http:`, and a form in the app document |
+| Hostile content, with the policy | No plain `http:` or `ws:` request reached it. `https://localhost` requests did, without the cookie |
+| Ordinary chat, previews, code editor, Cookbook tab, sign-in screen | No policy violations |
+
+Not checked: nothing ran in WebView2 or the installed app, against the real gateway, or with real Google sign-in. Sign-in itself happens in the system browser on a separate page whose policy did not change.
+
+Still open:
+
+- `https:` addresses are open, so injected content can still send text it can see to a remote server in an image or request address.
+- The app lets a `*.firebaseapp.com` or `accounts.google.com` link open its own window (`desktop/src-tauri/src/window.rs`), and this policy does not cover that window. Desktop sign-in does not use it.
 
 ## How to use it
 

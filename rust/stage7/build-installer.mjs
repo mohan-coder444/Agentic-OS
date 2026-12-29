@@ -2,6 +2,10 @@
 // payload matches the inventory and carries no secret.
 //
 //   node rust/stage7/build-installer.mjs [--version X.Y.Z] [--out <dir>]
+//     [--extra-file removed-later.txt]
+//
+// --extra-file makes the earlier test package: version 1.0.0 with one synthetic
+// file that the release does not have, in its own --out directory.
 //
 // NEXUS_TEST_ROOT must name this checkout's synthetic fixture, whose
 // frontend/.env holds made-up Firebase web values. Nothing built here is run.
@@ -43,16 +47,19 @@ const MIN_FREE = 8 * 1024 ** 3;
 // What must stay free beside the checkout after the bundle inputs are copied.
 const DRIVE_FLOOR = 1024 ** 3;
 const PRODUCT = "Nexus AI Desktop";
-const MAIN_BINARY = "nexus-ai-desktop.exe";
-const MANIFEST = "install-manifest.txt";
-const SETUP = "Nexus-AI-Setup.exe";
-const ARTIFACTS = [SETUP, "payload-inventory.json", "SHA256SUMS", "build-record.json"];
+export const MAIN_BINARY = "nexus-ai-desktop.exe";
+export const MANIFEST = "install-manifest.txt";
+export const SETUP = "Nexus-AI-Setup.exe";
+export const ARTIFACTS = [SETUP, "payload-inventory.json", "SHA256SUMS", "build-record.json"];
+export const EXTRA_FILE = "removed-later.txt";
+export const EXTRA_CONTENT = "Stage 7 synthetic upgrade marker. The release does not contain this file.\n";
+export const EARLIER_VERSION = "1.0.0";
 const CLI_VERSION = "2.11.4";
 const SEVEN_ZIP = "C:\\Program Files\\7-Zip\\7z.exe";
-const BOOTSTRAPPER = "$PLUGINSDIR/MicrosoftEdgeWebview2Setup.exe";
+export const BOOTSTRAPPER = "$PLUGINSDIR/MicrosoftEdgeWebview2Setup.exe";
 // Setup extracts the payload here, and keeps its own copy of the file list here.
 const STAGED = "$INSTDIR.new/";
-const EMBEDDED_LIST = "$PLUGINSDIR/nexus-new-manifest.txt";
+export const EMBEDDED_LIST = "$PLUGINSDIR/nexus-new-manifest.txt";
 const HOOKS = "install-safety.nsh";
 // The longest list line safety.nsh accepts.
 const MAX_LIST_PATH = 240;
@@ -304,8 +311,8 @@ export function checkScript(script, { mainBinary, sources, hooks }) {
 // `tauri bundle` drops the drive letter from `bundle.resources` and
 // `bundle.icon` and resolves them on the drive it runs from, so its inputs are
 // copied into this checkout.
-export function copyBundleInputs(parent, { sidecar, manifest, icon }, { freeBytes = driveFree, created } = {}) {
-  const sizes = [...listFiles(sidecar).map((file) => join(sidecar, file)), manifest, icon];
+export function copyBundleInputs(parent, { sidecar, manifest, icon, extra }, { freeBytes = driveFree, created } = {}) {
+  const sizes = [...listFiles(sidecar).map((file) => join(sidecar, file)), manifest, icon, ...(extra ? [extra] : [])];
   const needed = sizes.reduce((sum, file) => sum + statSync(file).size, 0) + DRIVE_FLOOR;
   if (freeBytes(parent) < needed) {
     throw new Error(`Not enough free space beside ${parent}: the bundle inputs need ${needed} bytes`);
@@ -318,10 +325,12 @@ export function copyBundleInputs(parent, { sidecar, manifest, icon }, { freeByte
     manifest: join(root, MANIFEST),
     icon: join(root, "icon.ico"),
     hooks: join(root, HOOKS),
+    ...(extra ? { extra: join(root, EXTRA_FILE) } : {}),
   };
   cpSync(sidecar, inputs.sidecar, { recursive: true, errorOnExist: true, force: false });
   copyFileSync(manifest, inputs.manifest, constants.COPYFILE_EXCL);
   copyFileSync(icon, inputs.icon, constants.COPYFILE_EXCL);
+  if (extra) copyFileSync(extra, inputs.extra, constants.COPYFILE_EXCL);
   const listed = readFileSync(inputs.manifest, "utf8").split("\r\n").filter(Boolean);
   writeFileSync(
     inputs.hooks,
@@ -336,12 +345,16 @@ export function copyBundleInputs(parent, { sidecar, manifest, icon }, { freeByte
   return inputs;
 }
 
-export function bundleConfig(version, { sidecar, manifest, icon, hooks }) {
+export function bundleConfig(version, { sidecar, manifest, icon, hooks, extra }) {
   const slashes = (path) => path.replaceAll("\\", "/");
   return {
     version,
     bundle: {
-      resources: { [`${slashes(sidecar)}/`]: "sidecar/", [slashes(manifest)]: MANIFEST },
+      resources: {
+        [`${slashes(sidecar)}/`]: "sidecar/",
+        [slashes(manifest)]: MANIFEST,
+        ...(extra ? { [slashes(extra)]: EXTRA_FILE } : {}),
+      },
       icon: [icon],
       windows: { nsis: { installerIcon: icon, installerHooks: hooks } },
     },
@@ -445,20 +458,55 @@ const fileRecord = (path) => {
   return { size: content.length, sha256: sha256(content) };
 };
 
-function parseArguments(args) {
+export function parseArguments(args) {
   const base = JSON.parse(readFileSync(join(TAURI_DIR, "tauri.conf.json"), "utf8"));
   const options = { version: base.version, out: STAGE_OUTPUT_ROOT };
   for (let index = 0; index < args.length; index += 2) {
-    const name = { "--version": "version", "--out": "out" }[args[index]];
+    const name = { "--version": "version", "--out": "out", "--extra-file": "extraFile" }[args[index]];
     if (!name || !args[index + 1]) {
-      throw new Error("Usage: node rust/stage7/build-installer.mjs [--version X.Y.Z] [--out <dir>]");
+      throw new Error(
+        "Usage: node rust/stage7/build-installer.mjs [--version X.Y.Z] [--out <dir>] [--extra-file removed-later.txt]"
+      );
     }
     options[name] = args[index + 1];
   }
   if (!/^(?:0|[1-9]\d{0,4})(?:\.(?:0|[1-9]\d{0,4})){2}$/.test(options.version)) {
     throw new Error("--version must be X.Y.Z");
   }
+  // A release must never carry the test file. checkBuildGuards then requires
+  // that --out does not exist yet.
+  if (options.extraFile !== undefined && (options.extraFile !== EXTRA_FILE || options.version !== EARLIER_VERSION
+    || pathKey(options.out) === pathKey(STAGE_OUTPUT_ROOT))) {
+    throw new Error(
+      `--extra-file takes only ${EXTRA_FILE}, with --version ${EARLIER_VERSION} and its own --out directory`
+    );
+  }
   return options;
+}
+
+// The payload beyond the staged sidecar: the main binary, the file list and, in
+// the earlier test package only, one file the release does not have.
+export function describePayload({ work, stageFiles, main, extraFile }) {
+  const extra = extraFile ? join(work, EXTRA_FILE) : undefined;
+  if (extra) writeFileSync(extra, EXTRA_CONTENT, { flag: "wx" });
+  const added = extra ? [{ path: EXTRA_FILE, ...fileRecord(extra) }] : [];
+  const sidecar = [...stageFiles, ...added];
+  const manifest = join(work, MANIFEST);
+  writeFileSync(manifest, installManifest(sidecar.map((file) => file.path)), { flag: "wx" });
+  const files = [
+    ...sidecar,
+    { path: MAIN_BINARY, size: main.length, sha256: sha256(main) },
+    { path: MANIFEST, ...fileRecord(manifest) },
+  ].sort((a, b) => ordinal(a.path, b.path));
+  return { manifest, extra, files };
+}
+
+// Where the installer script must read each resource from.
+export function payloadSources(stageFiles, inputs) {
+  const sources = new Map(stageFiles.map((file) => [file.path, join(inputs.root, file.path)]));
+  sources.set(MANIFEST, inputs.manifest);
+  if (inputs.extra) sources.set(EXTRA_FILE, inputs.extra);
+  return sources;
 }
 
 export const cargoBuild = ({ env, log }, runner = run) =>
@@ -622,16 +670,18 @@ export async function reportingLeftovers({ scratch, out, log = console.error }, 
 }
 
 async function build(args) {
-  const { version, out } = parseArguments(args);
+  const { version, out, extraFile } = parseArguments(args);
   const { root, values } = checkBuildGuards(process.env, driveFree("C:\\"), out);
   const cliDir = join(here, "node_modules", "@tauri-apps", "cli");
   const cli = JSON.parse(readFileSync(join(cliDir, "package.json"), "utf8"));
   if (cli.version !== CLI_VERSION) throw new Error(`Run npm ci in rust/stage7: the CLI must be ${CLI_VERSION}`);
   const scratch = [];
-  await reportingLeftovers({ scratch, out }, () => buildPackage({ version, out, root, values, cliDir, scratch }));
+  await reportingLeftovers({ scratch, out }, () =>
+    buildPackage({ version, out, extraFile, root, values, cliDir, scratch })
+  );
 }
 
-async function buildPackage({ version, out, root, values, cliDir, scratch }) {
+async function buildPackage({ version, out, extraFile, root, values, cliDir, scratch }) {
   // Values no artifact may contain. A hit means the shell leaked into a build.
   const canaries = [
     "VITE_NEXUS_CANARY", "VITE_FIREBASE_PRIVATE_CANARY", "NEXUS_CANARY_SECRET", "NEXUS_CANARY_API_KEY",
@@ -660,23 +710,18 @@ async function buildPackage({ version, out, root, values, cliDir, scratch }) {
   step("Stage the sidecar");
   const stage = await stagePayload({ out: join(work, "stage") });
 
-  const manifestPath = join(work, MANIFEST);
-  writeFileSync(manifestPath, installManifest(stage.inventory.files.map((file) => file.path)), { flag: "wx" });
   const main = bundledExecutable(executable);
+  const payload = describePayload({ work, stageFiles: stage.inventory.files, main, extraFile });
   const inventory = {
     node: stage.inventory.node,
     dependencies: stage.inventory.dependencies,
     nativeModules: stage.inventory.nativeModules,
-    files: [
-      ...stage.inventory.files,
-      { path: MAIN_BINARY, size: main.length, sha256: sha256(main) },
-      { path: MANIFEST, ...fileRecord(manifestPath) },
-    ].sort((a, b) => ordinal(a.path, b.path)),
+    files: payload.files,
   };
 
   step("tauri bundle");
   const config = join(work, "tauri.bundle.json");
-  const bundled = { sidecar: join(stage.root, "sidecar"), manifest: manifestPath, icon };
+  const bundled = { sidecar: join(stage.root, "sidecar"), manifest: payload.manifest, icon, extra: payload.extra };
   const inputs = copyBundleInputs(here, bundled, { created: (path) => scratch.push(path) });
   writeFileSync(config, JSON.stringify(bundleConfig(version, inputs), null, 2), { flag: "wx" });
   const started = Date.now();
@@ -692,8 +737,7 @@ async function buildPackage({ version, out, root, values, cliDir, scratch }) {
     makensis: join(STAGE7_TARGET, ".tauri", "NSIS", "makensis.exe"),
   });
 
-  const sources = new Map(stage.inventory.files.map((file) => [file.path, join(inputs.root, file.path)]));
-  sources.set(MANIFEST, inputs.manifest);
+  const sources = payloadSources(stage.inventory.files, inputs);
   const record = await checkAndPublish({
     version,
     commit,

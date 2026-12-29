@@ -341,6 +341,13 @@ function powershell(source, env = {}) {
   return JSON.parse(output);
 }
 
+// Defines only the named functions; the script body never runs.
+const load = (...names) => [
+  `$wanted = ${names.map((name) => `'${name}'`).join(",")}`,
+  "$ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |",
+  "  Where-Object { $wanted -contains $_.Name } | ForEach-Object { Invoke-Expression $_.Extent.Text }",
+];
+
 test("check_script_parses", () => {
   const result = powershell(
     "ConvertTo-Json @{ errors = @($errors | ForEach-Object { $_.Message }); version = $PSVersionTable.PSVersion.Major }"
@@ -362,6 +369,7 @@ test("check_script_only_reads_the_machine", () => {
   const allowed = [
     "Compare-Payload", "Compare-Tree", "Get-FileFacts", "Get-Sha256", "Get-Tree", "Get-Registration",
     "Get-Shortcut", "Get-Listeners", "Get-AgentHealth", "Add-Check",
+    "Get-PortChecks", "Get-Configuration", "Compare-Configuration", "Get-Verdict",
     "ConvertFrom-Json", "ConvertTo-Json", "ForEach-Object", "Get-ChildItem", "Get-Command", "Get-Content",
     "Get-Item", "Get-ItemProperty", "Get-NetTCPConnection", "Get-Process", "Join-Path", "New-Object",
     "Sort-Object", "Split-Path", "Test-Path", "Where-Object", "Write-Output",
@@ -388,9 +396,7 @@ test("check_script_compares_files_without_following_links", () => {
   const json = put(dir, "inventory.json", JSON.stringify({ files: inventory }));
 
   const result = powershell([
-    "$wanted = 'Get-Sha256','Get-FileFacts','Get-Tree','Compare-Payload','Compare-Tree'",
-    "$ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true) |",
-    "  Where-Object { $wanted -contains $_.Name } | ForEach-Object { Invoke-Expression $_.Extent.Text }",
+    ...load("Get-Sha256", "Get-FileFacts", "Get-Tree", "Compare-Payload", "Compare-Tree"),
     "$files = (Get-Content -Raw -LiteralPath $env:KIT_INVENTORY | ConvertFrom-Json).files",
     "$before = Get-Tree $env:KIT_DIR",
     "$payload = Compare-Payload $before $files",
@@ -414,6 +420,150 @@ test("check_script_compares_files_without_following_links", () => {
   assert.equal(result.linked.state, "link");
   assert.deepEqual(result.linked.entries, []);
   assert.equal(result.gone.removed.length, 5);
+});
+
+const PORTS = [8001, 8002, 8003, 8004, 8005, 8006, 8007];
+const listener = (port, address, owner = "installed") => ({ port, address, owner });
+const both = (port, owner) => [listener(port, "127.0.0.1", owner), listener(port, "::1", owner)];
+
+test("check_script_judges_every_port_on_both_loopbacks", () => {
+  const cases = {
+    "one loopback only": [listener(8001, "127.0.0.1"), listener(8002, "::1")],
+    "foreign owner": [listener(8001, "127.0.0.1", "other"), ...both(8002, "other"),
+      listener(8003, "127.0.0.1"), listener(8003, "::1", "other")],
+    "beyond loopback": [...both(8001), listener(8001, "0.0.0.0"), listener(8002, "::"),
+      listener(8003, "192.168.1.20")],
+    "unknown owner": [...both(8001, "unknown"), listener(8002, "127.0.0.1", "unknown")],
+    "only the agent": both(8003),
+    "auth up, chat down": both(8001),
+    "exited": [],
+    "agent stopped": PORTS.filter((port) => port !== 8003).flatMap((port) => both(port)),
+    "healthy": PORTS.flatMap((port) => both(port)),
+  };
+  const input = Object.fromEntries(
+    Object.entries(cases).map(([name, listeners]) => [name, { state: "read", listeners }]));
+  input["table unreadable"] = { state: "unverified", listeners: [] };
+  const file = put(tempDir(), "cases.json", JSON.stringify(input));
+
+  const result = powershell([
+    ...load("Get-PortChecks"),
+    "$cases = Get-Content -Raw -LiteralPath $env:KIT_CASES | ConvertFrom-Json",
+    "$out = @{}",
+    "foreach ($case in $cases.PSObject.Properties) { $out[$case.Name] = Get-PortChecks $case.Value }",
+    "ConvertTo-Json -Depth 4 $out",
+  ].join("\n"), { KIT_CASES: file });
+
+  const seven = (fallback, named = {}) =>
+    Object.fromEntries(PORTS.map((port) => [`port-${port}`, named[port] ?? fallback]));
+  const expected = {
+    "one loopback only": seven("absent", { 8001: "mismatch", 8002: "mismatch" }),
+    "foreign owner": seven("absent", { 8001: "mismatch", 8002: "mismatch", 8003: "mismatch" }),
+    "beyond loopback": seven("absent", { 8001: "mismatch", 8002: "mismatch", 8003: "mismatch" }),
+    "unknown owner": seven("absent", { 8001: "unverified", 8002: "mismatch" }),
+    "only the agent": seven("absent", { 8003: "match" }),
+    "auth up, chat down": seven("absent", { 8001: "match" }),
+    "exited": seven("absent"),
+    "agent stopped": seven("match", { 8003: "absent" }),
+    "healthy": seven("match"),
+    "table unreadable": seven("unverified"),
+  };
+  for (const [name, checks] of Object.entries(expected)) assert.deepEqual(result[name], checks, name);
+
+  const script = read("rust/stage7/testkit/check-install.ps1");
+  assert.match(script, /\(Get-PortChecks \$ports\)\.GetEnumerator\(\)/);
+  assert.doesNotMatch(script, /port-owners/);
+});
+
+test("check_script_never_reads_a_wrong_folder_as_preserved", () => {
+  const dir = tempDir();
+  const project = (name) => {
+    for (const [file, content] of Object.entries(PROJECT_FILES)) put(dir, `${name}/${file}`, content);
+    return join(dir, name);
+  };
+  const folders = {
+    KIT_PROJECT: project("project"),
+    KIT_COPY: project("copy"),
+    KIT_CHANGED: project("changed"),
+    KIT_REMOVED: project("removed"),
+    KIT_EMPTY: join(dir, "empty"),
+    KIT_WRONG: join(dir, "wrong"),
+  };
+  mkdirSync(folders.KIT_EMPTY);
+  put(folders.KIT_WRONG, ".env", "OTHER=1\n");
+
+  const result = powershell([
+    ...load("Get-Sha256", "Get-FileFacts", "Compare-Tree", "Get-Configuration", "Compare-Configuration",
+      "Get-Verdict"),
+    // A baseline is a record read back from its snapshot file.
+    "function Save($record) { ConvertTo-Json $record -Depth 6 | ConvertFrom-Json }",
+    "function Judge($before, $after) { Get-Verdict (Compare-Configuration (Save $before) $after) }",
+    "function Again($folder) { Judge (Get-Configuration $folder) (Get-Configuration $folder) }",
+    "$full = Get-Configuration $env:KIT_PROJECT",
+    "$old = Save $full; $old.PSObject.Properties.Remove('folder')",
+    "$out = [ordered]@{ none = Again ''; empty = Again $env:KIT_EMPTY; wrong = Again $env:KIT_WRONG",
+    "  copy = Judge $full (Get-Configuration $env:KIT_COPY)",
+    "  oldEvidence = Judge $old $full",
+    "  same = Judge $full (Get-Configuration $env:KIT_PROJECT)",
+    "  respelled = Judge $full (Get-Configuration ($env:KIT_PROJECT + '\\backend\\..\\')) }",
+    "foreach ($pair in @(@('changed', $env:KIT_CHANGED), @('removed', $env:KIT_REMOVED))) {",
+    "  $before = Get-Configuration $pair[1]",
+    "  $env = Join-Path $pair[1] 'backend\\gateway\\.env'",
+    "  if ($pair[0] -eq 'changed') { [IO.File]::WriteAllText($env, 'JWT_SECRET=other') } else { [IO.File]::Delete($env) }",
+    "  $out[$pair[0]] = Judge $before (Get-Configuration $pair[1]) }",
+    "$out.folder = $full.folder; $out.state = $full.state; $out.wrongState = (Get-Configuration $env:KIT_WRONG).state",
+    "ConvertTo-Json $out",
+  ].join("\n"), folders);
+
+  assert.deepEqual(result, {
+    none: "unverified", empty: "unverified", wrong: "unverified", copy: "unverified", oldEvidence: "unverified",
+    same: "match", respelled: "match", changed: "mismatch", removed: "mismatch",
+    folder: folders.KIT_PROJECT, state: "present", wrongState: "unverified",
+  });
+  const script = read("rust/stage7/testkit/check-install.ps1");
+  assert.match(script, /\$data\['configuration'\] = Get-Configuration \$ConfigFolder/);
+  assert.match(script, /Compare-Configuration \$pairs\[\$name\]\[0\] \$pairs\[\$name\]\[1\]/);
+});
+
+const section = (text, from, to) => {
+  const start = text.indexOf(from);
+  const end = text.indexOf(to, start + from.length);
+  assert.ok(start >= 0 && end > start, `no section ${from}`);
+  return text.slice(start, end);
+};
+
+test("checklist_leftover_case_registers_as_a_commit_would", () => {
+  const leftover = section(read("rust/stage7/testkit/CHECKLIST.md"), "- **G.", "Also hold a file");
+  const steps = ["Set-ItemProperty $entry DisplayVersion '1.0.1'",
+    "Set-ItemProperty $entry ManifestSha256 (Get-ItemProperty $key).NewDigest",
+    "Set-ItemProperty $key Phase 'committed'"].map((step) => leftover.indexOf(step));
+  assert.ok(steps[0] >= 0 && steps[0] < steps[1] && steps[1] < steps[2], `registration order: ${steps}`);
+  assert.match(leftover, /`setup-leftovers present`/);
+  assert.match(leftover, /`\$h\.Close\(\)`[^.]*exits 0/);
+});
+
+test("checklist_names_the_expected_result_of_each_port", () => {
+  const checklist = read("rust/stage7/testkit/CHECKLIST.md");
+  assert.doesNotMatch(checklist, /port-owners/);
+  const lifecycle = section(checklist, "## 2. Start, Stop and exit", "## 3.");
+  assert.match(lifecycle, /`port-8001` to `port-8007` `match`/);
+  assert.match(lifecycle, /`port-8003 absent`/);
+  assert.match(lifecycle, /`port-8001` to `port-8007` `absent`/);
+  for (const port of PORTS) {
+    const conflict = section(`${checklist}\n## end`, `### Port ${port}\n`, port === 8007 ? "## 8." : `### Port ${port + 1}\n`);
+    assert.match(conflict, new RegExp(`\`port-${port} mismatch\``), `conflict ${port}`);
+  }
+});
+
+test("guides_test_scrolling_at_the_smallest_window", () => {
+  const checklist = read("rust/stage7/testkit/CHECKLIST.md");
+  const guide = read("rust/stage7/SETUP.md");
+  for (const text of [checklist, guide]) assert.doesNotMatch(text, /does not scroll|no fix yet|Maximise/i);
+  const smallest = section(checklist, "### Smallest window", "## 2.");
+  assert.match(smallest, /960x640/);
+  assert.match(smallest, /mouse wheel only[^.]*without pressing Tab/);
+  assert.match(smallest, /Then, separately,[\s\S]*Tab/);
+  assert.match(smallest, /Never click \*\*Continue with Google\*\*/);
+  assert.match(smallest, /alert[\s\S]*wheel/);
 });
 
 test("checklist_covers", () => {

@@ -20,10 +20,7 @@ stay blocked until these checks pass.
 
 1. Take a VM snapshot, or note how you will reset the machine.
 2. Use an account whose user folder name is 34 characters or fewer.
-3. Set the screen to at least 1280x1000. Keep the app window 1024 wide or more,
-   or maximise it: at its minimum size (960x640) the sign-in screen does not
-   scroll and its buttons are off screen, reachable only with Tab. This is a
-   known issue with no fix yet; note whether you saw it.
+3. Set the screen to at least 1280x1000.
 4. Copy the kit to `C:\NexusKit`. Open Windows PowerShell there and check it:
 
 ```powershell
@@ -70,7 +67,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\check-install.ps1 `
 - Every `-Snapshot` name is new; the script refuses to overwrite one.
 - `-CompareWith <name>` compares the install folder, the data folders and the
   configuration files with an earlier snapshot.
-- Give `-ConfigFolder` every time, or the configuration shows `unverified`.
+- Give the same `-ConfigFolder` every time. `configuration` reads `present` only
+  when the folder holds `backend\gateway\.env`, `backend\services\auth\.env` and
+  `backend\services\agent\.env`. Without them, without the option, or compared
+  with a snapshot of another folder path, it reads `unverified`.
+- `port-8001` to `port-8007` are judged one by one. `match` means the installed
+  app listens on both `127.0.0.1` and `::1` and nothing else listens on that
+  port. `mismatch` means another program, an address beyond loopback, or only one
+  of the two loopbacks. `unverified` means the listeners or their owner could not
+  be read. `absent` means nothing listens.
 - Results read `match`, `mismatch`, `present`, `absent` or `unverified`. Read
   them against what the step expects. `unverified` is not a pass.
 - The script looks only at `127.0.0.1:8003/api`, and only when the listener
@@ -99,7 +104,7 @@ $d = "$env:LOCALAPPDATA\Programs\Nexus AI Desktop"
 Disconnect the network first.
 
 1. Snapshot `01-before`. Expect `installed-files absent`, `node-on-path absent`,
-   `docker-on-path absent`, `port-owners absent`.
+   `docker-on-path absent`, and `port-8001` to `port-8007` `absent`.
 2. Run `release\Nexus-AI-Setup.exe`. The setups are unsigned: if SmartScreen
    warns, choose **More info**, then **Run anyway**, only after step 4 above
    passed. Time the install.
@@ -116,16 +121,36 @@ Disconnect the network first.
 - [ ] `/S` install
 - [ ] App reaches the sign-in screen offline with synthetic settings
 
+### Smallest window
+
+Set display scaling to 100%. With the sign-in screen open, drag a corner of the
+window inwards until it stops: that is its minimum size, 960x640.
+Never click **Continue with Google**.
+
+1. Using the mouse wheel only, from the top and without pressing Tab, scroll
+   down. The theme toggle, **Continue with Google** and **Stop agent** must each
+   come fully into view, and you must be able to scroll back to the top. Point at
+   **Stop agent** without pressing it.
+2. Then, separately, scroll to the top and press Tab repeatedly. Focus must reach
+   the theme toggle, **Continue with Google** and **Stop agent**, each visible
+   while focused. Do not press Enter or Space.
+3. If a Stop failure alert appears at any time, make the window this small and
+   check that the mouse wheel brings the whole message into view. Do not try to
+   force a failure.
+
+- [ ] Mouse wheel reaches every control at 960x640
+- [ ] Tab reaches every control at 960x640
+
 ## 2. Start, Stop and exit
 
-1. On the sign-in screen take snapshot `02-running`. Expect every listener on
-   8001, 8002, 8003, 8004, 8005, 8006 and 8007 to belong to the installed app,
-   none on `0.0.0.0` or `::` (`port-owners match`).
+1. On the sign-in screen take snapshot `02-running`. Expect each of
+   `port-8001` to `port-8007` `match`.
 2. Press **Stop agent**. Expect the "Services are not running" screen. Take
-   `02-stopped`: nothing listens on 8003; the other ports stay until exit.
+   `02-stopped`: expect `port-8003 absent`, and the other six ports still
+   `match` until exit.
 3. Press **Start services**. Expect the sign-in screen again.
 4. Close the window. Wait ten seconds, then take `02-exited`. Expect
-   `port-owners absent` and `app-or-agent-running absent`.
+   `port-8001` to `port-8007` `absent` and `app-or-agent-running absent`.
 
 - [ ] Stop releases 8003; Start brings it back
 - [ ] Exit releases every port and leaves no `node.exe`
@@ -173,7 +198,8 @@ non-English letter.
 ## 7. Port conflicts
 
 Do one port at a time, with the app closed. Hold the port in a second PowerShell
-window, then open the app and press **Start services**:
+window (change 8001 to the port under test), then open the app and press
+**Start services**:
 
 ```powershell
 $held = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 8001)
@@ -182,21 +208,25 @@ $held.Start()
 $held.Stop()
 ```
 
-For every port: the message must name the port, the other program must keep
-running and keep its port, and a snapshot shows it as `other`. Then release the
-port, press **Start services** again (or restart the app) and reach the sign-in
-screen. Record which of the two was needed.
+For every port: the message must name the port, and the other program must keep
+running and keep its port. Take a snapshot while the port is held: its `ports`
+list shows the holder as `other`. Each case below names the port results to
+expect; record the rest as seen. Then release the port, press **Start services**
+again (or restart the app) and reach the sign-in screen. Record which of the two
+was needed.
 
 ### Port 8001
 
 Expect "Another program is using port 8001." and no sign-in screen. Auth and
-chat serve both or neither.
+chat serve both or neither, and the agent waits for chat.
+Snapshot: `port-8001 mismatch`, `port-8002 absent`, `port-8003 absent`.
 
 - [ ] Port 8001
 
 ### Port 8002
 
 As for 8001, naming 8002.
+Snapshot: `port-8002 mismatch`, `port-8001 absent`, `port-8003 absent`.
 
 - [ ] Port 8002
 
@@ -204,6 +234,7 @@ As for 8001, naming 8002.
 
 Expect a message naming 8003 and no sign-in screen. The message mentions an old
 container; this machine has none.
+Snapshot: `port-8003 mismatch`, the other six `match`.
 
 - [ ] Port 8003
 
@@ -213,6 +244,8 @@ Expect the sign-in screen anyway, with a warning naming 8004. It closes after
 a few seconds, so watch for it. Then free the port, press **Stop agent**, press
 **Start services**, and check in a snapshot that 8004 and 8006 are listening.
 A Cookbook that fails after the start screen has closed shows no warning.
+Snapshot while held: `port-8004 mismatch`, `port-8006 absent`, the other five
+`match`.
 
 - [ ] Port 8004
 
@@ -220,18 +253,23 @@ A Cookbook that fails after the start screen has closed shows no warning.
 
 Expect "Another program is using port 8005." and no sign-in screen. The agent
 may still be listening on 8003.
+Snapshot: `port-8005 mismatch`.
 
 - [ ] Port 8005
 
 ### Port 8006
 
 As for 8004, naming 8006.
+Snapshot while held: `port-8006 mismatch`, `port-8004 absent`, the other five
+`match`.
 
 - [ ] Port 8006
 
 ### Port 8007
 
-Expect a message naming 8007 and no sign-in screen.
+Expect a message naming 8007 and no sign-in screen. The agent waits for this
+port's vector service.
+Snapshot: `port-8007 mismatch`, `port-8003 absent`, the other five `match`.
 
 - [ ] Port 8007
 
@@ -245,7 +283,8 @@ from normal use, which also writes to these folders.
 3. Take `09-repair-after` with `-CompareWith 09-repair-before`.
 4. Every `unchanged-since-baseline:` check for the data folders and
    `configuration` must be `match`. Only `installed` may differ, and only when
-   the operation is meant to change files.
+   the operation is meant to change files. Give the same `-ConfigFolder` to both
+   snapshots.
 
 - [ ] Data unchanged around install, repair, upgrade, uninstall and reinstall
 
@@ -425,11 +464,24 @@ Running the **earlier** setup afterwards shows which version recovery chose:
 - **F. No record:** leave a `.new` or `.old` folder with no `Setup` key, and
   separately a `Phase` of `other`, then a `.setup\new.manifest` of your own with no
   `Setup` key. Expect exit 3 and nothing changed.
-- **G. Leftover after commit:** as B, then set `Phase` to `committed` and hold a
-  file of `.old` open:
+- **G. Leftover after commit:** as B, then register 1.0.1 as a finished upgrade
+  would and record the commit, in this order (recovery does not register again
+  once `Phase` is `committed`):
+
+  ```powershell
+  $entry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Nexus AI Desktop'
+  Set-ItemProperty $entry DisplayVersion '1.0.1'
+  Set-ItemProperty $entry ManifestSha256 (Get-ItemProperty $key).NewDigest
+  Set-ItemProperty $key Phase 'committed'
+  ```
+
+  Hold a file of `.old` open:
   `$h = [IO.File]::Open("$d.old\sidecar\node\node.exe", 'Open', 'Read', 'None')`.
-  The release setup exits 4 naming the folder. The uninstaller removes the
-  install and keeps `.old`. After `$h.Close()` the setup succeeds.
+  The release setup exits 4 naming the folder. Then uninstall from Windows
+  Settings: the install folder, both shortcuts and the uninstall key go, `.old`
+  and the `Setup` record stay, and a snapshot shows `installed-files absent`,
+  `registration absent` and `setup-leftovers present`. After `$h.Close()` the
+  release setup exits 0, removes `.old` and installs 1.0.1.
 
 Also hold a file of an installed copy open the same way (with `'Read'` sharing)
 and upgrade: exit 4, previous version intact.

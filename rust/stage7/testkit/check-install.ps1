@@ -129,6 +129,43 @@ function Compare-Tree($Before, $After) {
         unverified = @($unverified) }
 }
 
+function Get-Verdict($Difference) {
+    if ($Difference.added.Count + $Difference.removed.Count + $Difference.changed.Count) { return 'mismatch' }
+    if ($Difference.unverified.Count) { return 'unverified' }
+    return 'match'
+}
+
+# The configuration files the app reads, by hash. Their text is not copied. A
+# folder without the three required settings files proves nothing.
+function Get-Configuration([string]$Folder) {
+    $record = [ordered]@{ state = 'unverified'; folder = $null; entries = @() }
+    if (-not $Folder) { return $record }
+    $record.folder = (Get-Item -LiteralPath $Folder -Force).FullName.TrimEnd('\')
+    $entries = @()
+    foreach ($relative in '.env', 'backend/gateway/.env', 'backend/services/auth/.env',
+        'backend/services/auth/serviceAccountKey.json', 'backend/services/agent/.env',
+        'backend/services/cookbook/.env') {
+        $facts = Get-FileFacts (Join-Path $record.folder $relative)
+        if ($facts.state -eq 'present') {
+            $entries += [ordered]@{ path = $relative; kind = 'file'; size = $facts.size; sha256 = $facts.sha256 }
+        }
+        elseif ($facts.state -ne 'absent') { $entries += [ordered]@{ path = $relative; kind = $facts.state } }
+    }
+    $record.entries = @($entries)
+    $required = 'backend/gateway/.env', 'backend/services/auth/.env', 'backend/services/agent/.env'
+    $found = @($entries | Where-Object { $_.kind -eq 'file' -and $required -contains $_.path })
+    if ($found.Count -eq $required.Count) { $record.state = 'present' }
+    return $record
+}
+
+# Files are compared only between two records of the same folder.
+function Compare-Configuration($Before, $After) {
+    if (-not $Before.folder -or -not $After.folder -or $Before.folder -ne $After.folder) {
+        return [ordered]@{ added = @(); removed = @(); changed = @(); unverified = @('folder') }
+    }
+    return Compare-Tree $Before $After
+}
+
 function Get-Registration([string]$Key, [string[]]$Names) {
     try {
         if (-not (Test-Path -LiteralPath $Key)) { return [ordered]@{ state = 'absent' } }
@@ -168,6 +205,23 @@ function Get-Listeners([int[]]$Ports, [string]$InstallDir) {
             processId = $connection.OwningProcess; process = $name; owner = $owner }
     }
     return [ordered]@{ state = 'read'; listeners = @($listeners) }
+}
+
+# Each port on its own. A match needs both loopbacks, held by the installed app only.
+function Get-PortChecks($Ports) {
+    $result = [ordered]@{}
+    foreach ($port in 8001..8007) {
+        $rows = @($Ports.listeners | Where-Object { $_.port -eq $port })
+        $result["port-$port"] =
+            if ($Ports.state -ne 'read') { 'unverified' }
+            elseif ($rows.Count -eq 0) { 'absent' }
+            elseif (@($rows | Where-Object {
+                    $_.owner -eq 'other' -or @('127.0.0.1', '::1') -notcontains $_.address }).Count) { 'mismatch' }
+            elseif (@($rows | ForEach-Object { $_.address } | Sort-Object -Unique).Count -lt 2) { 'mismatch' }
+            elseif (@($rows | Where-Object { $_.owner -ne 'installed' }).Count) { 'unverified' }
+            else { 'match' }
+    }
+    return $result
 }
 
 # One GET without credentials or redirects, and only of the installed agent.
@@ -303,13 +357,7 @@ foreach ($tool in 'node', 'docker') {
 }
 
 $ports = Get-Listeners @(8001, 8002, 8003, 8004, 8005, 8006, 8007) $installDir
-Add-Check 'port-owners' $(
-    if ($ports.state -ne 'read') { 'unverified' }
-    elseif ($ports.listeners.Count -eq 0) { 'absent' }
-    elseif (@($ports.listeners | Where-Object {
-            $_.owner -eq 'other' -or $_.address -eq '0.0.0.0' -or $_.address -eq '::' }).Count) { 'mismatch' }
-    elseif (@($ports.listeners | Where-Object { $_.owner -ne 'installed' }).Count) { 'unverified' }
-    else { 'match' })
+foreach ($check in (Get-PortChecks $ports).GetEnumerator()) { Add-Check $check.Key $check.Value }
 $health = Get-AgentHealth $ports.listeners
 Add-Check 'agent-health' $(
     if ($health.state -ne 'answered') { 'unverified' } elseif ($health.healthy) { 'match' } else { 'mismatch' })
@@ -328,33 +376,18 @@ $dataFolders = [ordered]@{
 }
 foreach ($name in $dataFolders.Keys) { $data[$name] = Get-Tree $dataFolders[$name] }
 
-# Only the configuration files the app reads, by hash. Their text is not copied.
-$data['configuration'] = [ordered]@{ state = 'unverified'; entries = @() }
-if ($ConfigFolder) {
-    $entries = @()
-    foreach ($relative in '.env', 'backend/gateway/.env', 'backend/services/auth/.env',
-        'backend/services/auth/serviceAccountKey.json', 'backend/services/agent/.env',
-        'backend/services/cookbook/.env') {
-        $facts = Get-FileFacts (Join-Path $ConfigFolder $relative)
-        if ($facts.state -eq 'present') {
-            $entries += [ordered]@{ path = $relative; kind = 'file'; size = $facts.size; sha256 = $facts.sha256 }
-        }
-        elseif ($facts.state -ne 'absent') { $entries += [ordered]@{ path = $relative; kind = $facts.state } }
-    }
-    $data['configuration'] = [ordered]@{ state = 'present'; entries = @($entries) }
-}
+$data['configuration'] = Get-Configuration $ConfigFolder
+Add-Check 'configuration' $(if ($data['configuration'].state -eq 'present') { 'present' } else { 'unverified' })
 
 $comparison = [ordered]@{}
 if ($baseline) {
     $pairs = [ordered]@{ 'installed' = @($baseline.installed, $installed) }
     foreach ($name in $data.Keys) { $pairs[$name] = @($baseline.data.$name, $data[$name]) }
     foreach ($name in $pairs.Keys) {
-        $difference = Compare-Tree $pairs[$name][0] $pairs[$name][1]
+        $difference = if ($name -eq 'configuration') { Compare-Configuration $pairs[$name][0] $pairs[$name][1] }
+            else { Compare-Tree $pairs[$name][0] $pairs[$name][1] }
         $comparison[$name] = $difference
-        Add-Check "unchanged-since-baseline:$name" $(
-            if ($difference.added.Count + $difference.removed.Count + $difference.changed.Count) { 'mismatch' }
-            elseif ($difference.unverified.Count) { 'unverified' }
-            else { 'match' })
+        Add-Check "unchanged-since-baseline:$name" (Get-Verdict $difference)
     }
 }
 

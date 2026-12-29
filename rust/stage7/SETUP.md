@@ -133,8 +133,7 @@ the Cookbook is off. Free the port, then press **Stop agent** on the sign-in
 screen and **Start services**, which restores the agent's Cookbook connection.
 If you are already signed in, close Nexus AI and open it again.
 
-At the smallest window size the sign-in screen does not scroll. Maximise the
-window to reach its buttons.
+In a small window, scroll the sign-in screen to reach its buttons.
 
 ## Your data
 

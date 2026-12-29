@@ -109,22 +109,24 @@ What affects the next change:
 
 ## Fixed after the final build (2026-12-29)
 
-The owner approved fixes for two older gaps. **The setups and kits listed above were built at `c36ef09` and do not contain them.** A new build does.
+The owner approved fixes for two older gaps. A review of them found a third, the app's own popup windows, fixed here too. **The setups and kits listed above were built at `c36ef09` and do not contain them.** A new build does.
 
-**Content security policy on the app document** (`APP_CSP` in `desktop/src-tauri/src/server.rs`). The app's own server sends it; Tauri's CSP setting would not reach this page. It blocks every plain `http:` and `ws:` request except the gateway (`http://localhost:8005`, connections only), Tauri's IPC and the app's own origin. That covers images, styles, frames, fetches, sockets, forms and redirects, in chat Markdown and in the HTML and artifact previews. `https:`, inline script and `eval` stay allowed.
+**Content security policy on the app document** (`APP_CSP` in `desktop/src-tauri/src/server.rs`). The app's own server sends it; Tauri's CSP setting would not reach this page. On the app page and the frames in it, it blocks every plain `http:` and `ws:` request except the gateway (`http://localhost:8005`, connections only), Tauri's IPC and the app's own origin. That covers images, styles, frames, fetches, sockets, forms and redirects, in chat Markdown and in the HTML and artifact previews. `https:`, inline script and `eval` stay allowed.
 
-What looks different: an image or other resource on a plain `http:` address no longer loads, and a preview can no longer call a local server such as `http://localhost:3000` or open an `http:` page inside its frame.
+What looks different: an image or other resource on a plain `http:` address no longer loads, and a preview can no longer call a local server such as `http://localhost:3000` or open an `http:` page inside its frame. A protocol-relative address in a preview (`//cdn.example/lib.js`) resolves to `http:`, so it is blocked too.
+
+**No popup windows** (`desktop/src-tauri/src/window.rs`). The app used to open its own window for `*.firebaseapp.com`, `accounts.google.com` and its own address. That window shared the session cookie and had no policy and no navigation guard, so one click on a link in model output could send the cookie to another `localhost` port. Every new window is now refused. Web links, including those two hosts, open in the system browser; the app's own addresses do nothing. Desktop sign-in already runs in the system browser.
 
 **Session cookie and port 8005** (`desktop/src-tauri/src/session.rs`). The cookie is sent only while the app's own gateway server is bound there, checked before connecting and again before sending.
 
-Checked at this change: `cargo fmt --check` and clippy `-D warnings` clean; `cargo test --locked` 895 passed, 0 failed, 3 ignored, 3 excluded by the wrapper, 32 groups; frontend `test:gate` 20/20.
+Checked at this change: `cargo fmt --check` and clippy `-D warnings` clean; `cargo test --locked` 896 passed, 0 failed, 3 ignored, 3 excluded by the wrapper, 32 groups; frontend `test:gate` 20/20.
 
 The policy was also checked offline in headless Chrome, with the frontend built from synthetic configuration, a faked gateway and a second loopback listener:
 
 | Run | Result |
 |---|---|
 | Hostile content, no policy | The second listener got the session cookie three times: a Markdown image, an `https:` image redirected to `http:`, and a form in the app document |
-| Hostile content, with the policy | No plain `http:` or `ws:` request reached it. `https://localhost` requests did, without the cookie |
+| Hostile content, with the policy | No plain `http:` or `ws:` request reached it. `https://localhost` subresource requests did, without the cookie |
 | Ordinary chat, previews, code editor, Cookbook tab, sign-in screen | No policy violations |
 
 Not checked: nothing ran in WebView2 or the installed app, against the real gateway, or with real Google sign-in. Sign-in itself happens in the system browser on a separate page whose policy did not change.
@@ -132,7 +134,8 @@ Not checked: nothing ran in WebView2 or the installed app, against the real gate
 Still open:
 
 - `https:` addresses are open, so injected content can still send text it can see to a remote server in an image or request address.
-- The app lets a `*.firebaseapp.com` or `accounts.google.com` link open its own window (`desktop/src-tauri/src/window.rs`), and this policy does not cover that window. Desktop sign-in does not use it.
+- A top-level navigation to `https://localhost` would carry the cookie. Only the main window's navigation guard stops it, not the policy.
+- The refusal of popup windows is checked by a unit test of where each address goes, not in WebView2. The updated popup step in `frontend/scripts/smoke-tauri.mjs` has not been run.
 
 ## How to use it
 

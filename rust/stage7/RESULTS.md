@@ -109,13 +109,15 @@ What affects the next change:
 
 ## Fixed after the final build (2026-12-29)
 
-The owner approved fixes for two older gaps. A review of them found a third, the app's own popup windows, fixed here too. **The setups and kits listed above were built at `c36ef09` and do not contain them.** A new build does.
+The owner approved fixes for two older gaps. Reviews of them found two more, the app's own popup windows and link downloads, fixed here too. **The setups and kits listed above were built at `c36ef09` and do not contain them.** A new build does.
 
-**Content security policy on the app document** (`APP_CSP` in `desktop/src-tauri/src/server.rs`). The app's own server sends it; Tauri's CSP setting would not reach this page. On the app page and the frames in it, it blocks every plain `http:` and `ws:` request except the gateway (`http://localhost:8005`, connections only), Tauri's IPC and the app's own origin. That covers images, styles, frames, fetches, sockets, forms and redirects, in chat Markdown and in the HTML and artifact previews. `https:`, inline script and `eval` stay allowed.
+**Content security policy on the app document** (`APP_CSP` in `desktop/src-tauri/src/server.rs`). The app's own server sends it; Tauri's CSP setting would not reach this page. On the app page and the frames in it, it blocks every plain `http:` and `ws:` request except the gateway (`http://localhost:8005`, connections only), Tauri's IPC and the app's own origin. That covers images, styles, frames, fetches, sockets, forms and redirects, in chat Markdown and in the HTML and artifact previews. `https:`, inline script and `eval` stay allowed. The policy does not govern downloads; the link guard below does.
 
 What looks different: an image or other resource on a plain `http:` address no longer loads, and a preview can no longer call a local server such as `http://localhost:3000` or open an `http:` page inside its frame. A protocol-relative address in a preview (`//cdn.example/lib.js`) resolves to `http:`, so it is blocked too.
 
 **No popup windows** (`desktop/src-tauri/src/window.rs`). The app used to open its own window for `*.firebaseapp.com`, `accounts.google.com` and its own address. That window shared the session cookie and had no policy and no navigation guard, so one click on a link in model output could send the cookie to another `localhost` port. Every new window is now refused. Web links, including those two hosts, open in the system browser; the app's own addresses do nothing. Desktop sign-in already runs in the system browser.
+
+**Link guard** (`desktop/src-tauri/src/bridge.js`). Alt+click on a link downloaded it from inside the app, with the session cookie, to any `localhost` port, and an `https:` link could redirect there. "Save link as" was expected to do the same. In the app page, every click on a link that leaves the app (plain, Alt, Ctrl, Shift, middle or keyboard) now hands the address to the system browser once, and the webview requests nothing. Those links have no right-click menu, so no "Save link as" and no "Copy link". In the HTML and artifact previews every Alt+click is cancelled, links and form buttons alike, and links away from the app have no menu. App, `blob:` and `data:` links behave as before.
 
 **Session cookie and port 8005** (`desktop/src-tauri/src/session.rs`). The cookie is sent only while the app's own gateway server is bound there, checked before connecting and again before sending.
 
@@ -129,12 +131,17 @@ The policy was also checked offline in headless Chrome, with the frontend built 
 | Hostile content, with the policy | No plain `http:` or `ws:` request reached it. `https://localhost` subresource requests did, without the cookie |
 | Ordinary chat, previews, code editor, Cookbook tab, sign-in screen | No policy violations |
 
+`frontend/scripts/link-guard.test.mjs` (`npm run test:links`) runs the real `bridge.js` in headless Chrome and Edge against a second loopback listener. 5 tests pass in each. Against the old `bridge.js`, 4 of them fail in Chrome, with the cookie arriving from a link click and from a form button in a preview.
+
 Not checked: nothing ran in WebView2 or the installed app, against the real gateway, or with real Google sign-in. Sign-in itself happens in the system browser on a separate page whose policy did not change.
 
 Still open:
 
 - `https:` addresses are open, so injected content can still send text it can see to a remote server in an image or request address.
 - A top-level navigation to `https://localhost` would carry the cookie. Only the main window's navigation guard stops it, not the policy.
+- A preview can put a second frame inside itself with scripts turned off. The guard cannot run there, and in headless Chrome an Alt+click on a link in that frame still sent the cookie.
+- The link guard depends on WebView2 running the app's start-up script inside preview frames. That and the guard as a whole were not run in WebView2, and "Save link as" itself was not driven; the test checks that the menu is cancelled.
+- Images that are not links keep their right-click menu. Whether "Save image as" sends the cookie was not checked.
 - The refusal of popup windows is checked by a unit test of where each address goes, not in WebView2. The updated popup step in `frontend/scripts/smoke-tauri.mjs` has not been run.
 
 ## How to use it

@@ -32,7 +32,16 @@ const CAPABILITIES = [
   },
 ];
 
-export default function AuthScreen({ onLogin, onCancel, loggingIn, waitingForBrowser, desktop = false }) {
+export default function AuthScreen({
+  onLogin,
+  onCancel,
+  loggingIn,
+  waitingForBrowser,
+  desktop = false,
+  onStopAgent,
+  stopping = false,
+  stopError = "",
+}) {
   return (
     <div className="relative flex min-h-[100dvh] flex-col overflow-hidden bg-bg text-ink">
       <div className="grain" aria-hidden="true" />
@@ -85,7 +94,7 @@ export default function AuthScreen({ onLogin, onCancel, loggingIn, waitingForBro
             <button
               type="button"
               onClick={onLogin}
-              disabled={loggingIn}
+              disabled={loggingIn || stopping}
               className="mt-6 flex h-11 w-full items-center justify-center gap-2.5 rounded-[10px] bg-brass text-[13.5px] font-semibold text-brass-ink shadow-[0_1px_0_rgba(255,255,255,.18)_inset,0_10px_24px_-14px_var(--accent)] transition-colors duration-150 hover:bg-brass-hover active:translate-y-px disabled:cursor-not-allowed disabled:opacity-60"
             >
               {loggingIn ? (
@@ -109,6 +118,24 @@ export default function AuthScreen({ onLogin, onCancel, loggingIn, waitingForBro
               >
                 Cancel sign-in
               </button>
+            )}
+
+            {onStopAgent && (
+              <button
+                type="button"
+                onClick={onStopAgent}
+                disabled={loggingIn || stopping}
+                aria-busy={stopping}
+                className="mt-2 flex h-11 w-full items-center justify-center gap-2 rounded-[10px] border border-line bg-surface2 text-[12.5px] font-medium text-ink transition-colors duration-150 hover:border-line-strong hover:bg-surface3 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {stopping && <HiOutlineArrowPath className="h-4 w-4 animate-spin" aria-hidden="true" />}
+                {stopping ? "Stopping agent…" : "Stop agent"}
+              </button>
+            )}
+            {stopError && (
+              <p role="alert" className="mt-2 text-[12px] leading-relaxed text-danger">
+                {stopError}
+              </p>
             )}
 
             <div className="mt-5 h-px bg-line" />

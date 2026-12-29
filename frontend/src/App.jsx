@@ -22,6 +22,8 @@ import { desktopBridge, isDesktop } from "./ui/desktopBridge";
 import ThemeToggle from "./ui/ThemeToggle";
 import { useToast } from "./ui/toast";
 
+const STOP_FAILED = "The agent did not stop. Try again, or close Nexus AI and open it again.";
+
 const TABS = [
   { value: "chat", label: "Chat", icon: HiOutlineChatBubbleLeftRight },
   { value: "cookbook", label: "Cookbook", icon: HiOutlineCpuChip },
@@ -126,8 +128,22 @@ function App() {
   // the app goes straight to its own session check.
   const [servicesReady, setServicesReady] = useState(!isDesktop());
 
+  const [stopping, setStopping] = useState(false);
+  const [stopError, setStopError] = useState("");
+  // Sign-in and Stop agent exclude each other and themselves, also for a call
+  // that arrives before the next render.
+  const authBusy = useRef(false);
+  const shownWarning = useRef("");
+
   // Memoised so the gate's own effect does not re-fire on every render of App.
-  const handleServicesReady = useCallback(() => setServicesReady(true), []);
+  const handleServicesReady = useCallback(
+    (warning = "") => {
+      if (warning && warning !== shownWarning.current) toast.error("Cookbook unavailable", warning);
+      shownWarning.current = warning;
+      setServicesReady(true);
+    },
+    [toast]
+  );
 
   useEffect(() => {
     // Desktop: wait until the gateway answers before asking who the user is.
@@ -151,7 +167,9 @@ function App() {
   }, [dispatch, servicesReady]);
 
   const handleLogin = async () => {
-    if (loggingIn) return; // prevent cancelled-popup-request from double click
+    if (authBusy.current) return; // prevent cancelled-popup-request from double click
+    authBusy.current = true;
+    setStopError("");
     setLoginPhase(isDesktop() ? "browser" : "finishing");
     try {
       let idToken;
@@ -215,6 +233,7 @@ function App() {
           : `Check the popup blocker and your network, then try again. (${err.code || err.message})`
       );
     } finally {
+      authBusy.current = false;
       setLoginPhase("idle");
     }
   };
@@ -224,6 +243,30 @@ function App() {
       await desktopBridge?.cancelSignIn?.();
     } catch {
       // The pending call resolves as cancelled; nothing else to do here.
+    }
+  };
+
+  // Stops the agent only. Success returns to the start screen, and the next
+  // Start checks the session as the first one did.
+  const handleStopAgent = async () => {
+    if (authBusy.current) return;
+    authBusy.current = true;
+    setStopping(true);
+    setStopError("");
+    try {
+      const result = await desktopBridge.stopServices();
+      if (result?.ok) {
+        shownWarning.current = "";
+        setBooting(true);
+        setServicesReady(false);
+      } else {
+        setStopError(STOP_FAILED);
+      }
+    } catch {
+      setStopError(STOP_FAILED);
+    } finally {
+      authBusy.current = false;
+      setStopping(false);
     }
   };
 
@@ -255,6 +298,9 @@ function App() {
         loggingIn={loggingIn}
         waitingForBrowser={loginPhase === "browser"}
         desktop={isDesktop()}
+        onStopAgent={window.__TAURI_INTERNALS__ ? handleStopAgent : undefined}
+        stopping={stopping}
+        stopError={stopError}
       />
     );
   }

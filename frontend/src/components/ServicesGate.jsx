@@ -19,6 +19,19 @@ function failureMessage(error) {
   return error?.message || "The desktop bridge did not respond.";
 }
 
+// A ready answer can still carry the native Cookbook warning, and this screen
+// is gone as soon as it is ready. Only the known sentences are passed on.
+function cookbookWarning(detail) {
+  const reason = /Cookbook forwarding is disabled: (.*)$/.exec(detail || "")?.[1];
+  if (/^Another program is using port \d+\.$/.test(reason)) {
+    return `${reason} Chat and sign-in still work. Free the port, then restart Nexus AI.`;
+  }
+  if (reason === "The Cookbook service could not start.") {
+    return `${reason} Chat and sign-in still work. Restart Nexus AI to try again.`;
+  }
+  return "";
+}
+
 export default function ServicesGate({ onReady }) {
   const [status, setStatus] = useState({ reachable: false, detail: "", projectFolder: null });
   const [busy, setBusy] = useState(false);
@@ -29,7 +42,7 @@ export default function ServicesGate({ onReady }) {
     try {
       const result = await desktopBridge.status();
       setStatus(result);
-      if (result.reachable) onReady?.();
+      if (result.reachable) onReady?.(cookbookWarning(result.detail));
       return result;
     } catch (failure) {
       setError(failureMessage(failure));
@@ -83,7 +96,7 @@ export default function ServicesGate({ onReady }) {
         // the message the timeout reports.
         setStatus((current) => ({ ...current, detail: lastDetail }));
         if (result.reachable) {
-          onReady?.();
+          onReady?.(cookbookWarning(result.detail));
           return;
         }
       }

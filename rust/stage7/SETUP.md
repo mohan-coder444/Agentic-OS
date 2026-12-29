@@ -32,7 +32,11 @@ a small Microsoft download and needs internet.
 
 Setup exit codes: 0 done, 1 cancelled, 2 Nexus or another setup is running,
 3 refused before changing anything (the message says why), 4 the update or
-removal failed and any previous version is kept.
+removal did not finish (read the message, then run Setup or uninstall again).
+
+Setup leaves an existing **Nexus AI Desktop** shortcut, on the desktop or in the
+Start menu, as it is. If you already had one, check that its target is in the
+install folder above.
 
 ## The project folder
 
@@ -127,8 +131,10 @@ blocked and the last accepted project stays.
 
 ## Ports and the Cookbook warning
 
-Nexus uses 8001 to 8007 on this PC. It never stops another program that holds
-one; the message names the port. Free it and press **Start services** again.
+Nexus uses 4321 and 8001 to 8007 on this PC. It never stops another program
+that holds one, and the message names the port. If 4321 is taken, the app does
+not open: free the port and start it again. For 8001 to 8007, free the port and
+press **Start services** again.
 
 If 8004 or 8006 is taken, sign-in and chat still work and a short warning says
 the Cookbook is off. Free the port, then press **Stop agent** on the sign-in
@@ -155,7 +161,7 @@ Before installing, keep a copy of the Stage 5 program together with its
    the ports are free. This should list nothing:
 
    ```powershell
-   Get-NetTCPConnection -State Listen | Where-Object { $_.LocalPort -ge 8001 -and $_.LocalPort -le 8007 }
+   Get-NetTCPConnection -State Listen | Where-Object { $_.LocalPort -eq 4321 -or ($_.LocalPort -ge 8001 -and $_.LocalPort -le 8007) }
    ```
 
 3. Start the preserved Stage 5 program, with its sidecar beside it, and use the

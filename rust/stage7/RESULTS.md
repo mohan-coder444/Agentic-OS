@@ -44,6 +44,10 @@ All are unsigned, x64, built with Node 22.24.0 and Tauri CLI 2.11.4. They are in
 | `current-c36ef09-4d509946` (synthetic) | 1.0.1 | 53657539 | `96c99450c6c649882d4e5f305079bd24b6264a2e648cd81709aef5a400c25f52` | 17973 / 302491540 |
 | `earlier-c36ef09-2b0ad461` (synthetic) | 1.0.0 | 53657731 | `c06b4b2485286bcecede182652eece9dc4cf159cbe4b46a465e4f03246848a59` | 17974 / 302491633 |
 
+**Never run `C:\nexus-target\stage7-out\local-test-1.0.1\Nexus-AI-Setup.exe`.** It is an early build from `722b2a2`, made before the installer's safeguards, with the same file name and install folder as the real setup. It can close a running Nexus AI, including the Stage 5 app, and with `/S` it does so without asking. Its uninstaller has a box that deletes `%APPDATA%\com.nexusai.desktop` and `%LOCALAPPDATA%\com.nexusai.desktop`, which holds the web profile Stage 5 uses.
+
+Use only the three folders in the table, or their copies in the kits below. `current-3776279-139b80ca` is superseded. Deleting or renaming any of these folders needs the owner's approval.
+
 - Each passed an independent check of checksums, build record, every archive entry, both manifest copies and the upgrade marker.
 - The bundled WebView2 bootstrapper has a valid Microsoft signature (SHA-256 `63e5bf691a7ef836950a28ab98dca63a0572bdadabe15a69588e61cf7f1812a1`).
 - Secret scans of the outputs and build logs had no findings.
@@ -84,7 +88,7 @@ What you would notice:
 | Limit | Effect |
 |---|---|
 | Unsigned installer | Windows may show a SmartScreen warning. |
-| Recovery checks that files exist, not their contents | A power cut near the file swap could leave short or empty files. Running setup again replaces them. |
+| Recovery checks that files exist, not their contents | A power cut near the file swap could leave short or empty files. Running the same setup again should replace program files. If `install-manifest.txt` is damaged or missing, Setup refuses (exit 3): move the install folder away and run it again. Neither case has been tried. |
 | Any unlisted file in the install folder, including `desktop.ini` | Setup refuses to upgrade or repair (exit 3) and names the file. |
 | User folder name over 34 characters | Setup refuses to install. |
 | Old version folder cannot be removed after an update | The first run still exits 0. A later setup exits 4 and names the folder. |
@@ -99,8 +103,9 @@ What affects the next change:
 - Stage 6 (key server) stays paused at `8aa4ae0`. Do not share this build with friends before it passes.
 - The updated `frontend/scripts/smoke-tauri.mjs` and `testkit/check-install.ps1` have never run end to end.
 - The personal build accepts `KEY= # comment` as a value (`rust/stage7/build-installer.mjs:208-213`), and no test covers the `personal` wiring into publication.
-- A duplicate `NEXUS_SERVICE_KEY` line in the project `.env` is not handled (`desktop/src-tauri/src/services.rs:1104-1114`).
-- The release exe under `C:\nexus-target\stage3\stage7` holds the public web configuration until the next build.
+- With two `NEXUS_SERVICE_KEY` lines in the project `.env`, Start checks the first and the loader uses the last (`desktop/src-tauri/src/services.rs:1037-1097`, `desktop/src-tauri/src/gateway/config.rs:147-171`). Keep one line.
+- The public web configuration is also in the release exe and the 1.0.1 bundled setup under `C:\nexus-target\stage3\stage7`, until the next build, and in `kit-c36ef09-b2465c44\release`.
+- `testkit/CHECKLIST.md` calls a repair the remedy for a short file. That does not cover a damaged `install-manifest.txt`. The checklist is unchanged so that it matches the built kits.
 
 Found during Stage 7, older than it and unchanged (static trace, nothing run):
 

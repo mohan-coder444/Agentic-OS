@@ -117,7 +117,9 @@ What looks different: an image or other resource on a plain `http:` address no l
 
 **No popup windows** (`desktop/src-tauri/src/window.rs`). The app used to open its own window for `*.firebaseapp.com`, `accounts.google.com` and its own address. That window shared the session cookie and had no policy and no navigation guard, so one click on a link in model output could send the cookie to another `localhost` port. Every new window is now refused. Web links, including those two hosts, open in the system browser; the app's own addresses do nothing. Desktop sign-in already runs in the system browser.
 
-**Link guard** (`desktop/src-tauri/src/bridge.js`). Alt+click on a link downloaded it from inside the app, with the session cookie, to any `localhost` port, and an `https:` link could redirect there. "Save link as" was expected to do the same. In the app page, every click on a link that leaves the app (plain, Alt, Ctrl, Shift, middle or keyboard) now hands the address to the system browser once, and the webview requests nothing. Those links have no right-click menu, so no "Save link as" and no "Copy link". In the HTML and artifact previews every Alt+click is cancelled, links and form buttons alike, and links away from the app have no menu. App, `blob:` and `data:` links behave as before.
+**Link guard** (`desktop/src-tauri/src/bridge.js`). Alt+click on a link downloaded it from inside the app, with the session cookie, to any `localhost` port, and an `https:` link could redirect there. "Save link as" was expected to do the same. In the app page, every click on a link that leaves the app (plain, Alt, Ctrl, Shift, middle or keyboard) now hands the address to the system browser once, and the webview requests nothing. Those links have no right-click menu, so no "Save link as" and no "Copy link". In the HTML and artifact previews every Alt+click is cancelled, links and form buttons alike, and there is no right-click menu at all. The guard is put back when a preview rewrites itself with `document.open` or `document.write`. App, `blob:` and `data:` links behave as before.
+
+This guards against accidental or casual misuse. A page running its own script inside a preview may still find a way around it. The real fix is to stop authenticating the gateway with a cookie shared across `localhost` ports, which is not planned in this stage.
 
 **Session cookie and port 8005** (`desktop/src-tauri/src/session.rs`). The cookie is sent only while the app's own gateway server is bound there, checked before connecting and again before sending.
 
@@ -131,7 +133,7 @@ The policy was also checked offline in headless Chrome, with the frontend built 
 | Hostile content, with the policy | No plain `http:` or `ws:` request reached it. `https://localhost` subresource requests did, without the cookie |
 | Ordinary chat, previews, code editor, Cookbook tab, sign-in screen | No policy violations |
 
-`frontend/scripts/link-guard.test.mjs` (`npm run test:links`) runs the real `bridge.js` in headless Chrome and Edge against a second loopback listener. 5 tests pass in each. Against the old `bridge.js`, 4 of them fail in Chrome, with the cookie arriving from a link click and from a form button in a preview.
+`frontend/scripts/link-guard.test.mjs` (`npm run test:links`) runs the real `bridge.js` in headless Chrome and Edge against a second loopback listener. 7 tests pass in each. Without any guard, the cookie arrived from a link click and from a form button in a preview.
 
 Not checked: nothing ran in WebView2 or the installed app, against the real gateway, or with real Google sign-in. Sign-in itself happens in the system browser on a separate page whose policy did not change.
 

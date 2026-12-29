@@ -30,8 +30,8 @@ use nexus_desktop::core::vectors::VectorStore;
 use nexus_desktop::core::vectors::routes::COLLECTION;
 use nexus_desktop::gateway::{Gateway, serve_gateway};
 use nexus_desktop::policy::{
-    APP_DOCUMENT, APP_ORIGIN, Leases, MAIN, WindowLease, WindowOpen, is_allowed_navigation,
-    resolve_window_open, revokes_on_process_failure,
+    APP_DOCUMENT, APP_ORIGIN, Leases, MAIN, WindowLease, is_allowed_navigation,
+    revokes_on_process_failure,
 };
 use nexus_desktop::server::Server;
 use nexus_desktop::services::{
@@ -41,7 +41,7 @@ use nexus_desktop::services::{
     with_agent_details,
 };
 use nexus_desktop::sidecar::{STOP_BOUND, Sidecar, SidecarError, Ticket};
-use nexus_desktop::signin::SignIn;
+use nexus_desktop::signin::{SignIn, browser_target};
 
 const DENIED: &str = "The desktop bridge is not available in this window.";
 const SHUTDOWN_BOUND: Duration = Duration::from_secs(3);
@@ -743,20 +743,13 @@ fn create_main(
                 let _ = window.show();
             }
         })
-        .on_new_window(
-            |url, _| match resolve_window_open(url.as_str(), APP_ORIGIN) {
-                // Firebase reads the credential back through window.opener, so
-                // the popup is allowed rather than denied. It is WebView2's own
-                // window and has no IPC.
-                WindowOpen::App | WindowOpen::ThirdParty => NewWindowResponse::Allow,
-                WindowOpen::External { launch_externally } => {
-                    if launch_externally {
-                        open_external(url.as_str());
-                    }
-                    NewWindowResponse::Deny
-                }
-            },
-        )
+        // Never a second window of the app's own (see `browser_target`).
+        .on_new_window(|url, _| {
+            if let Some(target) = browser_target(url.as_str(), APP_ORIGIN) {
+                open_external(target);
+            }
+            NewWindowResponse::Deny
+        })
         .on_download(|webview, event| match event {
             DownloadEvent::Requested { destination, .. } => {
                 match save_as(&webview.window(), destination) {
@@ -998,7 +991,7 @@ fn watch_renderer(
     Ok(())
 }
 
-// Only an http(s) URL ever reaches this (WindowOpen::External). The shell
+// Only an http(s) URL ever reaches this (`browser_target`). The shell
 // call itself lives with the sign-in launcher, which falls back to the
 // default browser the same way.
 fn open_external(url: &str) {

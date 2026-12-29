@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tokio::sync::oneshot;
 
-use crate::policy::{WindowLease, base64url, constant_time_eq};
+use crate::policy::{WindowLease, WindowOpen, base64url, constant_time_eq, resolve_window_open};
 use crate::server::SIGN_IN_PAGE;
 
 /// The largest handoff body the loopback callback accepts, as in RC3.
@@ -235,6 +235,20 @@ pub fn open_sign_in_browser(
         (host.open_default)(url)
     } else {
         Ok(())
+    }
+}
+
+/// What the OS browser gets when the page asks for a new window, if anything.
+/// The app opens no second window: one would share the session cookie and have
+/// no navigation guard, so any page in it could send the cookie to another
+/// localhost port. Sign-in runs in the real browser and needs none. The app's
+/// own URLs go nowhere: nothing in the UI opens one, and the browser has no
+/// session for it.
+pub fn browser_target<'a>(url: &'a str, app_origin: &str) -> Option<&'a str> {
+    match resolve_window_open(url, app_origin) {
+        WindowOpen::App => None,
+        WindowOpen::ThirdParty => Some(url),
+        WindowOpen::External { launch_externally } => launch_externally.then_some(url),
     }
 }
 

@@ -841,24 +841,9 @@ async function main() {
     step("foreign navigation is blocked", page.url() === APP_DOCUMENT, page.url());
     const opened = await page.evaluate(() => window.open("file:///C:/Windows/") === null);
     step("non-http popup is denied", opened);
-    const popupPage = page.context().waitForEvent("page", { timeout: 10000 }).catch(() => null);
-    await page.evaluate(() => {
-      window.__smokePopup = window.open("/index.html", "_blank", "width=520,height=640");
-    });
-    const popup = await popupPage;
-    if (popup) {
-      await popup.waitForLoadState().catch(() => {});
-      const inPopup = await popup.evaluate(() => ({
-        nexus: typeof window.nexus,
-        internals: typeof window.__TAURI_INTERNALS__,
-        opener: window.opener !== null,
-      }));
-      step("app popup opens with a live opener", inPopup.opener, JSON.stringify(inPopup));
-      step("app popup has no bridge or IPC", inPopup.nexus === "undefined" && inPopup.internals === "undefined");
-      await page.evaluate(() => window.__smokePopup?.close());
-    } else {
-      step("app popup opens", false, "no popup target appeared");
-    }
+    const popupPage = page.context().waitForEvent("page", { timeout: 5000 }).catch(() => null);
+    const refused = await page.evaluate(() => window.open("/index.html", "_blank", "width=520,height=640") === null);
+    step("app popup is denied", refused && (await popupPage) === null);
 
     phase("download");
     // Blob download through the native Save As.

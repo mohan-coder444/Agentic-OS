@@ -13,11 +13,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use nexus_desktop::policy::{APP_DOCUMENT, Leases, MAIN, WindowLease};
+use nexus_desktop::policy::{APP_DOCUMENT, APP_ORIGIN, Leases, MAIN, WindowLease};
 use nexus_desktop::server::{Assets, Callback, SIGN_IN_CALLBACK, serve_on};
 use nexus_desktop::session::{SESSION_TIMEOUT, owner_from_response, resolve_owner_at};
 use nexus_desktop::signin::{
-    BrowserHost, BrowserLauncher, LaunchError, Outcome, SignIn, chrome_candidates,
+    BrowserHost, BrowserLauncher, LaunchError, Outcome, SignIn, browser_target, chrome_candidates,
     open_sign_in_browser,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1118,4 +1118,26 @@ async fn session_times_out_and_never_requests_with_a_stale_lease_or_bad_cookie()
     );
     assert_eq!(gateway.hits(), 0, "no request for a stale lease");
     gateway.stop().await;
+}
+
+// --- windows the page asks for ----------------------------------------------
+
+#[test]
+fn web_links_go_to_the_browser_and_app_urls_go_nowhere() {
+    for url in [
+        "https://x-attacker.firebaseapp.com/r.pdf?s3.amazonaws.com",
+        "https://accounts.google.com/o/oauth2/auth",
+        "https://bucket.s3.amazonaws.com/a.pdf",
+        "https://huggingface.co/org/model",
+    ] {
+        assert_eq!(browser_target(url, APP_ORIGIN), Some(url), "{url}");
+    }
+    for url in [
+        "http://localhost:4321/index.html",
+        "blob:http://localhost:4321/0f6c",
+        "file:///C:/Windows/",
+        "about:blank",
+    ] {
+        assert_eq!(browser_target(url, APP_ORIGIN), None, "{url}");
+    }
 }

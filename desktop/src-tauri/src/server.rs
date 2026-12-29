@@ -34,8 +34,10 @@ frame-src https:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 /// there (Markdown, and `srcdoc` previews, which inherit it), and the session
 /// cookie is for `localhost` on every port. So nothing may be fetched over
 /// plain http or ws except the gateway and Tauri's IPC. The rest stays open:
-/// previews need inline, eval and https sources, and `https:` on localhost is
-/// another site to an http page, so the cookie stays behind.
+/// previews need inline, eval and https sources. `https:` on localhost is
+/// another site to an http page, so subresources there get no cookie; a
+/// top-level navigation would, and only `on_navigation` (window.rs) stops it.
+/// This header covers no other window, so the app opens none.
 pub const APP_CSP: &str = "default-src 'self' https: data: blob: 'unsafe-inline' 'unsafe-eval'; \
 connect-src 'self' http://localhost:8005 https: wss: data: blob: ipc: http://ipc.localhost; \
 form-action 'self' https:";

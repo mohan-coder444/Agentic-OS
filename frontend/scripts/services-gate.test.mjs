@@ -624,6 +624,27 @@ runCase("only the Tauri signed-out screen offers Stop agent", async () => {
   assertEqual(web.tree.props.onStopAgent, undefined, "not in the browser");
 });
 
+// The page body never scrolls (index.css), so a signed-out screen taller than
+// the window needs its own scroll area or its buttons cannot be reached.
+runCase("only the Tauri signed-out screen scrolls inside the window", async () => {
+  const rootClass = async (options) => {
+    const screen = await signedOut(options);
+    const { Component, mount } = await importComponent("./components/AuthScreen.jsx");
+    return mount(Component, screen.tree.props)().props.className;
+  };
+  const unchanged = "relative flex min-h-[100dvh] flex-col overflow-hidden bg-bg text-ink";
+  assertEqual(await rootClass({ tauri: false }), unchanged, "Electron root");
+  assertEqual(await rootClass({ tauri: false, bridge: null }), unchanged, "browser root");
+
+  const tauri = (await rootClass()).split(" ");
+  for (const name of ["h-[100dvh]", "overflow-y-auto", "overflow-x-hidden"]) {
+    assert(tauri.includes(name), `Tauri root has ${name}`);
+  }
+  for (const name of ["min-h-[100dvh]", "overflow-hidden"]) {
+    assert(!tauri.includes(name), `Tauri root drops ${name}`);
+  }
+});
+
 runCase("AuthScreen draws the Stop agent control in every state", async () => {
   await world();
   const { Component, mount } = await importComponent("./components/AuthScreen.jsx");

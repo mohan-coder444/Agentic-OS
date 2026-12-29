@@ -43,7 +43,14 @@ export default function AuthScreen({
   stopError = "",
 }) {
   return (
-    <div className="relative flex min-h-[100dvh] flex-col overflow-hidden bg-bg text-ink">
+    <div
+      className={
+        // The page body does not scroll, so the small Tauri window needs its own scroll area.
+        window.__TAURI_INTERNALS__
+          ? "relative flex h-[100dvh] flex-col overflow-x-hidden overflow-y-auto bg-bg text-ink"
+          : "relative flex min-h-[100dvh] flex-col overflow-hidden bg-bg text-ink"
+      }
+    >
       <div className="grain" aria-hidden="true" />
       <div className="ambient" aria-hidden="true" />
 

@@ -11,6 +11,55 @@
 (() => {
   "use strict";
   const APP_DOCUMENT = "http://localhost:4321/";
+
+  // Link guard, for the app document and the previews in it. Alt+click and
+  // "Save link as" download a link from inside this webview, with the session
+  // cookie, and any other localhost port receives it. So a link that leaves the
+  // app is opened in a new window (the shell hands that to the system browser)
+  // and gets no context menu. The host in the link proves nothing, because an
+  // https address can redirect to localhost.
+  const APP_ORIGIN = new URL(APP_DOCUMENT).origin;
+  const XLINK = "http://www.w3.org/1999/xlink";
+  const linkOut = (event) => {
+    for (const node of event.composedPath()) {
+      if (node.localName !== "a" && node.localName !== "area") continue;
+      const href = node.getAttribute("href") ?? node.getAttributeNS(XLINK, "href");
+      if (href === null) continue;
+      try {
+        const url = new URL(href, node.baseURI);
+        const web = url.protocol === "http:" || url.protocol === "https:";
+        return web && url.origin !== APP_ORIGIN ? url.href : null;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  };
+  const guardClick = (event) => {
+    if (event.button > 1) return;
+    // A preview cannot open windows, so its plain clicks are left alone. Every
+    // Alt+click in it is cancelled: a submit button downloads too.
+    if (window.top !== window) {
+      if (event.altKey) event.preventDefault();
+      return;
+    }
+    const url = linkOut(event);
+    if (url === null) return;
+    event.preventDefault();
+    window.open(url, "_blank", "noopener,noreferrer");
+  };
+  // Registered at document creation, in the capture phase, so no page script
+  // runs before it.
+  window.addEventListener("click", guardClick, true);
+  window.addEventListener("auxclick", guardClick, true);
+  window.addEventListener(
+    "contextmenu",
+    (event) => {
+      if (linkOut(event) !== null) event.preventDefault();
+    },
+    true
+  );
+
   if (window.top !== window || window.location.href !== APP_DOCUMENT) return;
   const internals = window.__TAURI_INTERNALS__;
   if (!internals || typeof internals.invoke !== "function") return;

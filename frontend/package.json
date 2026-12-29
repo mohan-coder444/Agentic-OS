@@ -12,6 +12,7 @@
     "test:cookbook": "node --test scripts/cookbook-ui.test.mjs",
     "test:errors": "node --test scripts/agent-error.test.mjs",
     "test:gate": "node scripts/services-gate.test.mjs",
+    "test:links": "node --test scripts/link-guard.test.mjs",
     "test:session": "node --test scripts/session-interceptor.test.mjs",
     "verify:access": "node scripts/verify-access-control.mjs",
     "verify:input": "node scripts/verify-input.mjs"

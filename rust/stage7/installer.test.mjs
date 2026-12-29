@@ -978,6 +978,9 @@ test("never_kills_or_offers_data_deletion", () => {
     // Shared with the live app: removing it would remove that app's jump list.
     assert.doesNotMatch(code(text), /DeleteAppUserModelId/);
     assert.doesNotMatch(code(text), /REBOOTOK|\/REBOOT\b/);
+    // No data folder is named at all: per-user paths stay under Programs.
+    assert.equal(code(text).match(/\$(?:APPDATA|LOCALAPPDATA)(?!\\Programs\b|")[^\n]*/g), null);
+    assert.doesNotMatch(code(text), /com\.nexusai|Nexus AI\\/i);
   }
 });
 
@@ -1060,17 +1063,33 @@ test("payload_is_extracted_beside_then_swapped", () => {
 });
 
 test("the_transaction_is_recorded_before_extraction_and_cleared_last", () => {
-  // Lists first, then the values, and the phase last: a phase implies both.
+  // The values first, as they show ".setup" is ours; then the lists, on disk;
+  // and the phase last: a phase implies both.
   inOrder(body(safety(), "NexusBeginTransaction"), [
-    /new\.manifest/,
-    /old\.manifest/,
+    // Someone else's files are neither overwritten nor later taken for ours.
+    /\$\{FileExists\} "\$\{NEXUS_SETUP\}\\new\.manifest"\n\s*\$\{OrIf\} \$\{FileExists\} "\$\{NEXUS_SETUP\}\\old\.manifest"\n\s*!insertmacro NexusFail 3 /,
     /"NewVersion"/,
+    /"OldVersion" "\$NexusOwnedVersion"/,
     /"NewDigest"/,
     /"OldDigest"/,
+    /RegFlushKey/,
+    /CreateDirectory "\$\{NEXUS_SETUP\}"/,
+    /new\.manifest"\n\s*System::Call 'kernel32::CopyFileW\(w r0, w r1, i 1\)/,
+    /StrCpy \$0 \$1\n\s*Call NexusFlush/,
+    /old\.manifest"\n\s*System::Call 'kernel32::CopyFileW\(w r0, w r1, i 1\)/,
+    /StrCpy \$0 \$1\n\s*Call NexusFlush/,
     /StrCpy \$0 "extract"\n\s*Call NexusSetPhase/,
   ]);
+  inOrder(body(safety(), "NexusFlush"), [/SetFileAttributes \$0 NORMAL/, /CreateFileW\(w r0, i 0x40000000/, /FlushFileBuffers/, /!insertmacro NexusFail 4 /]);
   inOrder(body(safety(), "NexusSetPhase"), [/WriteRegStr HKCU "\$\{NEXUS_TXKEY\}" "Phase" \$0/, /RegFlushKey/]);
-  inOrder(body(safety(), "NexusEndTransaction"), [/DeleteRegKey HKCU "\$\{NEXUS_TXKEY\}"/, /new\.manifest/, /RMDir "\$\{NEXUS_SETUP\}"/]);
+  inOrder(body(safety(), "NexusEndTransaction"), [
+    /ReadRegStr \$0 HKCU "\$\{NEXUS_TXKEY\}" "NewVersion"\n\s*\$\{If\} \$0 == ""\n\s*Return/,
+    /DeleteRegValue HKCU "\$\{NEXUS_TXKEY\}" "Phase"/,
+    /RegFlushKey/,
+    /new\.manifest/,
+    /RMDir "\$\{NEXUS_SETUP\}"/,
+    /DeleteRegKey HKCU "\$\{NEXUS_TXKEY\}"/,
+  ]);
   const recover = body(safety(), "RecoverInterrupted");
   inOrder(recover, [
     /ReadRegStr \$0 HKCU "\$\{NEXUS_TXKEY\}" "Phase"/,
@@ -1084,7 +1103,8 @@ test("the_transaction_is_recorded_before_extraction_and_cleared_last", () => {
     /Call \$\{un\}NexusRetireOld/,
     /Call \$\{un\}NexusEndTransaction/,
   ]);
-  assert.match(body(safety(), "NexusOpenList"), /Call \$\{un\}NexusHash\n\s*\$\{If\} \$1 == ""\n\s*\$\{OrIf\} \$1 != \$3/);
+  assert.match(body(safety(), "NexusTryOpenList"), /Call \$\{un\}NexusHash\n\s*\$\{If\} \$1 == ""\n\s*\$\{OrIf\} \$1 != \$3/);
+  inOrder(body(safety(), "NexusOpenList"), [/Call \$\{un\}NexusTryOpenList/, /!insertmacro NexusFail 3 /]);
 });
 
 test("downgrade_is_refused", () => {
@@ -1164,4 +1184,140 @@ test("safety_code_adds_no_files_and_the_template_requires_it", () => {
   inOrder(template(), [/!define ESTIMATEDSIZE/, /\{\{#if installer_hooks\}\}\n!include "\{\{installer_hooks\}\}"\n\{\{else\}\}\n\s*!error/]);
   // The private plugin folder, not a name anyone can plant a file under.
   assert.doesNotMatch(template(), /\$TEMP\\MicrosoftEdge/);
+});
+
+// Static text and ordering checks, like the rest of the NSIS tests here.
+test("an_incomplete_replacement_is_not_committed", () => {
+  inOrder(body(safety(), "RecoverInterrupted"), [
+    /StrCpy \$NexusRoot "\$INSTDIR"\n/,
+    /Call \$\{un\}NexusCheckTree\n\s*Call \$\{un\}CheckComplete\n/,
+    /\$\{If\} \$NexusBad != ""\n\s*\$\{OrIf\} \$1 != \$NexusNewDigest\n/,
+    /\$\{IfNot\} \$\{FileExists\} "\$\{NEXUS_OLD\}\\\*\.\*"\n\s*\$\{AndIf\} \$1 != \$NexusNewDigest\n\s*\$\{If\} \$NexusOldDigest != ""\n\s*\$\{OrIf\} \$1 != ""\n\s*!insertmacro NexusFail 3 /,
+    // Back to ".new" when there is a version to restore or none was installed.
+    /\$\{If\} \$\{FileExists\} "\$\{NEXUS_OLD\}\\\*\.\*"\n\s*\$\{OrIf\} \$NexusOldDigest == ""\n\s*StrCpy \$0 "\$INSTDIR"\n\s*StrCpy \$1 "\$\{NEXUS_NEW\}"/,
+    /Call \$\{un\}NexusRegister\n/,
+  ]);
+  assert.match(body(safety(), "CheckComplete"), /StrCpy \$0 "\$NexusRoot\\\$8"/);
+  inOrder(body(template(), "Install", "Section"), [/StrCpy \$NexusRoot "\$INSTDIR\.new"\n\s*Call CheckComplete/, /Call SwapPayload/]);
+});
+
+test("a_restored_version_is_registered_again", () => {
+  inOrder(body(safety(), "RecoverInterrupted"), [
+    /StrCpy \$0 "\$\{NEXUS_OLD\}"\n\s*StrCpy \$1 "\$INSTDIR"\n\s*Call \$\{un\}NexusRename/,
+    /\$\{If\} \$NexusOldDigest != ""\n\s*Call \$\{un\}NexusRegisterPrevious/,
+    /\$\{ElseIfNot\} \$\{FileExists\} "\$INSTDIR"[\s\S]*?\$R2 != "foreign"\n\s*DeleteRegKey HKCU "\$\{UNINSTKEY\}"/,
+    /Call \$\{un\}RemoveByManifest/,
+  ]);
+  inOrder(body(safety(), "NexusRegisterPrevious"), [
+    /ReadRegStr \$NexusNewVersion HKCU "\$\{NEXUS_TXKEY\}" "OldVersion"/,
+    // Only over our own entry, and only when the restored list is the old one.
+    /\$\{If\} \$1 != \$NexusOldDigest\n\s*\$\{OrIf\} \$R2 == "foreign"\n\s*Return/,
+    /StrCpy \$NexusNewDigest \$NexusOldDigest\n\s*Call \$\{un\}NexusRegister/,
+  ]);
+});
+
+test("an_empty_old_digest_matches_nothing", () => {
+  assert.match(
+    body(safety(), "RecoverInterrupted"),
+    /\$\{If\} \$1 == \$NexusOldDigest\n\s*\$\{AndIf\} \$NexusOldDigest != ""\n\s*\$\{AndIf\} \$1 != \$NexusNewDigest/
+  );
+});
+
+test("a_leftover_after_the_commit_does_not_block_uninstall", () => {
+  const recover = body(safety(), "RecoverInterrupted");
+  assert.match(
+    recover,
+    /\$\{If\} \$NexusPhase != "committed"\n\s*\$\{AndIf\} \$\{FileExists\} "\$\{NEXUS_OLD\}\\\*\.\*"\n\s*StrCpy \$0 "\$\{NEXUS_SETUP\}\\old\.manifest"/
+  );
+  inOrder(recover, [
+    /Call \$\{un\}NexusRetireOld\n\s*\$\{If\} \$NexusBad != ""\n\s*!if "\$\{un\}" == ""\n\s*!insertmacro NexusFail 4 /,
+    /!else\n\s*DetailPrint [^\n]*\n\s*Return\n\s*!endif/,
+    /Call \$\{un\}NexusEndTransaction/,
+  ]);
+});
+
+test("cleanup_after_the_commit_cannot_report_that_nothing_changed", () => {
+  for (const name of ["NexusRetireOld", "NexusTryOpenList", "NexusLoadList", "NexusWalk", "RemoveByManifest"]) {
+    assert.doesNotMatch(body(safety(), name), /NexusFail|Quit|NexusOpenList|NexusCheckTree|NexusRequirePlainDir/, name);
+  }
+  inOrder(body(safety(), "NexusRetireOld"), [
+    /Call \$\{un\}NexusTryOpenList/,
+    /& 0x410/,
+    /Call \$\{un\}NexusWalk/,
+    /Call \$\{un\}RemoveByManifest/,
+  ]);
+});
+
+test("one_lock_is_taken_before_anything_is_changed", () => {
+  for (const [name, lock] of [[".onInit", "Call NexusLock"], ["un.onInit", "Call un.NexusLock"]]) {
+    const before = body(template(), name).split(lock);
+    assert.equal(before.length, 2, name);
+    assert.doesNotMatch(before[0], WRITES, name);
+  }
+  inOrder(body(safety(), "NexusLock"), [
+    /CreateMutexW\(p 0, i 0, w "Global\\NexusAIDesktopSetup"\)/,
+    /\$1 = 183\n\s*!insertmacro NexusFail 2 /,
+  ]);
+});
+
+test("foreign_folders_registrations_and_links_are_refused", () => {
+  inOrder(body(safety(), "NexusClearRemnant"), [
+    /StrCmp \$9 "uninstall\.exe" 0 foreign\n\s*ReadRegStr \$1 HKCU "\$\{MANUPRODUCTKEY\}" ""\n\s*StrCmp \$1 "\$INSTDIR" 0 foreign/,
+    /foreign:\n\s*!insertmacro NexusFail 3 /,
+    /Delete "\$INSTDIR\\uninstall\.exe"\n\s*RMDir "\$INSTDIR"/,
+  ]);
+  inOrder(body(safety(), "NexusReadRegistration"), [
+    /StrCpy \$R2 "foreign"/,
+    /\$3 != "\$\{PRODUCTNAME\}"\n\s*Goto done/,
+    /\$4 != '"\$INSTDIR"'\n\s*Goto done/,
+    /\$5 != '"\$INSTDIR\\uninstall\.exe"'\n\s*Goto done/,
+    /StrCpy \$R2 "partial"/,
+  ]);
+  const checked = body(safety(), "NexusCheckLocations").matchAll(/StrCpy \$0 "([^"]+)"\n\s*Call \$\{un\}NexusRequirePlainDir/g);
+  assert.deepEqual(
+    [...checked].map((match) => match[1]),
+    ["$LOCALAPPDATA", "$LOCALAPPDATA\\Programs", "$INSTDIR", "${NEXUS_NEW}", "${NEXUS_OLD}", "${NEXUS_SETUP}"]
+  );
+});
+
+test("shortcuts_and_the_run_value_are_removed_only_when_ours", () => {
+  const section = body(template(), "Uninstall", "Section").split("\n").map((line) => line.trim()).join("\n");
+  for (const path of ["$SMPROGRAMS\\${PRODUCTNAME}.lnk", "$DESKTOP\\${PRODUCTNAME}.lnk"]) {
+    const guarded = [
+      `!insertmacro IsShortcutTarget "${path}" "$INSTDIR\\\${MAINBINARYNAME}.exe"`,
+      "Pop $0",
+      "${If} $0 = 1",
+      `!insertmacro UnpinShortcut "${path}"`,
+      `Delete "${path}"`,
+      "${EndIf}",
+    ].join("\n");
+    assert.ok(section.includes(guarded), path);
+  }
+  assert.equal(section.match(/^Delete /gm).length, 2);
+  const run = '"Software\\Microsoft\\Windows\\CurrentVersion\\Run" "${PRODUCTNAME}"';
+  assert.ok(
+    section.includes(
+      [`ReadRegStr $0 HKCU ${run}`, "StrCpy $1 '\"$INSTDIR\\'", "StrLen $2 $1", "StrCpy $3 $0 $2", "${If} $3 == $1", `DeleteRegValue HKCU ${run}`, "${EndIf}"].join("\n")
+    )
+  );
+  assert.equal(section.match(/^DeleteRegValue /gm).length, 1);
+});
+
+test("recovery_renames_back_never_forward", () => {
+  const renames = body(safety(), "RecoverInterrupted").matchAll(/StrCpy \$0 "([^"]+)"\n\s*StrCpy \$1 "([^"]+)"\n\s*Call \$\{un\}NexusRename/g);
+  assert.deepEqual(
+    [...renames].map((match) => [match[1], match[2]]),
+    [["$INSTDIR", "${NEXUS_NEW}"], ["${NEXUS_OLD}", "$INSTDIR"]]
+  );
+});
+
+// System::Call names registers r0-r19, so a wrong one still compiles.
+test("file_attributes_are_always_read_from_the_path_in_$0", () => {
+  const calls = code(safety()).match(/GetFileAttributesW\([^)]*\)/g);
+  assert.deepEqual([...new Set(calls)], ["GetFileAttributesW(w r0)"]);
+  assert.match(body(safety(), "NexusRetireOld"), /StrCpy \$0 \$NexusRoot\n\s*System::Call 'kernel32::GetFileAttributesW\(w r0\)/);
+});
+
+test("a_refusal_that_would_repeat_says_what_to_move", () => {
+  assert.match(body(safety(), "RecoverInterrupted"), /!insertmacro NexusFail 3 "[^\n]*file list is damaged[^\n]*[Mm]ove this folder away[^\n]*\$INSTDIR"/);
 });

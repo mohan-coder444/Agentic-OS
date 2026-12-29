@@ -380,6 +380,7 @@ Section Install
   ${If} ${Errors}
     Call NexusAbandon
   ${EndIf}
+  StrCpy $NexusRoot "$INSTDIR.new"
   Call CheckComplete
   ${If} $NexusBad != ""
     Call NexusAbandon

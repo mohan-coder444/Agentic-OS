@@ -227,12 +227,14 @@ Function ${un}NexusFind
   done:
 FunctionEnd
 
-; $0 = list file, $3 = the SHA-256 recorded for it. Refuses anything else.
-Function ${un}NexusOpenList
+; $0 = list file, $3 = the SHA-256 recorded for it. Loads it; $NexusBad names it
+; when it is missing, not the recorded one or not valid.
+Function ${un}NexusTryOpenList
+  StrCpy $NexusBad $0
   Call ${un}NexusHash
   ${If} $1 == ""
   ${OrIf} $1 != $3
-    !insertmacro NexusFail 3 "Nothing was changed: this file list is missing or not the recorded one.$\r$\n$0"
+    Return
   ${EndIf}
   Call ${un}NexusLoadList
   StrCpy $R2 "${MAINBINARYNAME}.exe"
@@ -243,9 +245,16 @@ Function ${un}NexusOpenList
   IntOp $1 $1 + $R4
   StrCpy $R2 "uninstall.exe"
   Call ${un}NexusFind
-  ${If} $1 != 2
-  ${OrIf} $R4 = 1
-    !insertmacro NexusFail 3 "Nothing was changed: this file list is not valid.$\r$\n$0"
+  ${If} $1 = 2
+  ${AndIf} $R4 <> 1
+    StrCpy $NexusBad ""
+  ${EndIf}
+FunctionEnd
+
+Function ${un}NexusOpenList
+  Call ${un}NexusTryOpenList
+  ${If} $NexusBad != ""
+    !insertmacro NexusFail 3 "Nothing was changed: this file list is missing, altered or not valid.$\r$\n$NexusBad"
   ${EndIf}
 FunctionEnd
 
@@ -412,6 +421,47 @@ Function ${un}NexusRegister
   !endif
 FunctionEnd
 
+; The record keeps the replaced version's number and list digest, so that a
+; restored version is registered as what it is.
+Function ${un}NexusRegisterPrevious
+  StrCpy $0 "$INSTDIR\install-manifest.txt"
+  Call ${un}NexusHash
+  Call ${un}NexusReadRegistration
+  ReadRegStr $NexusNewVersion HKCU "${NEXUS_TXKEY}" "OldVersion"
+  ${If} $1 != $NexusOldDigest
+  ${OrIf} $R2 == "foreign"
+    Return
+  ${EndIf}
+  StrCpy $NexusNewDigest $NexusOldDigest
+  Call ${un}NexusRegister
+  ${If} ${Errors}
+    !insertmacro NexusFail 4 "The previous version is in place but could not be registered. Run Setup again."
+  ${EndIf}
+FunctionEnd
+
+; Every file the new list names is below $NexusRoot. $NexusBad names one that is
+; not.
+Function ${un}CheckComplete
+  StrCpy $0 "${NEXUS_SETUP}\new.manifest"
+  StrCpy $3 $NexusNewDigest
+  Call ${un}NexusOpenList
+  StrCpy $R9 0
+  entry:
+    IntCmp $R9 $NexusListCount done 0 done
+    IntOp $R8 $R9 * ${NEXUS_SLOT}
+    IntOp $R8 $R8 + $NexusListBase
+    System::Call 'kernel32::lstrcpynW(w .r8, p r18, i 260) p'
+    IntOp $R9 $R9 + 1
+    StrCpy $0 "$NexusRoot\$8"
+    System::Call 'kernel32::GetFileAttributesW(w r0) i .r1'
+    IntCmp $1 -1 absent
+    IntOp $2 $1 & 0x410
+    IntCmp $2 0 entry
+  absent:
+    StrCpy $NexusBad $0
+  done:
+FunctionEnd
+
 ; $0 = phase. Flushed so that it is on disk before the next rename.
 Function ${un}NexusSetPhase
   ClearErrors
@@ -440,24 +490,46 @@ Function ${un}NexusRename
   done:
 FunctionEnd
 
+; The record shows that the lists in ".setup" are ours: without it they stay.
 Function ${un}NexusEndTransaction
-  DeleteRegKey HKCU "${NEXUS_TXKEY}"
+  ReadRegStr $0 HKCU "${NEXUS_TXKEY}" "NewVersion"
+  ${If} $0 == ""
+    Return
+  ${EndIf}
+  DeleteRegValue HKCU "${NEXUS_TXKEY}" "Phase"
+  System::Call 'advapi32::RegFlushKey(p 0x80000001)'
   Delete "${NEXUS_SETUP}\new.manifest"
   Delete "${NEXUS_SETUP}\old.manifest"
   RMDir "${NEXUS_SETUP}"
+  ${If} ${FileExists} "${NEXUS_SETUP}\new.manifest"
+  ${OrIf} ${FileExists} "${NEXUS_SETUP}\old.manifest"
+    Return
+  ${EndIf}
+  DeleteRegKey HKCU "${NEXUS_TXKEY}"
 FunctionEnd
 
-; Removes the replaced payload by its own list. $NexusBad names what stayed.
+; Removes the replaced payload by its own list. $NexusBad names what stayed. The
+; new version is already committed here, so nothing in this path quits.
 Function ${un}NexusRetireOld
   StrCpy $NexusBad ""
   IfFileExists "${NEXUS_OLD}\*.*" 0 done
   StrCpy $0 "${NEXUS_SETUP}\old.manifest"
   StrCpy $3 $NexusOldDigest
-  Call ${un}NexusOpenList
+  Call ${un}NexusTryOpenList
+  StrCmp $NexusBad "" 0 done
   StrCpy $NexusRoot "${NEXUS_OLD}"
+  StrCpy $0 $NexusRoot
+  System::Call 'kernel32::GetFileAttributesW(w r0) i .r1'
+  IntOp $2 $1 & 0x410
+  ${If} $2 <> 0x10
+    StrCpy $NexusBad $NexusRoot
+    Goto done
+  ${EndIf}
   ; Only links are refused here: removal is by name, so anything else stays.
   StrCpy $NexusStrict 0
-  Call ${un}NexusCheckTree
+  Push ""
+  Call ${un}NexusWalk
+  StrCmp $NexusBad "" 0 done
   Call ${un}RemoveByManifest
   IfFileExists "${NEXUS_OLD}\*.*" 0 done
   ${If} $NexusBad == ""
@@ -490,7 +562,10 @@ Function ${un}RecoverInterrupted
     !insertmacro NexusFail 3 "Nothing was changed: the record of an earlier setup is not valid."
   ${EndIf}
 
-  ${If} ${FileExists} "${NEXUS_OLD}\*.*"
+  ; In "committed" the old tree is only being removed, and NexusRetireOld checks
+  ; it without refusing, so that a leftover cannot block uninstall.
+  ${If} $NexusPhase != "committed"
+  ${AndIf} ${FileExists} "${NEXUS_OLD}\*.*"
     StrCpy $0 "${NEXUS_SETUP}\old.manifest"
     StrCpy $3 $NexusOldDigest
     Call ${un}NexusOpenList
@@ -506,6 +581,7 @@ Function ${un}RecoverInterrupted
     StrCpy $0 "$INSTDIR\install-manifest.txt"
     Call ${un}NexusHash
     ${If} $1 == $NexusOldDigest
+    ${AndIf} $NexusOldDigest != ""
     ${AndIf} $1 != $NexusNewDigest
       StrCpy $0 "extract"
       Call ${un}NexusSetPhase
@@ -535,22 +611,35 @@ Function ${un}RecoverInterrupted
   ${If} $NexusPhase == "swap"
     ${IfNot} ${FileExists} "${NEXUS_NEW}"
     ${AndIf} ${FileExists} "$INSTDIR\*.*"
-      ; The new payload has the live name. It must still be what was extracted.
+      ; The new payload has the live name. It is kept only if it is still what
+      ; was extracted, with every file there.
       StrCpy $NexusRoot "$INSTDIR"
       StrCpy $NexusStrict 1
       Call ${un}NexusCheckTree
+      Call ${un}CheckComplete
       StrCpy $0 "$INSTDIR\install-manifest.txt"
       Call ${un}NexusHash
-      ${If} $1 != $NexusNewDigest
+      ${If} $NexusBad != ""
+      ${OrIf} $1 != $NexusNewDigest
+        ; With nothing to restore, an altered list leaves the files unproven.
         ${IfNot} ${FileExists} "${NEXUS_OLD}\*.*"
-          !insertmacro NexusFail 3 "Nothing was changed: the installed file list is damaged.$\r$\n$INSTDIR"
+        ${AndIf} $1 != $NexusNewDigest
+          ${If} $NexusOldDigest != ""
+          ${OrIf} $1 != ""
+            !insertmacro NexusFail 3 "Nothing was changed: the installed file list is damaged or cannot be read. Close any program using it, or move this folder away, then try again.$\r$\n$INSTDIR"
+          ${EndIf}
         ${EndIf}
-        ; Give it the staging name again, so the previous version comes back.
-        StrCpy $0 "$INSTDIR"
-        StrCpy $1 "${NEXUS_NEW}"
-        Call ${un}NexusRename
-        ${If} $R0 != 1
-          !insertmacro NexusFail 4 "Close any program using this folder and try again.$\r$\n$INSTDIR"
+        ; Give it the staging name again: the previous version comes back, or a
+        ; first install is discarded. An upgrade that has lost ".old" keeps the
+        ; only copy there is, and Setup repairs it.
+        ${If} ${FileExists} "${NEXUS_OLD}\*.*"
+        ${OrIf} $NexusOldDigest == ""
+          StrCpy $0 "$INSTDIR"
+          StrCpy $1 "${NEXUS_NEW}"
+          Call ${un}NexusRename
+          ${If} $R0 != 1
+            !insertmacro NexusFail 4 "Close any program using this folder and try again.$\r$\n$INSTDIR"
+          ${EndIf}
         ${EndIf}
       ${EndIf}
     ${EndIf}
@@ -573,6 +662,15 @@ Function ${un}RecoverInterrupted
       Call ${un}NexusRename
       ${If} $R0 != 1
         !insertmacro NexusFail 4 "The previous version could not be put back. Close any program using it and try again.$\r$\n${NEXUS_OLD}"
+      ${EndIf}
+    ${EndIf}
+    ${If} $NexusOldDigest != ""
+      Call ${un}NexusRegisterPrevious
+    ${ElseIfNot} ${FileExists} "$INSTDIR"
+      ; A first install that is given up leaves no entry behind.
+      Call ${un}NexusReadRegistration
+      ${If} $R2 != "foreign"
+        DeleteRegKey HKCU "${UNINSTKEY}"
       ${EndIf}
     ${EndIf}
     ${If} ${FileExists} "${NEXUS_NEW}\*.*"
@@ -609,7 +707,13 @@ Function ${un}RecoverInterrupted
   ${EndIf}
   Call ${un}NexusRetireOld
   ${If} $NexusBad != ""
-    !insertmacro NexusFail 4 "The previous version could not be removed. Close any program using it and try again.$\r$\n$NexusBad"
+    !if "${un}" == ""
+      !insertmacro NexusFail 4 "The previous version could not be removed. Close any program using it, or move the folder ${NEXUS_OLD} away, then try again.$\r$\n$NexusBad"
+    !else
+      ; The record stays for Setup. The working version can still be removed.
+      DetailPrint "Kept ${NEXUS_OLD}: it could not be removed."
+      Return
+    !endif
   ${EndIf}
   Call ${un}NexusEndTransaction
 FunctionEnd
@@ -723,6 +827,21 @@ Function NexusValidVersion
   done:
 FunctionEnd
 
+; $0 = a file just written. The lists must survive a power cut as the phase does.
+Function NexusFlush
+  ; A copy of a read-only list could be neither flushed nor removed later.
+  SetFileAttributes $0 NORMAL
+  System::Call 'kernel32::CreateFileW(w r0, i 0x40000000, i 3, p 0, i 3, i 0x80, p 0) i .r2'
+  ${If} $2 <> -1
+    System::Call 'kernel32::FlushFileBuffers(i r2) i .r3'
+    System::Call 'kernel32::CloseHandle(i r2)'
+    ${If} $3 <> 0
+      Return
+    ${EndIf}
+  ${EndIf}
+  !insertmacro NexusFail 4 "Setup could not write beside $INSTDIR."
+FunctionEnd
+
 ; Records what this run is about to do, before anything is made beside the live
 ; directory. RecoverInterrupted has already cleared any earlier record.
 Function NexusBeginTransaction
@@ -730,57 +849,47 @@ Function NexusBeginTransaction
   ${OrIf} ${FileExists} "${NEXUS_OLD}"
     !insertmacro NexusFail 3 "Nothing was changed: Setup did not create these folders.$\r$\n${NEXUS_NEW}$\r$\n${NEXUS_OLD}"
   ${EndIf}
-  ClearErrors
-  CreateDirectory "${NEXUS_SETUP}"
+  ${If} ${FileExists} "${NEXUS_SETUP}\new.manifest"
+  ${OrIf} ${FileExists} "${NEXUS_SETUP}\old.manifest"
+    !insertmacro NexusFail 3 "Nothing was changed: files are in the way. Move this folder away and try again.$\r$\n${NEXUS_SETUP}"
+  ${EndIf}
   StrCpy $0 "$PLUGINSDIR\nexus-new-manifest.txt"
   Call NexusHash
+  ${If} $1 == ""
+    !insertmacro NexusFail 4 "Setup could not read its file list."
+  ${EndIf}
   StrCpy $NexusNewDigest $1
   StrCpy $NexusNewVersion "${VERSION}"
-  StrCpy $1 "${NEXUS_SETUP}\new.manifest"
-  System::Call 'kernel32::CopyFileW(w r0, w r1, i 0) i .r2'
-  ${If} $2 = 0
-  ${OrIf} $NexusNewDigest == ""
-    !insertmacro NexusFail 4 "Setup could not write beside $INSTDIR."
-  ${EndIf}
-  ${If} $NexusOldDigest != ""
-    StrCpy $0 "$INSTDIR\install-manifest.txt"
-    StrCpy $1 "${NEXUS_SETUP}\old.manifest"
-    System::Call 'kernel32::CopyFileW(w r0, w r1, i 0) i .r2'
-    ${If} $2 = 0
-      !insertmacro NexusFail 4 "Setup could not write beside $INSTDIR."
-    ${EndIf}
-  ${EndIf}
+  ; The values come first: they are what shows that the lists below are ours.
+  ClearErrors
   WriteRegStr HKCU "${NEXUS_TXKEY}" "NewVersion" "${VERSION}"
+  WriteRegStr HKCU "${NEXUS_TXKEY}" "OldVersion" "$NexusOwnedVersion"
   WriteRegStr HKCU "${NEXUS_TXKEY}" "NewDigest" "$NexusNewDigest"
   WriteRegStr HKCU "${NEXUS_TXKEY}" "OldDigest" "$NexusOldDigest"
   ${If} ${Errors}
     !insertmacro NexusFail 4 "Setup could not record its progress."
   ${EndIf}
+  System::Call 'advapi32::RegFlushKey(p 0x80000001)'
+  CreateDirectory "${NEXUS_SETUP}"
+  StrCpy $1 "${NEXUS_SETUP}\new.manifest"
+  System::Call 'kernel32::CopyFileW(w r0, w r1, i 1) i .r2'
+  ${If} $2 = 0
+    !insertmacro NexusFail 4 "Setup could not write beside $INSTDIR."
+  ${EndIf}
+  StrCpy $0 $1
+  Call NexusFlush
+  ${If} $NexusOldDigest != ""
+    StrCpy $0 "$INSTDIR\install-manifest.txt"
+    StrCpy $1 "${NEXUS_SETUP}\old.manifest"
+    System::Call 'kernel32::CopyFileW(w r0, w r1, i 1) i .r2'
+    ${If} $2 = 0
+      !insertmacro NexusFail 4 "Setup could not write beside $INSTDIR."
+    ${EndIf}
+    StrCpy $0 $1
+    Call NexusFlush
+  ${EndIf}
   StrCpy $0 "extract"
   Call NexusSetPhase
-FunctionEnd
-
-; Every listed file is in the staging directory. $NexusBad names one that is not.
-Function CheckComplete
-  StrCpy $0 "${NEXUS_SETUP}\new.manifest"
-  StrCpy $3 $NexusNewDigest
-  Call NexusOpenList
-  StrCpy $NexusBad ""
-  StrCpy $R9 0
-  entry:
-    IntCmp $R9 $NexusListCount done 0 done
-    IntOp $R8 $R9 * ${NEXUS_SLOT}
-    IntOp $R8 $R8 + $NexusListBase
-    System::Call 'kernel32::lstrcpynW(w .r8, p r18, i 260) p'
-    IntOp $R9 $R9 + 1
-    StrCpy $0 "${NEXUS_NEW}\$8"
-    System::Call 'kernel32::GetFileAttributesW(w r0) i .r1'
-    IntCmp $1 -1 absent
-    IntOp $2 $1 & 0x410
-    IntCmp $2 0 entry
-  absent:
-    StrCpy $NexusBad $0
-  done:
 FunctionEnd
 
 ; Gives up on the new payload. Setting the phase back first makes this the same

@@ -49,14 +49,21 @@ const SETUP = "Nexus-AI-Setup.exe";
 const ARTIFACTS = [SETUP, "payload-inventory.json", "SHA256SUMS", "build-record.json"];
 const CLI_VERSION = "2.11.4";
 const SEVEN_ZIP = "C:\\Program Files\\7-Zip\\7z.exe";
-const BOOTSTRAPPER = "$TEMP/MicrosoftEdgeWebview2Setup.exe";
+const BOOTSTRAPPER = "$PLUGINSDIR/MicrosoftEdgeWebview2Setup.exe";
+// Setup extracts the payload here, and keeps its own copy of the file list here.
+const STAGED = "$INSTDIR.new/";
+const EMBEDDED_LIST = "$PLUGINSDIR/nexus-new-manifest.txt";
+const HOOKS = "install-safety.nsh";
+// The longest list line safety.nsh accepts.
+const MAX_LIST_PATH = 240;
+const DEVICE_NAME = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$/i;
 
 // What 7-Zip shows of the installer itself, beside the payload.
 const INSTALLER_ENTRIES = [
-  /^\$PLUGINSDIR\/(?:System|nsDialogs|NSISdl|StartMenu|LangDLL|nsis_tauri_utils)\.dll$/,
+  /^\$PLUGINSDIR\/(?:System|nsDialogs|NSISdl|LangDLL|nsis_tauri_utils)\.dll$/,
   /^\$PLUGINSDIR\/modern-(?:wizard|header)\.bmp$/,
-  /^\$TEMP\/MicrosoftEdgeWebview2Setup\.exe$/,
-  /^uninstall\.exe(?:\.nsis)?$/,
+  /^\$PLUGINSDIR\/(?:MicrosoftEdgeWebview2Setup\.exe|nexus-new-manifest\.txt)$/,
+  /^\$INSTDIR\.new\/uninstall\.exe(?:\.nsis)?$/,
 ];
 
 const ordinal = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
@@ -203,36 +210,81 @@ export function checkBuildGuards(
   return readFixture(env.NEXUS_TEST_ROOT, repoRoot);
 }
 
+// safety.nsh searches this list without regard to case, and refuses it unless
+// every line is a plain path that names one file.
 export function installManifest(sidecarFiles) {
+  const seen = new Set();
   const lines = [...sidecarFiles, MAIN_BINARY, MANIFEST].map((path) => {
     if (/[^\x20-\x7e]/.test(path)) throw new Error(`Manifest paths must be ASCII: ${path}`);
-    if (path.split(/[\\/]/).some((part) => part === "" || part === "." || part === ".." || part.includes(":"))) {
+    const parts = path.split(/[\\/]/);
+    if (parts.some((part) => part === "" || part === "." || part === ".." || /[<>:"|?*~]|[ .]$/.test(part)
+      || DEVICE_NAME.test(part))) {
       throw new Error(`Manifest paths must be plain relative paths: ${path}`);
     }
-    return path.replaceAll("/", "\\");
+    if (path.length > MAX_LIST_PATH) throw new Error(`Manifest path is too long: ${path}`);
+    const line = path.replaceAll("/", "\\");
+    const key = line.toUpperCase();
+    if (seen.has(key)) throw new Error(`Manifest names a file twice: ${path}`);
+    if (key === "UNINSTALL.EXE") throw new Error(`Manifest path is reserved: ${path}`);
+    seen.add(key);
+    return line;
   });
-  return `${lines.sort(ordinal).join("\r\n")}\r\n`;
+  return `${lines.sort((a, b) => ordinal(a.toUpperCase(), b.toUpperCase())).join("\r\n")}\r\n`;
 }
 
-// The generated script must put exactly the inventory into $INSTDIR, each file
-// from the place it was reviewed in.
-export function checkScript(script, { mainBinary, sources }) {
+// The longest install directory under which every file (259 characters) and
+// directory (247) still has a path NSIS can open, beside it as ".new" or ".old".
+export function installRootLimit(paths) {
+  let limit = 259;
+  for (const path of paths) {
+    const relativePath = path.replaceAll("/", "\\");
+    const directory = relativePath.lastIndexOf("\\");
+    limit = Math.min(limit, 259 - 1 - relativePath.length);
+    if (directory >= 0) limit = Math.min(limit, 247 - 1 - directory);
+  }
+  return limit - ".new".length;
+}
+
+// The generated script must extract exactly the inventory, each file from the
+// place it was reviewed in, into the staging directory and nowhere else.
+export function checkScript(script, { mainBinary, sources, hooks }) {
   const seen = new Set();
-  let main = false;
+  const count = { define: 0, main: 0, hooks: 0, list: 0, uninstaller: 0 };
+  let staging = false;
+  const needStaging = (line, ok = staging) => {
+    if (!ok) throw new Error(`Instruction outside the staging directory: ${line}`);
+  };
   for (const line of script.split(/\r?\n/).map((raw) => raw.trim())) {
     const define = /^!define MAINBINARYSRCPATH "(.*)"$/.exec(line);
     if (define) {
       if (pathKey(define[1]) !== pathKey(mainBinary)) throw new Error(`Unexpected main binary: ${define[1]}`);
-      main = true;
+      count.define += 1;
+    }
+    const include = /^!include "(.*)"$/.exec(line);
+    if (include && pathKey(include[1]) === pathKey(hooks)) count.hooks += 1;
+    if (/^SetOutPath\s/i.test(line)) staging = line === 'SetOutPath "$INSTDIR.new"';
+    if (/^CreateDirectory "\$INSTDIR/i.test(line)) needStaging(line, line.startsWith('CreateDirectory "$INSTDIR.new\\'));
+    if (/^WriteUninstaller\s/i.test(line)) {
+      needStaging(line, line === 'WriteUninstaller "$INSTDIR.new\\uninstall.exe"');
+      count.uninstaller += 1;
     }
     if (!/^File(?:\s|$)/i.test(line)) continue;
-    if (line === 'File "${MAINBINARYSRCPATH}"') continue;
-    if (/^File "\/oname=\$TEMP\\MicrosoftEdgeWeb[Vv]iew2\w*\.exe" "\$\{WEBVIEW2\w+PATH\}"$/.test(line)) continue;
+    if (line === 'File "${MAINBINARYSRCPATH}"') {
+      needStaging(line);
+      count.main += 1;
+      continue;
+    }
+    if (line === 'File "/oname=$PLUGINSDIR\\nexus-new-manifest.txt" "${NEXUS_MANIFEST_SOURCE}"') {
+      count.list += 1;
+      continue;
+    }
+    if (/^File "\/oname=\$PLUGINSDIR\\MicrosoftEdgeWeb[Vv]iew2\w*\.exe" "\$\{WEBVIEW2\w+PATH\}"$/.test(line)) continue;
     const match = /^File \/a "\/oname=([^"]+)" "([^"]+)"$/.exec(line);
     if (!match) throw new Error(`Unexpected File instruction: ${line}`);
     const destination = match[1].replaceAll("$$", "$").replace(/\\+/g, "/");
     const source = match[2].replaceAll("$$", "$");
     if (!sources.has(destination)) throw new Error(`Script installs a file that is not in the inventory: ${destination}`);
+    needStaging(line);
     if (seen.has(destination)) throw new Error(`Script installs a file twice: ${destination}`);
     if (pathKey(source) !== pathKey(sources.get(destination))) {
       throw new Error(`Unexpected source for ${destination}: ${source}`);
@@ -240,7 +292,10 @@ export function checkScript(script, { mainBinary, sources }) {
     if (source.length >= 260) throw new Error(`Source path is too long for NSIS: ${source}`);
     seen.add(destination);
   }
-  if (!main) throw new Error("Script does not name the main binary");
+  if (count.define !== 1 || count.main !== 1) throw new Error("Script must install the main binary exactly once");
+  if (count.hooks !== 1) throw new Error("Script does not include the install safety rules");
+  if (count.list !== 1) throw new Error("Script does not embed the file list");
+  if (count.uninstaller !== 1) throw new Error("Script does not write the uninstaller in the staging directory");
   for (const destination of sources.keys()) {
     if (!seen.has(destination)) throw new Error(`Script does not install ${destination}`);
   }
@@ -262,21 +317,33 @@ export function copyBundleInputs(parent, { sidecar, manifest, icon }, { freeByte
     sidecar: join(root, "sidecar"),
     manifest: join(root, MANIFEST),
     icon: join(root, "icon.ico"),
+    hooks: join(root, HOOKS),
   };
   cpSync(sidecar, inputs.sidecar, { recursive: true, errorOnExist: true, force: false });
   copyFileSync(manifest, inputs.manifest, constants.COPYFILE_EXCL);
   copyFileSync(icon, inputs.icon, constants.COPYFILE_EXCL);
+  const listed = readFileSync(inputs.manifest, "utf8").split("\r\n").filter(Boolean);
+  writeFileSync(
+    inputs.hooks,
+    [
+      `!define NEXUS_MANIFEST_SOURCE "${inputs.manifest}"`,
+      `!define NEXUS_MAX_INSTDIR ${installRootLimit(listed)}`,
+      `!include "${join(here, "nsis", "safety.nsh")}"`,
+      "",
+    ].join("\r\n"),
+    { flag: "wx" }
+  );
   return inputs;
 }
 
-export function bundleConfig(version, { sidecar, manifest, icon }) {
+export function bundleConfig(version, { sidecar, manifest, icon, hooks }) {
   const slashes = (path) => path.replaceAll("\\", "/");
   return {
     version,
     bundle: {
       resources: { [`${slashes(sidecar)}/`]: "sidecar/", [slashes(manifest)]: MANIFEST },
       icon: [icon],
-      windows: { nsis: { installerIcon: icon } },
+      windows: { nsis: { installerIcon: icon, installerHooks: hooks } },
     },
   };
 }
@@ -458,28 +525,35 @@ export async function toolRecords(
 // Everything that can withhold the package runs here, before `out` is created.
 export async function checkAndPublish(release, runner = run) {
   const { version, commit, dirty, out, work, distDir, scriptDir, bundleDir, setup } = release;
-  const { mainBinary, sources, inventory, env, canaries, allowed, tools } = release;
+  const { mainBinary, sources, hooks, inventory, env, canaries, allowed, tools } = release;
   const log = (name) => join(work, "logs", `${name}.log`);
   const total = (files) => files.reduce((sum, file) => sum + file.size, 0);
 
   step("Compare the installer script and the extracted payload", total(inventory.files));
-  checkScript(readScript(join(scriptDir, "installer.nsi")), { mainBinary, sources });
+  checkScript(readScript(join(scriptDir, "installer.nsi")), { mainBinary, sources, hooks });
   // A short path inside this run's work directory.
   const extracted = join(work, "x");
   mkdirSync(extracted);
   await runner(SEVEN_ZIP, ["x", "-y", "-bd", `-o${extracted}`, setup], { env, log: log("extract") });
   const internal = (file) => INSTALLER_ENTRIES.some((pattern) => pattern.test(file));
-  const drift = verifyPayload(extracted, inventory);
-  drift.unexpected = drift.unexpected.filter((file) => !internal(file));
+  const entries = listFiles(extracted);
+  const drift = verifyPayload(join(extracted, STAGED), inventory);
+  drift.unexpected = [
+    ...drift.unexpected.map((file) => STAGED + file),
+    ...entries.filter((file) => !file.startsWith(STAGED)),
+  ].filter((file) => !internal(file));
   if (drift.missing.length + drift.unexpected.length + drift.changed.length > 0) {
     throw new Error(`The extracted payload differs from the inventory: ${JSON.stringify(drift).slice(0, 4000)}`);
   }
-  const installerEntries = listFiles(extracted)
-    .filter(internal)
-    .map((path) => ({ path, ...fileRecord(join(extracted, path)) }));
+  const installerEntries = entries.filter(internal).map((path) => ({ path, ...fileRecord(join(extracted, path)) }));
+  const listed = inventory.files.find((file) => file.path === MANIFEST);
+  if (installerEntries.find((entry) => entry.path === EMBEDDED_LIST)?.sha256 !== listed.sha256) {
+    throw new Error("The installer does not embed the file list it installs");
+  }
 
   step("PE headers and imports");
-  const { images, problems } = checkImages(extracted, [MAIN_BINARY, "sidecar/node/node.exe", ...inventory.nativeModules]);
+  const approved = [MAIN_BINARY, "sidecar/node/node.exe", ...inventory.nativeModules].map((file) => STAGED + file);
+  const { images, problems } = checkImages(extracted, approved);
   const imageProblems = problems.filter((problem) => !internal(problem.file));
   if (imageProblems.length > 0) throw new Error(`PE check failed: ${JSON.stringify(imageProblems)}`);
 
@@ -514,9 +588,12 @@ export async function checkAndPublish(release, runner = run) {
     artifact: { name: SETUP, ...artifact },
     payload: { files: inventory.files.length, bytes: total(inventory.files) },
     installerEntries,
-    images,
+    images: images.map((image) => ({ ...image, file: image.file.slice(STAGED.length) })),
     bootstrapper,
-    tools: { ...tools, plugins: installerEntries.filter((entry) => entry.path.startsWith("$PLUGINSDIR/")) },
+    tools: {
+      ...tools,
+      plugins: installerEntries.filter((entry) => /^\$PLUGINSDIR\/.*\.dll$/.test(entry.path)),
+    },
   };
   const publish = (name, content) => writeFileSync(join(out, name), content, { flag: "wx" });
   publish("payload-inventory.json", `${JSON.stringify(inventory, null, 2)}\n`);
@@ -629,6 +706,7 @@ async function buildPackage({ version, out, root, values, cliDir, scratch }) {
     setup,
     mainBinary: executable,
     sources,
+    hooks: inputs.hooks,
     inventory,
     env,
     canaries,

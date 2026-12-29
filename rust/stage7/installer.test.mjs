@@ -29,6 +29,7 @@ import {
   checkScript,
   copyBundleInputs,
   installManifest,
+  installRootLimit,
   reportingLeftovers,
   signature,
   sourceState,
@@ -495,30 +496,81 @@ test("install_manifest_lists_every_payload_file", () => {
   assert.throws(() => installManifest(["sidecar/../x"]), /relative/);
 });
 
+// Setup binary-searches this list without regard to case. Any other order, or
+// two names for one file, would let it miss a file or count one twice.
+test("manifest_is_searchable_and_has_no_aliases", () => {
+  assert.equal(
+    installManifest(["sidecar/b_.js", "sidecar/Bz.js", "sidecar/a.js"]).split("\r\n").slice(2, 5).join(),
+    "sidecar\\a.js,sidecar\\Bz.js,sidecar\\b_.js"
+  );
+  assert.throws(() => installManifest(["sidecar/A.js", "sidecar/a.js"]), /twice/);
+  assert.throws(() => installManifest(["Uninstall.exe"]), /reserved/);
+  for (const path of ["sidecar/x.", "sidecar/x /y", "sidecar/LONGNA~1.js", "a/b:c", "a/b?.js", "a/*", "a/CON", "a/nul.txt"]) {
+    assert.throws(() => installManifest([path]), /relative/, path);
+  }
+  assert.throws(() => installManifest([`sidecar/${"x".repeat(240)}`]), /long/);
+});
+
+// NSIS is not long-path aware. A profile folder too long for the deepest file
+// under "<install>.new" or ".old" has to be refused before anything is written.
+test("long_profile_folders_are_refused_before_any_write", () => {
+  const file = `sidecar\\${"f".repeat(163)}`;
+  const directory = `${"d".repeat(129)}\\x`;
+  // "<root>.new\<file>" may be 259 characters.
+  assert.equal(installRootLimit([file]), 259 - 1 - file.length - 4);
+  // "<root>.new\<directory>" may be 247 characters.
+  assert.equal(installRootLimit([directory]), 247 - 1 - 129 - 4);
+  const profile = (name) => `C:\\Users\\${name}\\AppData\\Local\\Programs\\Nexus AI Desktop`;
+  assert.ok(profile("a".repeat(20)).length <= installRootLimit([file, directory]));
+  assert.ok(profile("a".repeat(80)).length > installRootLimit([file, directory]));
+
+  const onInit = body(template(), ".onInit");
+  assert.match(onInit, /StrLen \$0 \$INSTDIR\n\s*\$\{If\} \$0 > \$\{NEXUS_MAX_INSTDIR\}\n\s*!insertmacro NexusFail 3 /);
+});
+
 test("generated_script_must_install_exactly_the_inventory", () => {
   const mainBinary = "C:\\t\\release\\nexus-ai-desktop.exe";
+  const hooks = "C:\\w\\install-safety.nsh";
   const sources = new Map([
     ["sidecar/agent/index.js", "C:\\s\\sidecar\\agent\\index.js"],
     ["install-manifest.txt", "C:\\w\\install-manifest.txt"],
   ]);
   const lines = [
     `!define MAINBINARYSRCPATH "${mainBinary}"`,
+    `!include "${hooks}"`,
+    '  File "/oname=$PLUGINSDIR\\nexus-new-manifest.txt" "${NEXUS_MANIFEST_SOURCE}"',
+    '  File "/oname=$PLUGINSDIR\\MicrosoftEdgeWebview2Setup.exe" "${WEBVIEW2BOOTSTRAPPERPATH}"',
+    '  SetOutPath "$INSTDIR.new"',
     '  File "${MAINBINARYSRCPATH}"',
+    '  CreateDirectory "$INSTDIR.new\\sidecar\\agent"',
     '  File /a "/oname=sidecar\\\\agent\\index.js" "C:\\s\\sidecar/agent/index.js"',
     '  File /a "/oname=install-manifest.txt" "C:\\w\\install-manifest.txt"',
-    '  File "/oname=$TEMP\\MicrosoftEdgeWebview2Setup.exe" "${WEBVIEW2BOOTSTRAPPERPATH}"',
+    '  WriteUninstaller "$INSTDIR.new\\uninstall.exe"',
+    '  SetOutPath "$TEMP"',
   ];
-  const check = (script) => checkScript(script.join("\n"), { mainBinary, sources });
+  const check = (script) => checkScript(script.join("\n"), { mainBinary, sources, hooks });
+  const without = (text) => lines.filter((line) => !line.includes(text));
+  const plus = (...more) => [...lines.slice(0, -1), ...more, lines.at(-1)];
   check(lines);
-  assert.throws(() => check(lines.slice(0, -2)), /does not install/);
-  assert.throws(() => check([...lines, '  File /a "/oname=helper.exe" "C:\\h.exe"']), /helper\.exe/);
-  assert.throws(() => check([...lines, lines[2]]), /twice/);
-  assert.throws(() => check([...lines, '  File /r "C:\\s\\*"']), /Unexpected File/);
-  assert.throws(() => check([...lines, '  File "C:\\h.exe"']), /Unexpected File/);
-  assert.throws(() => check(lines.map((line) => line.replace("C:\\w\\", "C:\\other\\"))), /source/);
+  assert.throws(() => check(without("index.js")), /does not install/);
+  assert.throws(() => check(plus('  File /a "/oname=helper.exe" "C:\\h.exe"')), /helper\.exe/);
+  assert.throws(() => check(plus(lines[7])), /twice/);
+  assert.throws(() => check(plus('  File /r "C:\\s\\*"')), /Unexpected File/);
+  assert.throws(() => check(plus('  File "C:\\h.exe"')), /Unexpected File/);
+  assert.throws(() => check(plus(lines[5])), /main binary exactly once/);
+  assert.throws(() => check(without('MAINBINARYSRCPATH}"')), /main binary exactly once/);
+  assert.throws(() => check(lines.map((line) => line.replace("C:\\w\\install-m", "C:\\other\\install-m"))), /source/);
   assert.throws(() => check(lines.map((line) => line.replace("C:\\t\\release", "C:\\x"))), /main binary/);
+  // Anything written straight into the live directory would not be recoverable.
+  assert.throws(() => check(lines.map((line) => line.replace('SetOutPath "$INSTDIR.new"', "SetOutPath $INSTDIR"))), /staging/);
+  assert.throws(() => check([...lines, lines[7].replace("index.js", "late.js")]), /staging|inventory/);
+  assert.throws(() => check(lines.map((line) => line.replace("$INSTDIR.new\\sidecar", "$INSTDIR\\sidecar"))), /staging/);
+  assert.throws(() => check(lines.map((line) => line.replace("$INSTDIR.new\\uninstall", "$INSTDIR\\uninstall"))), /staging/);
+  // The embedded list and the safety code are what Setup trusts.
+  assert.throws(() => check(without("nexus-new-manifest")), /file list/);
+  assert.throws(() => check(without("!include")), /safety/);
+  assert.throws(() => check(lines.map((line) => line.replace(hooks, "C:\\other.nsh"))), /safety/);
 });
-
 // `tauri bundle` drops the drive letter of resource and icon paths.
 test("bundle_inputs_are_copied_beside_the_tauri_project", () => {
   const source = tempDir();
@@ -531,8 +583,15 @@ test("bundle_inputs_are_copied_beside_the_tauri_project", () => {
   assert.equal(readFileSync(join(inputs.root, "sidecar", "agent", "index.js"), "utf8"), "agent");
   const config = bundleConfig("1.2.3", inputs);
   const paths = [...Object.keys(config.bundle.resources), ...config.bundle.icon, config.bundle.windows.nsis.installerIcon];
-  assert.equal(paths.length, 4);
+  paths.push(config.bundle.windows.nsis.installerHooks);
+  assert.equal(paths.length, 5);
   for (const path of paths) assert.ok(resolve(path).startsWith(inputs.root), path);
+  assert.equal(
+    readFileSync(inputs.hooks, "utf8"),
+    `!define NEXUS_MANIFEST_SOURCE "${inputs.manifest}"\r\n` +
+      `!define NEXUS_MAX_INSTDIR ${installRootLimit(["manifest"])}\r\n` +
+      `!include "${resolve(here, "nsis/safety.nsh")}"\r\n`
+  );
   assert.deepEqual(Object.values(config.bundle.resources), ["sidecar/", "install-manifest.txt"]);
   assert.match(read("rust/stage7/build-installer.mjs"), /copyBundleInputs\(here, /);
 });
@@ -670,18 +729,24 @@ function releaseWorld(files = {}) {
     ...files,
   };
   const internal = {
-    "$TEMP/MicrosoftEdgeWebview2Setup.exe": "bootstrapper",
+    "$PLUGINSDIR/MicrosoftEdgeWebview2Setup.exe": "bootstrapper",
+    "$PLUGINSDIR/nexus-new-manifest.txt": payload["install-manifest.txt"],
     "$PLUGINSDIR/System.dll": "plugin",
-    "uninstall.exe": "uninstaller",
+    "$INSTDIR.new/uninstall.exe": "uninstaller",
   };
   const mainBinary = join(base, "target", "nexus-ai-desktop.exe");
   const sources = new Map(
     Object.keys(payload).filter((path) => path !== "nexus-ai-desktop.exe").map((path) => [path, join(base, "in", path)])
   );
+  const hooks = join(base, "in", "install-safety.nsh");
   const script = [
     `!define MAINBINARYSRCPATH "${mainBinary}"`,
+    `!include "${hooks}"`,
+    'File "/oname=$PLUGINSDIR\\nexus-new-manifest.txt" "${NEXUS_MANIFEST_SOURCE}"',
+    'SetOutPath "$INSTDIR.new"',
     'File "${MAINBINARYSRCPATH}"',
     ...[...sources].map(([to, from]) => `File /a "/oname=${to.replaceAll("/", "\\")}" "${from}"`),
+    'WriteUninstaller "$INSTDIR.new\\uninstall.exe"',
   ];
   const world = { payload, internal, script, reply: MICROSOFT };
   const release = {
@@ -696,6 +761,7 @@ function releaseWorld(files = {}) {
     setup: put(base, "bundle/setup.exe", "setup bytes"),
     mainBinary,
     sources,
+    hooks,
     inventory: {
       nativeModules: [],
       files: Object.entries(payload).map(([path, content]) => ({
@@ -713,7 +779,8 @@ function releaseWorld(files = {}) {
   const { calls, runner } = fakeRunner((command, args) => {
     if (args[0] !== "x") return world.reply;
     const target = args.find((arg) => arg.startsWith("-o")).slice(2);
-    for (const [path, content] of Object.entries({ ...world.payload, ...world.internal })) put(target, path, content);
+    const staged = Object.entries(world.payload).map(([path, content]) => [`$INSTDIR.new/${path}`, content]);
+    for (const [path, content] of [...staged, ...Object.entries(world.internal)]) put(target, path, content);
     return "";
   });
   const publish = () => {
@@ -754,9 +821,14 @@ test("a_failed_check_writes_nothing_to_the_output", async () => {
     script: [(w) => w.script.push('File /a "/oname=extra.txt" "C:\\extra.txt"'), /not in the inventory/],
     drift: [(w) => (w.payload["sidecar/agent/index.js"] = "tampered"), /differs from the inventory/],
     stray: [(w) => (w.internal["stray.txt"] = "x"), /differs from the inventory/],
-    bootstrapper: [(w) => delete w.internal["$TEMP/MicrosoftEdgeWebview2Setup.exe"], /does not embed/],
+    "a file outside the staging directory": [
+      (w) => (w.internal["sidecar/agent/index.js"] = "x"), /differs from the inventory/],
+    "stray in the staging directory": [(w) => (w.internal["$INSTDIR.new/stray.txt"] = "x"), /differs from the inventory/],
+    "another file list": [(w) => (w.internal["$PLUGINSDIR/nexus-new-manifest.txt"] = "other"), /file list/],
+    "no file list": [(w) => delete w.internal["$PLUGINSDIR/nexus-new-manifest.txt"], /file list/],
+    bootstrapper: [(w) => delete w.internal["$PLUGINSDIR/MicrosoftEdgeWebview2Setup.exe"], /does not embed/],
     signature: [(w) => (w.reply = "NotSigned|"), /not validly signed/],
-    "secret in the installer": [(w) => (w.internal["uninstall.exe"] = canary), /Secret scan failed/],
+    "secret in the installer": [(w) => (w.internal["$INSTDIR.new/uninstall.exe"] = canary), /Secret scan failed/],
     "secret in a log": [(w) => put(w.release.work, "logs/cargo.log", canary), /Secret scan failed/],
     "secret in dist": [(w) => put(w.release.distDir, "a.js", canary), /Secret scan failed/],
     "secret in the script folder": [(w) => put(w.release.scriptDir, "a.nsh", canary), /Secret scan failed/],
@@ -873,4 +945,223 @@ test("tool_records_hash_the_toolchain_not_the_rustup_proxy", async () => {
 
   put(base, "node_modules/@tauri-apps/cli-win32-x64-msvc/package.json", '{"version":"2.0.0"}');
   await assert.rejects(toolRecords(paths, runner), /npm ci/);
+});
+
+const safety = () => read("rust/stage7/nsis/safety.nsh");
+// Instructions only: comments are not behaviour.
+const code = (text) => text.split("\n").filter((line) => !/^\s*[;#]/.test(line)).join("\n");
+// The body of a Function or Section, from either file. `${un}Name` is a shared one.
+function body(text, name, kind = "Function") {
+  const escaped = name.replaceAll(".", "\\.");
+  const match = new RegExp(`^${kind} (?:\\$\\{un\\})?${escaped}\\n([\\s\\S]*?)^${kind}End$`, "m").exec(code(text));
+  assert.ok(match, `${kind} ${name}`);
+  return match[1];
+}
+// Each pattern is found after the one before it.
+function inOrder(text, patterns) {
+  let from = 0;
+  for (const pattern of patterns) {
+    const found = pattern.exec(text.slice(from));
+    assert.ok(found, `${pattern} is missing or out of order`);
+    from += found.index + found[0].length;
+  }
+}
+const WRITES = /^\s*(?:File |SetOutPath|CreateDirectory|Delete|DeleteReg\w+|WriteReg\w+|WriteUninstaller|Rename|RMDir|CreateShortcut|Call (?:un\.)?(?:RecoverInterrupted|NexusBeginTransaction|CheckOwnedInstall|SwapPayload|RemoveByManifest))/m;
+
+// The owner's live app has this image name and data identifier.
+test("never_kills_or_offers_data_deletion", () => {
+  for (const text of [template(), safety()]) {
+    assert.doesNotMatch(
+      code(text),
+      /KillProcess|CheckIfAppIsRunning|taskkill|TerminateProcess|RmDir\s+\/r|\$APPDATA\\\$\{BUNDLEID\}|\$LOCALAPPDATA\\\$\{BUNDLEID\}|DeleteAppData|deleteAppData/i
+    );
+    // Shared with the live app: removing it would remove that app's jump list.
+    assert.doesNotMatch(code(text), /DeleteAppUserModelId/);
+    assert.doesNotMatch(code(text), /REBOOTOK|\/REBOOT\b/);
+  }
+});
+
+test("running_check_precedes_any_write", () => {
+  const script = template();
+  for (const [name, call] of [[".onInit", "Call RefuseIfRunning"], ["un.onInit", "Call un.RefuseIfRunning"]]) {
+    const before = body(script, name).split(call);
+    assert.equal(before.length, 2, `${name} checks`);
+    assert.doesNotMatch(before[0], WRITES);
+  }
+  for (const [name, call] of [
+    ["EarlyChecks", "Call RefuseIfRunning"],
+    ["Install", "Call RefuseIfRunning"],
+    ["Uninstall", "Call un.RefuseIfRunning"],
+  ]) {
+    const section = body(script, name, "Section");
+    assert.ok(section.includes(call), name);
+    assert.doesNotMatch(section.split(call)[0], WRITES, name);
+  }
+  // No section that writes comes before the first check.
+  assert.equal(/^Section (\w+)/m.exec(script)[1], "EarlyChecks");
+  // The plugin returns 0 for running and 1 for absent. Only 1 may proceed, and
+  // a failed enumeration is backed by trying to open the image for writing.
+  inOrder(body(safety(), "NexusDetectRunning"), [
+    /FindProcessCurrentUser "\$\{MAINBINARYNAME\}\.exe"\n\s*Pop \$0/,
+    /StrCpy \$NexusRunning 1/,
+    /StrCmp \$0 1 0 done/,
+    /CreateFileW\(w r1, i 0x40000000/,
+    /StrCpy \$NexusRunning 0/,
+  ]);
+  assert.match(body(safety(), "RefuseIfRunning"), /!insertmacro NexusFail 2 /);
+  // And again after extraction, before the live directory is renamed.
+  inOrder(body(script, "Install", "Section"), [/WriteUninstaller/, /Call NexusDetectRunning/, /Call SwapPayload/]);
+});
+
+test("no_reinstall_page_runs_the_old_uninstaller", () => {
+  const script = code(template());
+  assert.doesNotMatch(script, /PageReinstall|PageLeaveReinstall|Page custom|WixMode|msiexec|_\?=/);
+  assert.doesNotMatch(script + code(safety()), /ExecWait[^\n]*(?:UninstallString|\$R1')|Exec(?:Shell)?[^\n]*uninstall/i);
+  assert.doesNotMatch(script, /OldMainBinaryName/);
+});
+
+test("payload_is_extracted_beside_then_swapped", () => {
+  const install = body(template(), "Install", "Section");
+  inOrder(install, [
+    /Call NexusBeginTransaction/,
+    /ClearErrors/,
+    /SetOutPath "\$INSTDIR\.new"/,
+    /File "\$\{MAINBINARYSRCPATH\}"/,
+    /CreateDirectory "\$INSTDIR\.new\\\\\{\{this\}\}"/,
+    /File \/a/,
+    /WriteUninstaller "\$INSTDIR\.new\\uninstall\.exe"/,
+    // A working directory inside the payload would block the rename.
+    /SetOutPath "\$TEMP"/,
+    /\$\{If\} \$\{Errors\}\n\s*Call NexusAbandon/,
+    /Call CheckComplete/,
+    /Call NexusAbandon/,
+    /Call SwapPayload/,
+    /Call NexusRegister\n\s*\$\{If\} \$\{Errors\}\n\s*!insertmacro NexusFail 4 /,
+    /StrCpy \$0 "committed"\n\s*Call NexusSetPhase/,
+    /Call NexusRetireOld/,
+    /Call NexusEndTransaction/,
+  ]);
+  // Nothing in the install section addresses the live directory itself.
+  assert.doesNotMatch(install.split("Call SwapPayload")[0], /\$INSTDIR\\|SetOutPath \$INSTDIR\b/);
+  inOrder(body(safety(), "SwapPayload"), [
+    /StrCpy \$0 "swap"\n\s*Call NexusSetPhase/,
+    /StrCpy \$0 "\$INSTDIR"\n\s*StrCpy \$1 "\$\{NEXUS_OLD\}"\n\s*Call NexusRename/,
+    /Call NexusAbandon/,
+    /StrCpy \$0 "\$\{NEXUS_NEW\}"\n\s*StrCpy \$1 "\$INSTDIR"\n\s*Call NexusRename/,
+    /Call NexusAbandon/,
+  ]);
+  // A failed swap goes through the same recovery as an interrupted one.
+  inOrder(body(safety(), "NexusAbandon"), [
+    /StrCpy \$0 "extract"\n\s*Call NexusSetPhase/,
+    /Call RecoverInterrupted/,
+    /!insertmacro NexusFail 4 /,
+  ]);
+  inOrder(body(template(), ".onInstFailed"), [/Call RecoverInterrupted/, /SetErrorLevel 4/]);
+});
+
+test("the_transaction_is_recorded_before_extraction_and_cleared_last", () => {
+  // Lists first, then the values, and the phase last: a phase implies both.
+  inOrder(body(safety(), "NexusBeginTransaction"), [
+    /new\.manifest/,
+    /old\.manifest/,
+    /"NewVersion"/,
+    /"NewDigest"/,
+    /"OldDigest"/,
+    /StrCpy \$0 "extract"\n\s*Call NexusSetPhase/,
+  ]);
+  inOrder(body(safety(), "NexusSetPhase"), [/WriteRegStr HKCU "\$\{NEXUS_TXKEY\}" "Phase" \$0/, /RegFlushKey/]);
+  inOrder(body(safety(), "NexusEndTransaction"), [/DeleteRegKey HKCU "\$\{NEXUS_TXKEY\}"/, /new\.manifest/, /RMDir "\$\{NEXUS_SETUP\}"/]);
+  const recover = body(safety(), "RecoverInterrupted");
+  inOrder(recover, [
+    /ReadRegStr \$0 HKCU "\$\{NEXUS_TXKEY\}" "Phase"/,
+    // Without a record, a .new or .old directory is someone else's.
+    /!insertmacro NexusFail 3 /,
+    // Both trees are checked against authenticated lists before either changes.
+    /old\.manifest[\s\S]*?Call \$\{un\}NexusCheckTree/,
+    /new\.manifest[\s\S]*?Call \$\{un\}NexusCheckTree/,
+    /Call \$\{un\}NexusRename/,
+    /Call \$\{un\}NexusRegister/,
+    /Call \$\{un\}NexusRetireOld/,
+    /Call \$\{un\}NexusEndTransaction/,
+  ]);
+  assert.match(body(safety(), "NexusOpenList"), /Call \$\{un\}NexusHash\n\s*\$\{If\} \$1 == ""\n\s*\$\{OrIf\} \$1 != \$3/);
+});
+
+test("downgrade_is_refused", () => {
+  const owned = body(safety(), "CheckOwnedInstall");
+  inOrder(owned, [
+    // The plugin reads a malformed installed version as older than any.
+    /Call NexusValidVersion\n\s*\$\{If\} \$1 != 1\n\s*!insertmacro NexusFail 3 /,
+    /nsis_tauri_utils::SemverCompare "\$\{VERSION\}" \$NexusOwnedVersion\n\s*Pop \$0\n\s*\$\{If\} \$0 == "-1"\n\s*!insertmacro NexusFail 3 /,
+  ]);
+  assert.doesNotMatch(template() + safety(), /ALLOWDOWNGRADES/);
+  // Recovery may finish a newer install first, so the version is read after it.
+  inOrder(body(template(), "EarlyChecks", "Section"), [/Call RecoverInterrupted/, /Call CheckOwnedInstall/]);
+});
+
+test("only_an_owned_and_unchanged_tree_is_replaced", () => {
+  inOrder(body(safety(), "CheckOwnedInstall"), [
+    /Call \$\{un\}NexusCheckLocations/,
+    /Call \$\{un\}NexusReadRegistration\n\s*\$\{If\} \$R2 == "foreign"\n\s*!insertmacro NexusFail 3 /,
+    /\$\{If\} \$R2 != "ours"\n\s*!insertmacro NexusFail 3 /,
+    /ReadRegStr \$3 HKCU "\$\{UNINSTKEY\}" "ManifestSha256"/,
+    /Call \$\{un\}NexusOpenList/,
+    /Call \$\{un\}NexusCheckTree/,
+  ]);
+  const walk = body(safety(), "NexusWalk");
+  // Links are refused in both modes, before anything is read through one.
+  inOrder(walk, [/GetFileAttributesW/, /& 0x400\n\s*IntCmp \$2 0 0 bad bad/, /Call \$\{un\}NexusWalk/]);
+  assert.match(walk, /FindFirst \$R0 \$9 "\$NexusRoot\\\$8\*\.\*"\n\s*StrCmp \$9 "" unreadable/);
+  inOrder(body(safety(), "NexusLoadList"), [/StrCSpnW/, /CompareStringOrdinal/, /IntCmp \$4 1 0 invalid invalid/]);
+});
+
+test("silent_mode_never_prompts", () => {
+  for (const text of [template(), safety()]) {
+    for (const line of code(text).split("\n").filter((line) => /\bMessageBox\b/.test(line))) {
+      assert.match(line, /\/SD ID[A-Z]+/, line);
+    }
+  }
+});
+
+test("uninstall_removes_only_manifest_entries", () => {
+  const section = body(template(), "Uninstall", "Section");
+  assert.doesNotMatch(section, /\{\{#each resources(?:_ancestors)?\}\}|RMDir[^\n]*\$INSTDIR\\|Delete "\$INSTDIR\\(?!uninstall\.exe)/);
+  inOrder(section, [
+    /Call un\.RefuseIfRunning/,
+    /Call un\.RecoverInterrupted/,
+    /Call un\.CheckOwnedInstall/,
+    /Call un\.RemoveByManifest\n\s*\$\{If\} \$NexusBad != ""\n\s*!insertmacro NexusFail 4 /,
+    /IsShortcutTarget "\$SMPROGRAMS/,
+    /IsShortcutTarget "\$DESKTOP/,
+    /DeleteRegKey HKCU "\$\{UNINSTKEY\}"/,
+  ]);
+  const remove = body(safety(), "RemoveByManifest");
+  const targets = remove.split("\n").filter((line) => /^\s*(?:Delete|RMDir)\b/.test(line)).map((line) => line.trim());
+  assert.deepEqual(targets, [
+    "Delete $0",
+    'RMDir "$NexusRoot\\$8"',
+    'Delete "$NexusRoot\\install-manifest.txt"',
+    'Delete "$NexusRoot\\uninstall.exe"',
+    'RMDir "$NexusRoot"',
+  ]);
+  // No recursive or wildcard removal anywhere.
+  for (const text of [template(), safety()]) assert.doesNotMatch(code(text), /(?:Delete|RMDir)[^\n]*\*|RMDir \/r/i);
+});
+
+test("shortcuts_that_are_not_ours_are_left_alone", () => {
+  for (const [name, path] of [
+    ["CreateOrUpdateStartMenuShortcut", "$SMPROGRAMS\\${PRODUCTNAME}.lnk"],
+    ["CreateOrUpdateDesktopShortcut", "$DESKTOP\\${PRODUCTNAME}.lnk"],
+  ]) {
+    const create = body(template(), name);
+    assert.ok(create.includes(`\${If} \${FileExists} "${path}"\n`), name);
+    inOrder(create, [/Return/, /SetOutPath \$INSTDIR/, /CreateShortcut/]);
+  }
+});
+
+test("safety_code_adds_no_files_and_the_template_requires_it", () => {
+  assert.doesNotMatch(code(safety()), /^\s*(?:File|ReserveFile|!include|!system|!execute|!addplugindir|Exec\w*)\b/m);
+  inOrder(template(), [/!define ESTIMATEDSIZE/, /\{\{#if installer_hooks\}\}\n!include "\{\{installer_hooks\}\}"\n\{\{else\}\}\n\s*!error/]);
+  // The private plugin folder, not a name anyone can plant a file under.
+  assert.doesNotMatch(template(), /\$TEMP\\MicrosoftEdge/);
 });

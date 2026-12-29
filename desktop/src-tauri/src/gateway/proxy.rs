@@ -25,8 +25,10 @@ use axum::response::Response;
 use futures_core::Stream;
 use futures_util::StreamExt as _;
 use http_body::{Frame, SizeHint};
+use hyper::body::Incoming;
 use hyper_util::client::legacy::{Client, connect::HttpConnector};
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use tokio::net::TcpStream;
 
 use super::config::GatewayConfig;
 use super::cors;
@@ -40,6 +42,16 @@ use super::errors;
 
 type BoxError = Box<dyn StdError + Send + Sync>;
 pub type GatewayClient = Client<HttpConnector, LockedStreamBody>;
+
+/// How a request reaches its upstream.
+pub enum Link<'a> {
+    /// Over a pooled connection: nothing guards the upstream.
+    Pooled(&'a GatewayClient),
+    /// Over a connection of its own, asked for after it is open: a pooled
+    /// one could lead to an earlier owner of the port. Nothing is sent when
+    /// the answer is no, and nothing is retried.
+    Fresh(&'a (dyn Fn() -> bool + Send + Sync)),
+}
 
 /// The client request body. axum's incoming-body stream is `Send` but
 /// not `Sync` (it is an unsync box), while hyper's client wants both;
@@ -121,7 +133,7 @@ const STRIPPED: [&str; 12] = [
 /// Forwards one request. `user_id` is present only after a successful
 /// session check; the service key is always injected when configured.
 pub async fn forward(
-    client: &GatewayClient,
+    link: Link<'_>,
     config: &GatewayConfig,
     request: Request<Body>,
     upstream: &Uri,
@@ -168,7 +180,17 @@ pub async fn forward(
         Ok(request) => request,
         Err(_) => return with_cors(errors::proxy_reset(), cors_headers),
     };
-    match client.request(hyper_request).await {
+    let answered = match link {
+        Link::Pooled(client) => client.request(hyper_request).await.map_err(|error| {
+            if is_refused(&error) {
+                errors::service_unavailable()
+            } else {
+                errors::proxy_reset()
+            }
+        }),
+        Link::Fresh(may_send) => send_fresh(hyper_request, may_send).await,
+    };
+    match answered {
         Ok(upstream_response) => {
             let (parts, upstream_body) = upstream_response.into_parts();
             let mut response = Response::new(Body::new(upstream_body));
@@ -195,9 +217,38 @@ pub async fn forward(
             }
             response
         }
-        Err(error) if is_refused(&error) => with_cors(errors::service_unavailable(), cors_headers),
-        _ => with_cors(errors::proxy_reset(), cors_headers),
+        Err(refusal) => with_cors(refusal, cors_headers),
     }
+}
+
+async fn send_fresh(
+    mut request: hyper::Request<LockedStreamBody>,
+    may_send: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<hyper::Response<Incoming>, Response> {
+    let uri = request.uri();
+    let (Some(host), port) = (uri.host(), uri.port_u16().unwrap_or(80)) else {
+        return Err(errors::proxy_reset());
+    };
+    // Uri keeps the brackets of an IPv6 literal.
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let stream = match TcpStream::connect((host, port)).await {
+        Ok(stream) => stream,
+        Err(error) if is_refused(&error) => return Err(errors::service_unavailable()),
+        Err(_) => return Err(errors::proxy_reset()),
+    };
+    if !may_send() {
+        return Err(errors::service_unavailable());
+    }
+    let origin_form = uri.path_and_query().map_or("/", |pq| pq.as_str()).parse();
+    *request.uri_mut() = origin_form.map_err(|_| errors::proxy_reset())?;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|_| errors::proxy_reset())?;
+    tokio::spawn(connection);
+    sender
+        .send_request(request)
+        .await
+        .map_err(|_| errors::proxy_reset())
 }
 
 /// Express 5 `res.set("content-type", value)` runs the value through

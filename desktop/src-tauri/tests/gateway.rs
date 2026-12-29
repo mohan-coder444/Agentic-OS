@@ -2459,3 +2459,281 @@ async fn an_unavailable_session_store_is_503_with_the_exact_body_and_etag() {
     assert!(!resp.has("set-cookie"));
     server.shutdown().await;
 }
+
+// ---- keyed traffic reaches only an owned listener --------------------------
+
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+fn owned_config(auth: SocketAddr, chat: SocketAddr, agent: SocketAddr) -> GatewayConfig {
+    GatewayConfig {
+        jwt_secret: Secret::new(JWT_SECRET),
+        sessions: session_store(&[("session:sid-1", r#"{"userId":"user-1"}"#)]),
+        service_key: Secret::new(SERVICE_KEY),
+        upstreams: Upstreams {
+            auth: uri_for(auth),
+            chat: uri_for(chat),
+            agent: uri_for(agent),
+            cookbook: uri_for(agent),
+        },
+        allowed_origins: vec![],
+    }
+}
+
+const ALL_OWNED: nexus_desktop::core::lifecycle::Ownership =
+    nexus_desktop::core::lifecycle::Ownership {
+        auth: true,
+        chat: true,
+        cookbook: true,
+    };
+const NONE_OWNED: nexus_desktop::core::lifecycle::Ownership =
+    nexus_desktop::core::lifecycle::Ownership {
+        auth: false,
+        chat: false,
+        cookbook: false,
+    };
+
+// Stands in for whatever takes a port after the app's listener is gone: it
+// keeps every byte sent to it.
+struct Recorder {
+    addr: SocketAddr,
+    connections: Arc<AtomicUsize>,
+    bytes: Arc<StdMutex<Vec<u8>>>,
+}
+
+fn recorder_on(addr: SocketAddr) -> Recorder {
+    let listener = std::net::TcpListener::bind(addr).expect("bind recorder");
+    let addr = listener.local_addr().expect("recorder addr");
+    let connections = Arc::new(AtomicUsize::new(0));
+    let bytes = Arc::new(StdMutex::new(Vec::new()));
+    let (seen, kept) = (connections.clone(), bytes.clone());
+    std::thread::spawn(move || {
+        use std::io::{Read as _, Write as _};
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            seen.fetch_add(1, Ordering::SeqCst);
+            stream
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .expect("timeout");
+            let mut buf = [0u8; 4096];
+            if let Ok(n) = stream.read(&mut buf)
+                && n > 0
+            {
+                kept.lock().expect("bytes").extend_from_slice(&buf[..n]);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
+        }
+    });
+    Recorder {
+        addr,
+        connections,
+        bytes,
+    }
+}
+
+fn recorder() -> Recorder {
+    recorder_on(SocketAddr::from(([127, 0, 0, 1], 0)))
+}
+
+impl Recorder {
+    async fn received(&self) -> usize {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        self.bytes.lock().expect("bytes").len()
+    }
+}
+
+async fn served(gateway: &Gateway) -> (Server, SocketAddr) {
+    let server = serve_gateway(gateway.clone(), 0).await.expect("serve");
+    let addr = SocketAddr::from(([127, 0, 0, 1], server.port()));
+    (server, addr)
+}
+
+async fn agent_post(addr: SocketAddr) -> Resp {
+    call(
+        addr,
+        "POST",
+        "/agent/run",
+        &[("Cookie", &cookie(&valid_token()))],
+        b"private prompt",
+    )
+    .await
+}
+
+// Defect: /agent forwards the key and the prompt to whatever holds 8003.
+#[tokio::test]
+async fn agent_route_is_refused_without_a_live_agent() {
+    let upstream = recorder();
+    let gateway = Gateway::new();
+    gateway.configure(owned_config(upstream.addr, upstream.addr, upstream.addr));
+    gateway.set_agent_gate(Arc::new(|| false));
+    let (server, addr) = served(&gateway).await;
+
+    let resp = agent_post(addr).await;
+    assert_eq!(resp.status, 503, "body: {}", resp.text());
+    let resp = call(addr, "GET", "/agent/api", &[], &[]).await;
+    assert_eq!(resp.status, 503);
+    assert_eq!(upstream.connections.load(Ordering::SeqCst), 0);
+    assert_eq!(upstream.received().await, 0);
+    server.shutdown().await;
+}
+
+// Defect: the answer of the gate is cached instead of asked per request.
+#[tokio::test]
+async fn agent_gate_is_checked_per_request() {
+    let (agent_addr, hits) = start_stub(200, vec![], b"agent".to_vec()).await;
+    let live = Arc::new(AtomicBool::new(true));
+    let gateway = Gateway::new();
+    gateway.configure(owned_config(agent_addr, agent_addr, agent_addr));
+    let gate = live.clone();
+    gateway.set_agent_gate(Arc::new(move || gate.load(Ordering::SeqCst)));
+    let (server, addr) = served(&gateway).await;
+
+    assert_eq!(agent_post(addr).await.status, 200);
+    assert_eq!(count(&hits), 1);
+    assert_eq!(last(&hits).body, b"private prompt");
+    assert_eq!(last(&hits).header("x-nexus-service-key"), Some(SERVICE_KEY));
+    live.store(false, Ordering::SeqCst);
+    assert_eq!(agent_post(addr).await.status, 503);
+    live.store(true, Ordering::SeqCst);
+    assert_eq!(agent_post(addr).await.status, 200);
+    assert_eq!(count(&hits), 2);
+    server.shutdown().await;
+}
+
+// Defect: ownership is checked once, the listener is then lost, and the
+// request is sent to the program that took the port.
+#[tokio::test]
+async fn a_listener_replaced_after_dispatch_receives_nothing() {
+    let first = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = first.local_addr().expect("addr").port();
+    let upstream = SocketAddr::from(([127, 0, 0, 1], port));
+    let gateway = Gateway::new();
+    gateway.set_core_ownership(ALL_OWNED);
+    gateway.configure(owned_config(upstream, upstream, upstream));
+
+    let held = Arc::new(StdMutex::new(Some(first)));
+    let replacement: Arc<StdMutex<Option<Recorder>>> = Arc::new(StdMutex::new(None));
+    let (slot, taken, hooked) = (replacement.clone(), held.clone(), gateway.clone());
+    gateway.set_before_send_hook_for_test(Arc::new(move || {
+        hooked.set_core_ownership(NONE_OWNED);
+        drop(taken.lock().expect("held").take());
+        *slot.lock().expect("slot") = Some(recorder_on(upstream));
+        // Ownership coming back does not revive the old claim.
+        hooked.set_core_ownership(ALL_OWNED);
+    }));
+    let (server, addr) = served(&gateway).await;
+
+    let resp = call(
+        addr,
+        "POST",
+        "/chat/conversations",
+        &[("Cookie", &cookie(&valid_token()))],
+        b"private message",
+    )
+    .await;
+    assert_eq!(resp.status, 503, "body: {}", resp.text());
+    let replacement = replacement.lock().expect("slot").take().expect("replaced");
+    assert_eq!(replacement.received().await, 0);
+    server.shutdown().await;
+}
+
+// Defect: the agent is replaced between the check and the send, and the gate
+// answering true again is taken as the same agent.
+#[tokio::test]
+async fn an_agent_replaced_after_dispatch_receives_nothing() {
+    let upstream = recorder();
+    let identity = Arc::new(AtomicU64::new(1));
+    let gateway = Gateway::new();
+    gateway.configure(owned_config(upstream.addr, upstream.addr, upstream.addr));
+    gateway.set_agent_gate(Arc::new(|| true));
+    let read = identity.clone();
+    gateway.set_agent_identity(Arc::new(move || read.load(Ordering::SeqCst)));
+    let replace = identity.clone();
+    gateway.set_before_send_hook_for_test(Arc::new(move || {
+        replace.fetch_add(1, Ordering::SeqCst);
+    }));
+    let (server, addr) = served(&gateway).await;
+
+    assert_eq!(agent_post(addr).await.status, 503);
+    assert_eq!(upstream.received().await, 0);
+    server.shutdown().await;
+}
+
+// Defect: a request validated under the old folder is sent, with the old
+// key, after the folder's configuration was replaced or cleared.
+#[tokio::test]
+async fn a_stale_configuration_snapshot_is_never_sent() {
+    for clear in [true, false] {
+        let upstream = recorder();
+        let gateway = Gateway::new();
+        gateway.set_core_ownership(ALL_OWNED);
+        gateway.configure(owned_config(upstream.addr, upstream.addr, upstream.addr));
+        let hooked = gateway.clone();
+        let next = owned_config(upstream.addr, upstream.addr, upstream.addr);
+        gateway.set_before_send_hook_for_test(Arc::new(move || {
+            if clear {
+                hooked.clear();
+            } else {
+                hooked.configure(next.clone());
+            }
+        }));
+        let (server, addr) = served(&gateway).await;
+
+        let resp = call(addr, "GET", "/auth/api", &[], &[]).await;
+        assert_eq!(resp.status, 503, "clear={clear}");
+        assert_eq!(upstream.received().await, 0, "clear={clear}");
+        server.shutdown().await;
+    }
+}
+
+// Defect: a pooled connection, opened to an earlier owner of the port,
+// carries a later request. Large bodies still stream on the fresh one.
+#[tokio::test]
+async fn owned_requests_use_a_fresh_connection_each_time() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let upstream = listener.local_addr().expect("addr");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let bodies = Arc::new(StdMutex::new(Vec::<usize>::new()));
+    let sizes = bodies.clone();
+    let app = Router::new().fallback(move |request: Request| {
+        let sizes = sizes.clone();
+        async move {
+            let bytes = axum::body::to_bytes(request.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            sizes.lock().expect("sizes").push(bytes.len());
+            "ok"
+        }
+    });
+    let counting = {
+        let accepted = accepted.clone();
+        axum::serve::ListenerExt::tap_io(listener, move |_| {
+            accepted.fetch_add(1, Ordering::SeqCst);
+        })
+    };
+    tokio::spawn(async move {
+        let _ = axum::serve(counting, app).await;
+    });
+    let gateway = Gateway::new();
+    gateway.set_core_ownership(ALL_OWNED);
+    gateway.configure(owned_config(upstream, upstream, upstream));
+    let (server, addr) = served(&gateway).await;
+
+    let body = vec![b'x'; 4 * 1024 * 1024];
+    for _ in 0..2 {
+        let resp = call(
+            addr,
+            "POST",
+            "/chat/builds",
+            &[("Cookie", &cookie(&valid_token()))],
+            &body,
+        )
+        .await;
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.text(), "ok");
+    }
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    assert_eq!(*bodies.lock().expect("sizes"), vec![body.len(); 2]);
+    server.shutdown().await;
+}

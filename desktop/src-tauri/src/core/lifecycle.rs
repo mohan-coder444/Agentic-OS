@@ -19,6 +19,11 @@
 // plus task abort, checked before the index phase) and discarded
 // under the slots lock, so a late result from a previous folder can
 // never become current again — nor reach index creation at all.
+//
+// A child process may be told the Cookbook's address and sends it the
+// service key. The Cookbook listeners are the only ones replaced while
+// the app runs, and they are kept until the release guard says no such
+// child can still run.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -95,6 +100,19 @@ impl CoreState {
     pub fn forwarding_allowed(&self) -> bool {
         matches!(self, CoreState::Listening)
     }
+}
+
+/// Asked before the Cookbook listeners are released: ends whatever was given
+/// their address and returns true only once it can no longer run.
+pub type ReleaseGuard = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
+/// What an agent about to start may call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AgentDependencies {
+    pub chat: CoreState,
+    pub vectors: CoreState,
+    /// Both Cookbook listeners of the current selection are ours.
+    pub cookbook: bool,
 }
 
 /// The lifecycle is the sole authority for forwarding ownership: it
@@ -286,6 +304,9 @@ struct Inner {
     servers: Mutex<Option<BoundServers>>,
     cookbook_selection: Mutex<Option<(u64, CoreConfig)>>,
     cookbook_generation: Arc<AtomicU64>,
+    /// The generation whose Cookbook state is known.
+    cookbook_settled: AtomicU64,
+    release_guard: Mutex<Option<ReleaseGuard>>,
     cookbook_changed: tokio::sync::Notify,
     cookbook_worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
     stop: AtomicBool,
@@ -521,6 +542,8 @@ impl CoreHandle {
                 servers: Mutex::new(None),
                 cookbook_selection: Mutex::new(None),
                 cookbook_generation: Arc::new(AtomicU64::new(0)),
+                cookbook_settled: AtomicU64::new(0),
+                release_guard: Mutex::new(None),
                 cookbook_changed: tokio::sync::Notify::new(),
                 cookbook_worker: Mutex::new(None),
                 stop: AtomicBool::new(false),
@@ -602,6 +625,49 @@ impl CoreHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
         self.notify_ownership();
+    }
+
+    /// Installs the guard the Cookbook listeners are released through.
+    pub fn set_release_guard(&self, guard: ReleaseGuard) {
+        *self
+            .inner
+            .release_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(guard);
+    }
+
+    /// Withdraws all forwarding ownership for good, keeping the listeners.
+    pub fn revoke_forwarding(&self) {
+        lock_forwarding(&self.inner).revoked = true;
+        self.notify_ownership();
+    }
+
+    /// Whether both Cookbook listeners of the current selection are ours.
+    pub fn cookbook_owned(&self) -> bool {
+        let forwarding = lock_forwarding(&self.inner);
+        !forwarding.revoked && forwarding.cookbook.forwarding_allowed()
+    }
+
+    /// Waits, up to `bound`, until the chat and vector ports have had their
+    /// first bind attempt and the Cookbook of the current selection is
+    /// decided, then reports what an agent may call.
+    pub async fn agent_dependencies(&self, bound: Duration) -> AgentDependencies {
+        let deadline = tokio::time::Instant::now() + bound;
+        loop {
+            let settled = self.inner.cookbook_settled.load(Ordering::SeqCst) == self.generation();
+            let chat = self.chat_state();
+            let vectors = self.vectors_state();
+            if (settled && chat != CoreState::Starting && vectors != CoreState::Starting)
+                || tokio::time::Instant::now() >= deadline
+            {
+                return AgentDependencies {
+                    chat,
+                    vectors,
+                    cookbook: settled && self.cookbook_owned(),
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     /// Takes the single-flight Start slot. A second overlapping Start
@@ -849,6 +915,11 @@ impl CoreHandle {
             .as_ref()
             .map(|_| (generation, config.clone()));
         lock_forwarding(&self.inner).cookbook = CoreState::Failed;
+        if config.cookbook.is_none() {
+            self.inner
+                .cookbook_settled
+                .store(generation, Ordering::SeqCst);
+        }
         drop(selection);
         self.notify_ownership();
         self.inner.cookbook_changed.notify_one();
@@ -897,6 +968,7 @@ impl CoreHandle {
         slots.vectors = None;
         slots.vectors_key = None;
         slots.configured = false;
+        let generation = slots.generation;
         drop(slots);
         self.cancel_init();
         let mut selection = self
@@ -906,6 +978,9 @@ impl CoreHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *selection = None;
         lock_forwarding(&self.inner).cookbook = CoreState::Failed;
+        self.inner
+            .cookbook_settled
+            .store(generation, Ordering::SeqCst);
         drop(selection);
         self.notify_ownership();
         self.inner.cookbook_changed.notify_one();
@@ -917,8 +992,9 @@ impl CoreHandle {
     /// bind cycle already in flight) may reauthorize anything.
     /// Bound servers are taken down by `shutdown_servers_bounded`.
     pub fn stop(&self) {
+        // Revoked before anything reacts to the stop and releases a port.
+        self.revoke_forwarding();
         self.inner.stop.store(true, Ordering::SeqCst);
-        lock_forwarding(&self.inner).revoked = true;
         {
             let mut slots = self.lock_slots();
             slots.generation += 1;
@@ -928,7 +1004,6 @@ impl CoreHandle {
         }
         self.cancel_init();
         self.inner.cookbook_changed.notify_one();
-        self.notify_ownership();
     }
 
     async fn init_loop(
@@ -1033,9 +1108,25 @@ impl CoreHandle {
             return;
         }
         lock_forwarding(&self.inner).cookbook = state;
+        self.inner
+            .cookbook_settled
+            .store(generation, Ordering::SeqCst);
         drop(selection);
         drop(slots);
         self.notify_ownership();
+    }
+
+    async fn release_allowed(&self) -> bool {
+        let guard = self
+            .inner
+            .release_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match guard {
+            Some(guard) => guard().await,
+            None => true,
+        }
     }
 
     fn publish_auth_chat(&self, auth: CoreState, chat: CoreState) {
@@ -1053,6 +1144,14 @@ impl CoreHandle {
         loop {
             if self.inner.stop.load(Ordering::SeqCst) {
                 if let Some(old) = bound.take() {
+                    if !self.release_allowed().await {
+                        // Something may still call these ports: they stay
+                        // bound until the process ends.
+                        let _ =
+                            tokio::time::timeout(ROLLBACK_TIMEOUT, old.context.shutdown()).await;
+                        std::mem::forget((old.http, old.tls));
+                        return;
+                    }
                     if !self.stop_cookbook_bound(old).await {
                         return;
                     }
@@ -1095,6 +1194,13 @@ impl CoreHandle {
                     .as_ref()
                     .is_some_and(|current| current.generation != generation)
                 {
+                    if !self.release_allowed().await {
+                        tokio::select! {
+                            _ = &mut changed => {},
+                            _ = tokio::time::sleep(self.inner.bind_retry) => {},
+                        }
+                        continue;
+                    }
                     let old = bound.take().expect("checked above");
                     if !self.stop_cookbook_bound(old).await {
                         self.publish_cookbook_for(generation, CoreState::Failed);
@@ -1202,12 +1308,15 @@ impl CoreHandle {
                         }
                     }
                 }
-            } else if let Some(old) = bound.take() {
-                if !self.stop_cookbook_bound(old).await {
-                    return;
+            } else if bound.is_some() {
+                if self.release_allowed().await {
+                    let old = bound.take().expect("checked above");
+                    if !self.stop_cookbook_bound(old).await {
+                        return;
+                    }
+                    attempted_generation = None;
+                    continue;
                 }
-                attempted_generation = None;
-                continue;
             } else if let Some((_, context, _)) = pending.take() {
                 if !tokio::time::timeout(ROLLBACK_TIMEOUT, context.shutdown())
                     .await
@@ -1397,6 +1506,7 @@ mod tests {
     use super::*;
     include!("lifecycle/task12_tests.rs");
     include!("lifecycle/vectors_tests.rs");
+    include!("lifecycle/dependency_tests.rs");
 
     #[test]
     fn cookbook_state_details_name_service_and_port() {

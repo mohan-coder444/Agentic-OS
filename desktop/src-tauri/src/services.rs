@@ -4,6 +4,7 @@
 // including the codes and messages the services gate shows.
 
 use std::ffi::{OsStr, OsString};
+use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -16,10 +17,13 @@ use tokio::net::TcpStream;
 
 use crate::core::lifecycle::{CoreHandle, CoreState};
 use crate::core::session_store::{SessionStore, default_sessions_file};
+use crate::core::standalone::DEFAULT_VECTORS_PORT;
+use crate::gateway::config::parse_env;
 use crate::gateway::{
     ConfigError, DEFAULT_ORIGINS, Gateway, GatewayConfig, Upstreams, upstream_uri,
 };
 use crate::policy::base64url;
+use crate::sidecar::{STOP_BOUND, Sidecar, SidecarError};
 
 const SETTINGS_FILE: &str = "settings.json";
 /// The port the in-app gateway listens on.
@@ -341,12 +345,125 @@ pub fn with_agent_details(
     status
 }
 
+const COOKBOOK_WARNING: &str = " Cookbook forwarding is disabled: ";
+
 fn append_cookbook_warning(mut detail: String, warning: Option<&str>) -> String {
     if let Some(warning) = warning {
-        detail.push_str(" Cookbook forwarding is disabled: ");
+        detail.push_str(COOKBOOK_WARNING);
         detail.push_str(warning);
     }
     detail
+}
+
+// --- The agent and the listeners it calls --------------------------------
+
+/// Whether the agent behind 8003 is the live sidecar of the folder whose
+/// configuration is published.
+pub fn agent_owned(sidecar: &Sidecar, configs: &DesktopConfigs) -> bool {
+    let loaded = configs.loaded_folder();
+    loaded.is_some() && sidecar.live_folder() == loaded
+}
+
+/// A healthy answer on 8003 counts only from the app's own agent.
+pub fn require_owned_agent(mut status: Status, owned: bool) -> Status {
+    if owned || !status.reachable {
+        return status;
+    }
+    let warning = status
+        .detail
+        .find(COOKBOOK_WARNING)
+        .map_or("", |at| &status.detail[at..]);
+    status.detail = format!("{AGENT_NOT_RUNNING}{warning}");
+    status.reachable = false;
+    status
+}
+
+/// Ties the Cookbook listeners to the agent that calls them: it is spawned
+/// with their address only while they are ours, and they are released only
+/// once it is proven gone.
+pub fn guard_agent(sidecar: &Arc<Sidecar>, core: &CoreHandle) {
+    let owner = core.clone();
+    sidecar.set_cookbook_owner_check(Arc::new(move || owner.cookbook_owned()));
+    let sidecar = sidecar.clone();
+    core.set_release_guard(Arc::new(move || {
+        let sidecar = sidecar.clone();
+        Box::pin(async move { sidecar.release_cookbook(STOP_BOUND).await })
+    }));
+}
+
+/// Forwards `/agent` only to the live agent of the loaded folder.
+pub fn guard_gateway(gateway: &Gateway, sidecar: &Arc<Sidecar>, configs: &Arc<DesktopConfigs>) {
+    let (agent, loaded) = (sidecar.clone(), configs.clone());
+    gateway.set_agent_gate(Arc::new(move || agent_owned(&agent, &loaded)));
+    let agent = sidecar.clone();
+    gateway.set_agent_identity(Arc::new(move || agent.identity()));
+}
+
+/// Runs `start` once chat and the vector store are ours, telling it whether
+/// the Cookbook is too. The agent sends its key and the user's data to those
+/// ports, so it is not started while another program may hold one. Without the
+/// Cookbook it gets no address for it; a later Start, once both Cookbook
+/// ports are ours, restarts it with one.
+pub async fn start_agent<F>(
+    core: &CoreHandle,
+    bound: Duration,
+    start: impl FnOnce(bool) -> F,
+) -> Result<(), Outcome>
+where
+    F: Future<Output = Result<(), SidecarError>>,
+{
+    let needs = core.agent_dependencies(bound).await;
+    let unavailable = needs
+        .chat
+        .unavailable_detail("chat", CHAT_PORT)
+        .or_else(|| {
+            needs
+                .vectors
+                .unavailable_detail("vector", DEFAULT_VECTORS_PORT)
+        });
+    if let Some(detail) = unavailable {
+        return Err(Outcome::failed(SidecarError::Dependency.code(), detail));
+    }
+    start(needs.cookbook)
+        .await
+        .map_err(|error| Outcome::failed(error.code(), error.label()))
+}
+
+/// Commits a folder change once the old folder's agent is proven gone, and
+/// ends any agent a Start put up for it meanwhile. Without that proof nothing
+/// changes.
+pub async fn change_selection<E: From<SidecarError>>(
+    sidecar: &Sidecar,
+    configs: &DesktopConfigs,
+    gateway: &Gateway,
+    core: &CoreHandle,
+    apply: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
+    if !sidecar.stop(STOP_BOUND).await {
+        return Err(SidecarError::NotStopped.into());
+    }
+    configs.commit_selection(gateway, core, apply)?;
+    // Unproven here, it stays refused and keeps the ports it was given.
+    sidecar.stop(STOP_BOUND).await;
+    Ok(())
+}
+
+/// Exit order: forwarding ends, the agent is stopped, and only then are the
+/// listeners it calls given up. Returns false, with them still bound, when
+/// the agent may still run.
+pub async fn shutdown_for_exit(
+    sidecar: &Sidecar,
+    core: &CoreHandle,
+    sidecar_bound: Duration,
+    core_bound: Duration,
+) -> bool {
+    core.revoke_forwarding();
+    if !sidecar.stop(sidecar_bound).await {
+        return false;
+    }
+    core.stop();
+    core.shutdown_servers_bounded(core_bound).await;
+    true
 }
 
 async fn probe(addr: SocketAddr) -> io::Result<u16> {
@@ -984,8 +1101,12 @@ pub fn ensure_service_key(root_env: &Path) -> io::Result<KeyOutcome> {
         b"\n"
     };
 
-    if let Some((start, end, value)) = find_service_key_line(&content) {
-        if value.iter().any(|b| !b.is_ascii_whitespace()) {
+    if let Some((start, end, _)) = find_service_key_line(&content) {
+        // Empty as the loader reads it, so a quoted "" is filled in too.
+        if parse_env(&String::from_utf8_lossy(&content[start..end]))
+            .values()
+            .any(|value| !value.is_empty())
+        {
             return Ok(KeyOutcome::Present);
         }
         let mut out = Vec::with_capacity(content.len() + 48);

@@ -144,7 +144,7 @@ pub(crate) fn read_env_file(path: &Path) -> Result<HashMap<String, String>, Conf
 // dotenv-shaped parsing: `KEY=value` lines, an optional `export ` prefix,
 // `#` comments, surrounding single or double quotes stripped, CRLF
 // tolerated, and an unquoted trailing ` #` comment cut off.
-fn parse_env(content: &str) -> HashMap<String, String> {
+pub(crate) fn parse_env(content: &str) -> HashMap<String, String> {
     let mut values: HashMap<String, String> = HashMap::new();
     for raw_line in content.lines() {
         let line = raw_line.trim();

@@ -1799,3 +1799,457 @@ async fn a_vector_service_that_cannot_start_fails_the_gate_instead_of_starting_f
     assert!(!gated.reachable);
     assert_eq!(gated.detail, "The vector service could not start.");
 }
+
+// ---- keyed traffic reaches only listeners this app owns --------------------
+
+use nexus_desktop::services::{
+    AGENT_NOT_RUNNING, Status, agent_owned, change_selection, guard_agent, require_owned_agent,
+    shutdown_for_exit, start_agent,
+};
+use nexus_desktop::sidecar::{AgentEnv, LaunchSpec, Sidecar, SidecarPaths, StartOptions};
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn answers(port: u16) -> bool {
+    std::net::TcpStream::connect_timeout(
+        &SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        Duration::from_millis(300),
+    )
+    .is_ok()
+}
+
+async fn eventually(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !ready() {
+        assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+struct FakeAgent {
+    spec: LaunchSpec,
+    // Listened on by the child for as long as it lives.
+    beacon: u16,
+}
+
+fn fake_agent(folder: &Path, cookbook: Option<u16>, pairs: &[(&str, String)]) -> FakeAgent {
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
+    let node = target
+        .join("debug")
+        .join("examples")
+        .join(format!("fake_node{}", std::env::consts::EXE_SUFFIX));
+    assert!(node.is_file(), "missing {}", node.display());
+    let agent_dir = temp_dir(&format!("agent-{}", free_port()));
+    std::fs::write(agent_dir.join("index.js"), "// not run\n").unwrap();
+    let port = free_port();
+    let beacon = free_port();
+    let mut env = std::collections::BTreeMap::from([
+        ("PORT".to_string(), port.to_string()),
+        ("FAKE_NODE_BEACON_PORT".to_string(), beacon.to_string()),
+        (
+            "COOKBOOK_SERVICE_URL".to_string(),
+            cookbook.map_or_else(String::new, |port| format!("http://127.0.0.1:{port}")),
+        ),
+    ]);
+    for (key, value) in pairs {
+        env.insert((*key).to_string(), value.clone());
+    }
+    let log = temp_dir(&format!("agent-log-{port}")).join("agent.log");
+    FakeAgent {
+        spec: LaunchSpec {
+            folder: folder.to_path_buf(),
+            paths: SidecarPaths { node, agent_dir },
+            env: AgentEnv::from_map(env),
+            log,
+            options: StartOptions {
+                port,
+                health_timeout: Duration::from_secs(30),
+            },
+        },
+        beacon,
+    }
+}
+
+// A selected folder's core configuration that never reaches a database.
+fn offline_core_config(folder: &Path, cookbook: bool) -> nexus_desktop::core::config::CoreConfig {
+    let mut config = load_test_core_config(folder);
+    config.mongo_uri = nexus_desktop::gateway::Secret::new("not-a-mongo-uri");
+    if !cookbook {
+        config.cookbook = None;
+    }
+    config
+}
+
+struct CorePorts {
+    auth: u16,
+    chat: u16,
+    cookbook: (u16, u16),
+    vectors: u16,
+}
+
+impl CorePorts {
+    fn free() -> Self {
+        Self {
+            auth: free_port(),
+            chat: free_port(),
+            cookbook: (free_port(), free_port()),
+            vectors: free_port(),
+        }
+    }
+}
+
+fn serve_core(core: &CoreHandle, ports: &CorePorts) -> tokio::task::JoinHandle<()> {
+    let store = nexus_desktop::core::vectors::VectorStore::open(
+        &temp_dir(&format!("vectors-{}", ports.vectors)),
+        nexus_desktop::core::vectors::routes::COLLECTION,
+    )
+    .unwrap();
+    core.start_vectors(ports.vectors, Arc::new(store));
+    let (core, auth, chat, cookbook) = (core.clone(), ports.auth, ports.chat, ports.cookbook);
+    tokio::spawn(async move { core.run_bind_loop(auth, chat, cookbook).await })
+}
+
+async fn end_core(core: &CoreHandle, bind: tokio::task::JoinHandle<()>) {
+    core.stop();
+    core.shutdown_servers_bounded(Duration::from_secs(5)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), bind).await;
+}
+
+// Defect: another program answering 8003 with 200 makes the gate report the
+// agent as running.
+#[test]
+fn healthy_foreign_agent_is_not_ready() {
+    let healthy = Status {
+        reachable: true,
+        detail: "Gateway is running.".into(),
+    };
+    let refused = require_owned_agent(healthy.clone(), false);
+    assert!(!refused.reachable);
+    assert_eq!(refused.detail, AGENT_NOT_RUNNING);
+    assert_eq!(require_owned_agent(healthy.clone(), true), healthy);
+
+    let warned = require_owned_agent(
+        Status {
+            reachable: true,
+            detail: "Gateway is running. Cookbook forwarding is disabled: busy.".into(),
+        },
+        false,
+    );
+    assert_eq!(
+        warned.detail,
+        format!("{AGENT_NOT_RUNNING} Cookbook forwarding is disabled: busy.")
+    );
+    let other = Status {
+        reachable: false,
+        detail: "Another program is using port 8002.".into(),
+    };
+    assert_eq!(require_owned_agent(other.clone(), false), other);
+}
+
+// Defect: the agent is started while chat or the vector store is not ours, and
+// sends its key and the user's data to the program holding that port.
+#[tokio::test]
+async fn held_chat_or_vector_port_means_no_launch() {
+    use std::io::Read as _;
+
+    for held_chat in [true, false] {
+        let ports = CorePorts::free();
+        let port = if held_chat { ports.chat } else { ports.vectors };
+        let held = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+        held.set_nonblocking(true).unwrap();
+        let folder = full_folder(&format!("held-{held_chat}"), "synthetic-held-key");
+        let core = CoreHandle::new();
+        core.apply_config(offline_core_config(&folder, false));
+        let bind = serve_core(&core, &ports);
+        eventually("the held port is reported", || {
+            let state = if held_chat {
+                core.chat_state()
+            } else {
+                core.vectors_state()
+            };
+            state == CoreState::PortBusy
+        })
+        .await;
+
+        let launched = std::sync::atomic::AtomicBool::new(false);
+        let refused = start_agent(&core, Duration::from_secs(5), |_| {
+            launched.store(true, std::sync::atomic::Ordering::SeqCst);
+            async { Ok(()) }
+        })
+        .await
+        .unwrap_err();
+        assert!(!launched.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!refused.ok);
+        assert_eq!(refused.code, "agent-dependency");
+        let named = if held_chat { 8002 } else { 8007 };
+        assert_eq!(
+            refused.message,
+            format!("Another program is using port {named}.")
+        );
+        while let Ok((mut stream, _)) = held.accept() {
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            let mut bytes = Vec::new();
+            let _ = stream.read_to_end(&mut bytes);
+            assert!(bytes.is_empty(), "nothing reaches the other program");
+        }
+        drop(held);
+
+        eventually("the port is bound after release", || {
+            core.chat_state() == CoreState::Listening
+                && core.vectors_state() == CoreState::Listening
+        })
+        .await;
+        let started = start_agent(&core, Duration::from_secs(5), |cookbook| {
+            assert!(!cookbook, "this selection has no Cookbook");
+            launched.store(true, std::sync::atomic::Ordering::SeqCst);
+            async { Ok(()) }
+        })
+        .await;
+        assert_eq!(started, Ok(()));
+        assert!(launched.load(std::sync::atomic::Ordering::SeqCst));
+        end_core(&core, bind).await;
+    }
+}
+
+// Defect: the old folder's agent is still running while the new folder is
+// committed, or one started during the change survives it.
+#[tokio::test(flavor = "multi_thread")]
+async fn change_selection_stops_agent_before_apply() {
+    let configs = test_configs();
+    let gateway = Gateway::new();
+    let core = CoreHandle::new();
+    let sidecar = Arc::new(Sidecar::new());
+    let folder = full_folder("change-selection", "synthetic-change-key");
+    configs.try_configure(&gateway, &core, Some(&folder), configs.generation());
+    let first = fake_agent(&folder, None, &[]);
+    assert_eq!(sidecar.launch(&sidecar.ticket(), first.spec).await, Ok(()));
+    assert!(agent_owned(&sidecar, &configs));
+
+    let during = fake_agent(&folder, None, &[]);
+    let (during_spec, during_beacon) = (during.spec, during.beacon);
+    let generation = configs.generation();
+    let result: Result<(), std::io::Error> =
+        change_selection(&sidecar, &configs, &gateway, &core, || {
+            assert_eq!(sidecar.live_folder(), None);
+            assert!(!answers(first.beacon), "the old agent has exited");
+            // A Start for the old folder that lands during the change.
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current()
+                    .block_on(sidecar.launch(&sidecar.ticket(), during_spec))
+            })
+            .unwrap();
+            Ok(())
+        })
+        .await;
+    result.unwrap();
+    assert_eq!(configs.generation(), generation + 1);
+    assert_eq!(sidecar.live_folder(), None);
+    assert!(
+        !answers(during_beacon),
+        "started during the change: stopped"
+    );
+    assert!(!agent_owned(&sidecar, &configs));
+
+    // Without proof that the agent exited, the selection stays as it was.
+    let stuck = fake_agent(&folder, None, &[]);
+    assert_eq!(sidecar.launch(&sidecar.ticket(), stuck.spec).await, Ok(()));
+    sidecar.set_exit_unprovable_for_test(true);
+    let mut applied = false;
+    let result: Result<(), std::io::Error> =
+        change_selection(&sidecar, &configs, &gateway, &core, || {
+            applied = true;
+            Ok(())
+        })
+        .await;
+    assert!(result.is_err());
+    assert!(!applied);
+    assert_eq!(configs.generation(), generation + 1);
+    sidecar.set_exit_unprovable_for_test(false);
+    assert!(sidecar.stop(Duration::from_secs(5)).await);
+}
+
+// Defect: exit gives up the listeners the agent still calls, so its last
+// requests reach whoever binds them next.
+#[tokio::test]
+async fn exit_stops_agent_before_releasing_listeners() {
+    let ports = CorePorts::free();
+    let folder = full_folder("exit-order", "synthetic-exit-key");
+    let core = CoreHandle::new();
+    core.apply_config(offline_core_config(&folder, false));
+    let bind = serve_core(&core, &ports);
+    eventually("chat listens", || core.chat_state() == CoreState::Listening).await;
+    let sidecar = Arc::new(Sidecar::new());
+    // It ignores the request to exit, so the stop takes its grace period.
+    let agent = fake_agent(&folder, None, &[]);
+    assert_eq!(sidecar.launch(&sidecar.ticket(), agent.spec).await, Ok(()));
+
+    let chat = ports.chat;
+    let beacon = agent.beacon;
+    let watch = std::thread::spawn(move || {
+        while answers(chat) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        answers(beacon)
+    });
+    assert!(
+        shutdown_for_exit(
+            &sidecar,
+            &core,
+            Duration::from_secs(5),
+            Duration::from_secs(5)
+        )
+        .await
+    );
+    assert!(
+        !watch.join().unwrap(),
+        "the agent had exited when chat first refused a connection"
+    );
+    let _ = tokio::time::timeout(Duration::from_secs(5), bind).await;
+}
+
+#[tokio::test]
+async fn exit_keeps_listeners_while_the_agent_may_still_run() {
+    let ports = CorePorts::free();
+    let folder = full_folder("exit-stuck", "synthetic-exit-key");
+    let core = CoreHandle::new();
+    core.apply_config(offline_core_config(&folder, false));
+    let bind = serve_core(&core, &ports);
+    eventually("chat listens", || core.chat_state() == CoreState::Listening).await;
+    let sidecar = Arc::new(Sidecar::new());
+    let agent = fake_agent(&folder, None, &[]);
+    assert_eq!(sidecar.launch(&sidecar.ticket(), agent.spec).await, Ok(()));
+    sidecar.set_exit_unprovable_for_test(true);
+    assert!(
+        !shutdown_for_exit(
+            &sidecar,
+            &core,
+            Duration::from_secs(2),
+            Duration::from_secs(2)
+        )
+        .await
+    );
+    assert!(answers(ports.chat));
+    assert!(answers(ports.vectors));
+    sidecar.set_exit_unprovable_for_test(false);
+    assert!(sidecar.stop(Duration::from_secs(5)).await);
+    end_core(&core, bind).await;
+}
+
+// Defect: a repeated Start or a failed publication frees the Cookbook ports
+// while the agent that sends the key there is still alive.
+#[tokio::test]
+async fn republishing_ends_the_cookbook_agent_before_its_ports_are_free() {
+    let ports = CorePorts::free();
+    let folder = full_folder("republish", "synthetic-republish-key");
+    let core = CoreHandle::new();
+    let sidecar = Arc::new(Sidecar::new());
+    guard_agent(&sidecar, &core);
+    core.apply_config(offline_core_config(&folder, true));
+    let bind = serve_core(&core, &ports);
+    eventually("the Cookbook listens", || {
+        core.cookbook_state() == CoreState::Listening
+    })
+    .await;
+
+    // A repeated Start publishes the same folder again.
+    let agent = fake_agent(&folder, Some(ports.cookbook.0), &[]);
+    assert_eq!(sidecar.launch(&sidecar.ticket(), agent.spec).await, Ok(()));
+    core.apply_config(offline_core_config(&folder, true));
+    eventually("the old agent is gone", || !answers(agent.beacon)).await;
+    assert_eq!(sidecar.live_folder(), None);
+    eventually("the Cookbook listens again", || {
+        core.cookbook_state() == CoreState::Listening
+    })
+    .await;
+
+    // A failed publication clears; another program then takes the port.
+    let agent = fake_agent(&folder, Some(ports.cookbook.0), &[]);
+    assert_eq!(sidecar.launch(&sidecar.ticket(), agent.spec).await, Ok(()));
+    core.clear();
+    let port = ports.cookbook.0;
+    let mut foreign = None;
+    eventually("the port is free", || {
+        foreign = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok();
+        foreign.is_some()
+    })
+    .await;
+    assert!(!answers(agent.beacon), "no agent is left to call the port");
+    end_core(&core, bind).await;
+}
+
+// Defect: a Cookbook port conflict either blocks chat, or hands the agent the
+// other program's address.
+#[tokio::test]
+async fn a_cookbook_conflict_leaves_chat_working_and_the_holder_untouched() {
+    use std::io::Read as _;
+
+    let ports = CorePorts::free();
+    let held = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, ports.cookbook.0)).unwrap();
+    held.set_nonblocking(true).unwrap();
+    let folder = full_folder("conflict", "synthetic-conflict-key");
+    let core = CoreHandle::new();
+    let gateway = Gateway::new();
+    let configs = Arc::new(test_configs());
+    let sidecar = Arc::new(Sidecar::new());
+    guard_agent(&sidecar, &core);
+    nexus_desktop::services::guard_gateway(&gateway, &sidecar, &configs);
+    configs.try_configure(&gateway, &core, Some(&folder), configs.generation());
+    core.apply_config(offline_core_config(&folder, true));
+    let bind = serve_core(&core, &ports);
+    eventually("chat listens and the Cookbook is busy", || {
+        core.chat_state() == CoreState::Listening && core.cookbook_state() == CoreState::PortBusy
+    })
+    .await;
+
+    let agent = fake_agent(&folder, None, &[]);
+    let started = start_agent(&core, Duration::from_secs(10), |cookbook| {
+        assert!(!cookbook);
+        let sidecar = sidecar.clone();
+        async move { sidecar.launch(&sidecar.ticket(), agent.spec).await }
+    })
+    .await;
+    assert_eq!(started, Ok(()));
+    assert!(agent_owned(&sidecar, &configs));
+    let (status, body) = until_http(ports.chat, "/api").await;
+    assert_eq!(status, 200, "{body}");
+    assert!(held.accept().is_err(), "nothing connected to the holder");
+
+    assert!(sidecar.stop(Duration::from_secs(5)).await);
+    end_core(&core, bind).await;
+    let _ = held.accept().map(|(mut stream, _)| {
+        let mut bytes = Vec::new();
+        let _ = stream.read_to_end(&mut bytes);
+        assert!(bytes.is_empty());
+    });
+}
+
+// Defect: a quoted empty key counts as present, so loading fails afterwards
+// with a message that holds the .env file's absolute path.
+#[tokio::test]
+async fn a_quoted_empty_service_key_is_replaced_at_start() {
+    for quoted in ["\"\"", "''", " \"\" "] {
+        let project = temp_dir("quoted-empty-key");
+        write_full_project(&project);
+        std::fs::write(
+            project.join(".env"),
+            format!("NEXUS_SERVICE_KEY={quoted}\r\n"),
+        )
+        .unwrap();
+        let run = start_once(Some(&project)).await;
+        assert_eq!(run.outcome, started(), "{quoted}");
+        let text = std::fs::read_to_string(project.join(".env")).unwrap();
+        assert_valid_key(key_value(&text).unwrap());
+        assert!(text.ends_with("\r\n"));
+    }
+}

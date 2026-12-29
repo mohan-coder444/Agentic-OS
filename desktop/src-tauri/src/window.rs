@@ -36,13 +36,17 @@ use nexus_desktop::policy::{
 use nexus_desktop::server::Server;
 use nexus_desktop::services::{
     AUTH_PORT, CHAT_PORT, COOKBOOK_PORT, COOKBOOK_TLS_PORT, DesktopConfigs, GATEWAY_PORT,
-    GatewayState, Health, Outcome, Settings, start_services, with_agent_details,
+    GatewayState, Health, Outcome, Settings, agent_owned, change_selection, guard_agent,
+    guard_gateway, require_owned_agent, shutdown_for_exit, start_agent, start_services,
+    with_agent_details,
 };
 use nexus_desktop::sidecar::{STOP_BOUND, Sidecar, SidecarError, Ticket};
 use nexus_desktop::signin::SignIn;
 
 const DENIED: &str = "The desktop bridge is not available in this window.";
 const SHUTDOWN_BOUND: Duration = Duration::from_secs(3);
+// How long a Start waits for the listeners the agent calls.
+const DEPENDENCY_BOUND: Duration = Duration::from_secs(10);
 // RC3's Electron userData folder: the settings file is shared with it.
 const RC3_PROFILE: &str = "nexus-ai-desktop";
 
@@ -54,7 +58,7 @@ pub struct Shell {
     gateway_server: Arc<Mutex<Option<Server>>>,
     gateway_state: Arc<Mutex<GatewayState>>,
     gateway_stop: Arc<AtomicBool>,
-    desktop_configs: DesktopConfigs,
+    desktop_configs: Arc<DesktopConfigs>,
     core: CoreHandle,
     sign_in: SignIn,
     attendance_store: Store,
@@ -79,14 +83,17 @@ async fn start_sidecar(
     shell: &Shell,
     ticket: &Ticket,
     folder: &std::path::Path,
-) -> Result<(), SidecarError> {
+) -> Result<(), Outcome> {
     let (Some(exe_dir), Some(local_app_data)) = (exe_dir(), local_app_data()) else {
-        return Err(SidecarError::Missing);
+        let missing = SidecarError::Missing;
+        return Err(Outcome::failed(missing.code(), missing.label()));
     };
-    shell
-        .sidecar
-        .start(ticket, &exe_dir, folder, &local_app_data)
-        .await
+    start_agent(&shell.core, DEPENDENCY_BOUND, |cookbook| {
+        shell
+            .sidecar
+            .start(ticket, &exe_dir, folder, &local_app_data, cookbook)
+    })
+    .await
 }
 
 /// The bind loop's forwarding-ownership sink: the lifecycle computes
@@ -164,7 +171,7 @@ async fn nexus_status(
             .await;
         if shell.desktop_configs.generation() == generation {
             let health = with_agent_details(
-                health,
+                require_owned_agent(health, agent_owned(&shell.sidecar, &shell.desktop_configs)),
                 shell.sidecar.failure().map(SidecarError::label),
                 shell
                     .core
@@ -228,7 +235,7 @@ async fn nexus_start_services(
         Some(folder) if outcome.ok && shell.desktop_configs.generation() == generation => {
             match start_sidecar(&shell, &ticket, folder).await {
                 Ok(()) => outcome,
-                Err(error) => Outcome::failed(error.code(), error.label()),
+                Err(refused) => refused,
             }
         }
         _ => outcome,
@@ -275,18 +282,18 @@ async fn nexus_pick_project_folder(
     // The selection commit (settings write + generation bump + clearing
     // both, serialized in the coordinator) supersedes any in-flight
     // load/Start for the old folder at once; the next status() loads
-    // the new folder's configurations (or keeps both cleared).
-    shell
-        .desktop_configs
-        .commit_selection(&shell.gateway, &shell.core, || {
-            shell.settings.set_project_folder(&folder)
-        })
-        .map_err(|error| error.to_string())?;
-    // The old folder's agent (running or still starting) goes with it. The
-    // epoch is taken right after the commit, so the teardown ends only what
-    // started before; a Start for the new folder is never touched.
-    let epoch = shell.sidecar.invalidate();
-    shell.sidecar.stop_before(epoch, STOP_BOUND).await;
+    // the new folder's configurations (or keeps both cleared). The old
+    // folder's agent (running or still starting) is ended first, and
+    // without proof that it exited the selection stays as it was.
+    change_selection(
+        &shell.sidecar,
+        &shell.desktop_configs,
+        &shell.gateway,
+        &shell.core,
+        || shell.settings.set_project_folder(&folder),
+    )
+    .await
+    .map_err(|error: std::io::Error| error.to_string())?;
     shell.health.invalidate();
     let mut outcome = Outcome::succeeded("project-folder-selected", "Project folder selected.");
     outcome.project_folder = Some(folder.to_string_lossy().into_owned());
@@ -496,6 +503,11 @@ pub fn run(
                     root
                 }
             };
+            // The agent's guards go on before any listener is served.
+            let desktop_configs = Arc::new(DesktopConfigs::new());
+            let sidecar = Arc::new(Sidecar::new());
+            guard_agent(&sidecar, &core);
+            guard_gateway(&listener_gateway, &sidecar, &desktop_configs);
             spawn_gateway_listener(
                 listener_gateway,
                 listener_state.clone(),
@@ -506,7 +518,6 @@ pub fn run(
             spawn_core_listener(listener_core);
             // The app owns the one session store (shared by the core's auth
             // and the gateway), so it prunes it hourly.
-            let desktop_configs = DesktopConfigs::new();
             tauri::async_runtime::spawn(prune_loop(desktop_configs.sessions(), PRUNE_INTERVAL));
             // The vector service starts once, inside the runtime, on the
             // store under %LOCALAPPDATA%\Nexus AI\Vectors. Without
@@ -541,7 +552,7 @@ pub fn run(
                 sign_in: sign_in.clone(),
                 attendance_store: Store::new(attendance_root_path),
                 attendance_in_flight: Arc::new(Mutex::new(HashSet::new())),
-                sidecar: Arc::new(Sidecar::new()),
+                sidecar,
             });
             create_main(app, leases, profile.webview, sign_in)?;
             Ok(())
@@ -562,8 +573,16 @@ pub fn run(
             // the runtime past exit.
             if let Some(shell) = app.try_state::<Shell>() {
                 shell.gateway_stop.store(true, Ordering::SeqCst);
-                shell.sidecar.invalidate();
-                shell.core.stop();
+                shell.core.revoke_forwarding();
+                // The agent is stopped before the listeners it calls are
+                // given up. If it may still run they stay bound until the
+                // process ends, and its Job Object ends it then.
+                tauri::async_runtime::block_on(shutdown_for_exit(
+                    &shell.sidecar,
+                    &shell.core,
+                    STOP_BOUND,
+                    SHUTDOWN_BOUND,
+                ));
             }
             if let Some(server) = server.take() {
                 stop(server);
@@ -577,17 +596,6 @@ pub fn run(
                 if let Some(gateway_server) = gateway_server {
                     stop(gateway_server);
                 }
-                let core = shell.core.clone();
-                let sidecar = shell.sidecar.clone();
-                // The sidecar stops alongside the core servers, so exit
-                // takes at most the longer bound. Its Job Object ends the
-                // agent's process tree even if this is cut short.
-                tauri::async_runtime::block_on(async {
-                    tokio::join!(
-                        core.shutdown_servers_bounded(SHUTDOWN_BOUND),
-                        sidecar.stop(STOP_BOUND),
-                    );
-                });
             }
         }
     });

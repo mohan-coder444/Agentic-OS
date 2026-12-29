@@ -12,10 +12,12 @@
 pub mod config;
 pub mod cors;
 pub mod errors;
+mod guard;
 pub mod proxy;
 pub mod session;
 
 pub use config::{ConfigError, DEFAULT_ORIGINS, GatewayConfig, Secret, SecretString, Upstreams};
+pub use guard::{AgentGate, AgentIdentity};
 
 use std::sync::{Arc, RwLock};
 
@@ -53,34 +55,12 @@ struct Runtime {
     client: proxy::GatewayClient,
 }
 
-/// Which of the desktop's own services (auth, chat, cookbook) the gateway may
-/// forward to. The standalone gateway has no embedded listeners and
-/// always forwards (the default); the desktop restricts forwarding to
-/// ports its own listeners have bound, and revokes it live the moment
-/// ownership is lost. Agent remains ungated.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CoreOwnership {
-    auth: bool,
-    chat: bool,
-    cookbook: bool,
-}
-
-impl Default for CoreOwnership {
-    fn default() -> Self {
-        Self {
-            auth: true,
-            chat: true,
-            cookbook: true,
-        }
-    }
-}
-
 /// The gateway handle. Clone it freely: clones share one configuration
 /// slot, so `configure` on any clone reconfigures every clone.
 #[derive(Clone, Default)]
 pub struct Gateway {
     runtime: Arc<RwLock<Option<Arc<Runtime>>>>,
-    ownership: Arc<RwLock<CoreOwnership>>,
+    guards: Arc<RwLock<guard::Guards>>,
 }
 
 impl Gateway {
@@ -127,25 +107,52 @@ impl Gateway {
     }
 
     /// Restricts (or re-allows) forwarding to the desktop's embedded
-    /// auth/chat services. Read live per request — unlike the
-    /// configuration snapshot — so revocation takes effect at once.
+    /// auth/chat/Cookbook services. Read live per request - unlike the
+    /// configuration snapshot - so revocation takes effect at once.
     /// The standalone gateway never calls this and forwards freely.
     pub fn set_core_ownership(&self, ownership: Ownership) {
-        *self.ownership.write().expect("gateway lock poisoned") = CoreOwnership {
-            auth: ownership.auth,
-            chat: ownership.chat,
-            cookbook: ownership.cookbook,
-        };
+        self.guards
+            .write()
+            .expect("gateway lock poisoned")
+            .set_core([ownership.auth, ownership.chat, ownership.cookbook]);
     }
 
-    fn core_allowed(&self, service: &str) -> bool {
-        let ownership = self.ownership.read().expect("gateway lock poisoned");
-        match service {
-            "auth" => ownership.auth,
-            "chat" => ownership.chat,
-            "cookbook" => ownership.cookbook,
-            _ => true,
+    /// Forwards `/agent` only while `gate` answers true, asked per request.
+    pub fn set_agent_gate(&self, gate: AgentGate) {
+        self.guards.write().expect("gateway lock poisoned").agent = Some(gate);
+    }
+
+    /// Lets a request accepted for one agent be refused when another has
+    /// taken its place before it is sent.
+    pub fn set_agent_identity(&self, identity: AgentIdentity) {
+        self.guards.write().expect("gateway lock poisoned").identity = Some(identity);
+    }
+
+    /// Runs `hook` on each guarded request once its connection is open and
+    /// before the claim is checked again.
+    #[doc(hidden)]
+    pub fn set_before_send_hook_for_test(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        self.guards
+            .write()
+            .expect("gateway lock poisoned")
+            .before_send = Some(hook);
+    }
+
+    // Whether what a request was accepted against is unchanged: the same
+    // configuration and the same owner.
+    fn may_send(&self, runtime: &Arc<Runtime>, claim: guard::Claim) -> bool {
+        let hook = self
+            .guards
+            .read()
+            .expect("gateway lock poisoned")
+            .before_send
+            .clone();
+        if let Some(hook) = hook {
+            hook();
         }
+        self.snapshot()
+            .is_some_and(|current| Arc::ptr_eq(&current, runtime))
+            && guard::still_holds(&self.guards, claim)
     }
 
     fn snapshot(&self) -> Option<Arc<Runtime>> {
@@ -221,30 +228,35 @@ async fn handle(gateway: Gateway, request: Request<Body>) -> Response {
         return apply_cors(errors::api_ok(), &cors_headers);
     }
 
-    // 5. The four service mounts, on a path-segment boundary. The two
+    // 5. The four service mounts, on a path-segment boundary. The
     // desktop-owned mounts first pass the live ownership gate: while
     // a port's owner is unknown, foreign, starting or failed, its
     // traffic is refused here (503, with CORS as every answer here
-    // carries) instead of being forwarded — with the service key —
+    // carries) instead of being forwarded - with the service key -
     // to whatever happens to hold the port.
-    for (prefix, upstream, core_service) in [
-        ("/auth", &runtime.config.upstreams.auth, Some("auth")),
-        ("/chat", &runtime.config.upstreams.chat, Some("chat")),
-        ("/agent", &runtime.config.upstreams.agent, None),
-        (
-            "/cookbook",
-            &runtime.config.upstreams.cookbook,
-            Some("cookbook"),
-        ),
+    use guard::Service;
+    let upstreams = &runtime.config.upstreams;
+    for (prefix, upstream, service) in [
+        ("/auth", &upstreams.auth, Service::Auth),
+        ("/chat", &upstreams.chat, Service::Chat),
+        ("/agent", &upstreams.agent, Service::Agent),
+        ("/cookbook", &upstreams.cookbook, Service::Cookbook),
     ] {
         if is_mount(&path, prefix) {
-            if let Some(service) = core_service
-                && !gateway.core_allowed(service)
-            {
+            let Ok(claim) = guard::claim(&gateway.guards, service) else {
                 return apply_cors(errors::service_unavailable(), &cors_headers);
-            }
+            };
+            let may_send;
+            let link = match claim {
+                None => proxy::Link::Pooled(&runtime.client),
+                Some(claim) => {
+                    let (gateway, runtime) = (&gateway, &runtime);
+                    may_send = move || gateway.may_send(runtime, claim);
+                    proxy::Link::Fresh(&may_send)
+                }
+            };
             return proxy::forward(
-                &runtime.client,
+                link,
                 &runtime.config,
                 request,
                 upstream,

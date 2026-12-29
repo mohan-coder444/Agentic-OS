@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use nexus_desktop::sidecar::{
     AGENT_PORT, AgentEnv, HEALTH_TIMEOUT, LaunchSpec, Sidecar, SidecarError, SidecarPaths,
-    StartOptions, agent_env, locate_in, start_with,
+    StartOptions, agent_env, locate_for_build, locate_in, start_with,
 };
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -153,7 +153,7 @@ fn env_drops_redis_and_chroma_and_sets_loopback_urls() {
         ("LOG_LEVEL".to_string(), "info".to_string()),
     ]);
     let lad = Path::new(r"C:\synthetic\LocalAppData");
-    let env = agent_env(&root, &agent, lad);
+    let env = agent_env(&root, &agent, lad, true);
     for key in [
         "REDIS_URL",
         "REDIS_PASSWORD",
@@ -207,7 +207,7 @@ fn env_keeps_api_keys_unprinted() {
         "OPENAI_API_KEY".to_string(),
         "sk-synthetic-api-key-value".to_string(),
     )]);
-    let env = agent_env(&root, &agent, Path::new(r"C:\synthetic"));
+    let env = agent_env(&root, &agent, Path::new(r"C:\synthetic"), true);
     assert_eq!(
         env.get("OPENAI_API_KEY"),
         Some("sk-synthetic-api-key-value")
@@ -787,4 +787,329 @@ async fn folder_change_during_start_ends_a_and_its_teardown_spares_b() {
 
     sidecar.stop(Duration::from_secs(3)).await;
     assert!(wait_until_closed(port_b, Duration::from_secs(3)));
+}
+
+// ---- ownership: keyed traffic only for a child this app owns --------------
+
+// Defect: a stopped, superseded or crashed agent still counts as ours, so the
+// gateway keeps sending the key to whatever answers 8003 next.
+#[tokio::test]
+async fn live_folder_clears_on_stop_invalidate_and_crash() {
+    let port = free_port();
+    let folder = temp_dir("live-folder");
+    let sidecar = Sidecar::new();
+    assert_eq!(sidecar.live_folder(), None);
+
+    let launch = spec("live-folder", &folder, port, &[]);
+    assert_eq!(
+        sidecar.launch(&sidecar.ticket(), launch.clone()).await,
+        Ok(())
+    );
+    assert_eq!(sidecar.live_folder(), Some(folder.clone()));
+    let before = sidecar.identity();
+
+    sidecar.invalidate();
+    assert_eq!(sidecar.live_folder(), None, "revoked before any teardown");
+    assert_ne!(sidecar.identity(), before);
+    assert!(sidecar.stop(Duration::from_secs(5)).await);
+    assert!(wait_until_closed(port, Duration::from_secs(3)));
+
+    assert_eq!(
+        sidecar.launch(&sidecar.ticket(), launch.clone()).await,
+        Ok(())
+    );
+    assert_eq!(sidecar.live_folder(), Some(folder.clone()));
+    assert!(sidecar.stop(Duration::from_secs(5)).await);
+    assert_eq!(sidecar.live_folder(), None);
+
+    let mut crashing = launch;
+    crashing.env = env(port, &[("FAKE_NODE_MODE", "exit-after-ms=600".to_string())]);
+    assert_eq!(sidecar.launch(&sidecar.ticket(), crashing).await, Ok(()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while sidecar.live_folder().is_some() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(sidecar.live_folder(), None, "a crashed child is not ours");
+    assert!(sidecar.stop(Duration::from_secs(5)).await);
+}
+
+// Defect: a 200 alone is taken as proof that our child owns the port, although
+// another program may have answered.
+#[tokio::test]
+async fn health_without_the_start_line_is_not_ownership() {
+    let port = free_port();
+    let folder = temp_dir("no-marker");
+    let sidecar = Sidecar::new();
+    let mut launch = spec(
+        "no-marker",
+        &folder,
+        port,
+        &[("FAKE_NODE_MODE", "no-marker".to_string())],
+    );
+    launch.options = options(port, Duration::from_secs(2));
+    assert_eq!(
+        sidecar.launch(&sidecar.ticket(), launch).await,
+        Err(SidecarError::Unhealthy)
+    );
+    assert_eq!(sidecar.live_folder(), None);
+    assert!(wait_until_closed(port, Duration::from_secs(3)));
+}
+
+// Defect: the app probes or keys a program that already holds the agent port.
+#[tokio::test]
+async fn foreign_listener_on_8003_role_gets_nothing() {
+    use std::io::Read as _;
+
+    let held = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = held.local_addr().unwrap().port();
+    held.set_nonblocking(true).unwrap();
+    let folder = temp_dir("foreign-agent");
+    let starts_file = folder.join("starts.txt");
+    let sidecar = Sidecar::new();
+    let launch = spec(
+        "foreign-agent",
+        &folder,
+        port,
+        &[
+            ("FAKE_NODE_STARTS", starts_file.display().to_string()),
+            ("NEXUS_SERVICE_KEY", "synthetic-key".to_string()),
+        ],
+    );
+    assert_eq!(
+        sidecar.launch(&sidecar.ticket(), launch).await,
+        Err(SidecarError::PortInUse)
+    );
+    assert_eq!(starts(&starts_file), 0);
+    assert_eq!(sidecar.live_folder(), None);
+
+    let mut received = 0;
+    while let Ok((mut stream, _)) = held.accept() {
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let mut buf = Vec::new();
+        let _ = stream.read_to_end(&mut buf);
+        received += buf.len();
+    }
+    assert_eq!(received, 0, "nothing is sent to a listener we do not own");
+    assert!(answers(port), "the other program is left running");
+}
+
+// Defect: the agent is told where the Cookbook is although the app does not
+// own the Cookbook ports, so it sends the key to their holder.
+#[test]
+fn cookbook_url_is_empty_unless_owned() {
+    let root = BTreeMap::from([("NEXUS_SERVICE_KEY".to_string(), "synthetic".to_string())]);
+    let agent = BTreeMap::from([
+        (
+            "COOKBOOK_SERVICE_URL".to_string(),
+            "http://127.0.0.1:9999".to_string(),
+        ),
+        (
+            "Cookbook_Service_Url".to_string(),
+            "http://127.0.0.1:9998".to_string(),
+        ),
+    ]);
+    let lad = Path::new(r"C:\synthetic");
+    let closed = agent_env(&root, &agent, lad, false);
+    assert_eq!(closed.get("COOKBOOK_SERVICE_URL"), Some(""));
+    assert_eq!(closed.get("Cookbook_Service_Url"), None);
+    let open = agent_env(&root, &agent, lad, true);
+    assert_eq!(
+        open.get("COOKBOOK_SERVICE_URL"),
+        Some("http://127.0.0.1:8004")
+    );
+}
+
+// Defect: Windows ignores the case of environment names and the maps do not,
+// so an agent .env entry replaces the key or an address, or routes the
+// agent's requests through a proxy.
+#[test]
+fn agent_settings_cannot_redirect_or_override_reserved_names() {
+    let root = BTreeMap::from([("NEXUS_SERVICE_KEY".to_string(), "root-key".to_string())]);
+    let lad = Path::new(r"C:\synthetic");
+    let reserved: Vec<String> = agent_env(&root, &BTreeMap::new(), lad, true)
+        .keys()
+        .map(str::to_string)
+        .collect();
+    let refused = [
+        "NODE_OPTIONS",
+        "Node_Options",
+        "node_use_env_proxy",
+        "NODE_USE_ENV_PROXY",
+        "Redis_Url",
+        "node_extra_ca_certs",
+        "nexus_agent_desktop",
+        "systemroot",
+        "nexus_service_Key",
+    ];
+    let ordinary = ["HTTPS_PROXY", "http_proxy", "NO_PROXY", "OPENAI_API_KEY"];
+    let mut agent: BTreeMap<String, String> = reserved
+        .iter()
+        .map(|key| (key.to_ascii_lowercase(), "from-agent".to_string()))
+        .collect();
+    for key in refused.iter().chain(&ordinary) {
+        agent.insert((*key).to_string(), "from-agent".to_string());
+    }
+    let env = agent_env(&root, &agent, lad, true);
+    let mut expected = reserved.clone();
+    expected.extend(ordinary.iter().map(|key| (*key).to_string()));
+    expected.sort();
+    let actual: Vec<String> = env.keys().map(str::to_string).collect();
+    assert_eq!(actual, expected);
+    assert_eq!(env.get("NEXUS_SERVICE_KEY"), Some("root-key"));
+    assert_eq!(env.get("PORT"), Some("8003"));
+}
+
+// Defect: an installed app runs whatever NEXUS_SIDECAR_DIR names, handing it
+// the service key.
+#[test]
+fn release_lookup_ignores_the_development_override() {
+    let tree = |name: &str| {
+        let base = temp_dir(name);
+        std::fs::create_dir_all(base.join("node")).unwrap();
+        std::fs::create_dir_all(base.join("agent")).unwrap();
+        std::fs::write(base.join("node").join("node.exe"), "").unwrap();
+        std::fs::write(base.join("agent").join("index.js"), "").unwrap();
+        base
+    };
+    let exe_dir = temp_dir("release-lookup");
+    let other = tree("release-lookup-other");
+    assert_eq!(
+        locate_for_build(&exe_dir, false, Some(other.as_os_str())).unwrap_err(),
+        SidecarError::Missing
+    );
+    let bundled = exe_dir.join("sidecar");
+    std::fs::create_dir_all(bundled.join("node")).unwrap();
+    std::fs::create_dir_all(bundled.join("agent")).unwrap();
+    std::fs::write(bundled.join("node").join("node.exe"), "").unwrap();
+    std::fs::write(bundled.join("agent").join("index.js"), "").unwrap();
+    let release = locate_for_build(&exe_dir, false, Some(other.as_os_str())).unwrap();
+    assert_eq!(release.agent_dir, bundled.join("agent"));
+    let development = locate_for_build(&exe_dir, true, Some(other.as_os_str())).unwrap();
+    assert_eq!(development.agent_dir, other.join("agent"));
+}
+
+// Defect: a start that was told the Cookbook is ours spawns after the
+// listeners were given up.
+#[tokio::test]
+async fn a_cookbook_agent_is_refused_without_an_owned_cookbook() {
+    let port = free_port();
+    let folder = temp_dir("refused-cookbook");
+    let starts_file = folder.join("starts.txt");
+    let sidecar = Sidecar::new();
+    sidecar.set_cookbook_owner_check(Arc::new(|| false));
+    let launch = spec(
+        "refused-cookbook",
+        &folder,
+        port,
+        &[
+            ("FAKE_NODE_STARTS", starts_file.display().to_string()),
+            ("COOKBOOK_SERVICE_URL", "http://127.0.0.1:1".to_string()),
+        ],
+    );
+    assert_eq!(
+        sidecar.launch(&sidecar.ticket(), launch).await,
+        Err(SidecarError::Dependency)
+    );
+    assert_eq!(starts(&starts_file), 0);
+    assert_eq!(sidecar.live_folder(), None);
+}
+
+// Defect: the Cookbook listeners are released while an agent that holds their
+// address, running or still starting, is alive.
+#[tokio::test]
+async fn releasing_the_cookbook_ends_only_the_agents_that_use_it() {
+    let port = free_port();
+    let beacon = free_port();
+    let folder = temp_dir("release-cookbook");
+    let cookbook = ("COOKBOOK_SERVICE_URL", "http://127.0.0.1:1".to_string());
+    let alive = ("FAKE_NODE_BEACON_PORT", beacon.to_string());
+
+    // Running without the Cookbook: kept.
+    let sidecar = Arc::new(Sidecar::new());
+    let without = spec(
+        "release-without",
+        &folder,
+        port,
+        &[("COOKBOOK_SERVICE_URL", String::new())],
+    );
+    assert_eq!(sidecar.launch(&sidecar.ticket(), without).await, Ok(()));
+    assert!(sidecar.release_cookbook(Duration::from_secs(5)).await);
+    assert_eq!(sidecar.live_folder(), Some(folder.clone()));
+    assert!(sidecar.stop(Duration::from_secs(5)).await);
+
+    // Running with it: proven gone when the release returns.
+    let with = spec(
+        "release-with",
+        &folder,
+        port,
+        &[cookbook.clone(), alive.clone()],
+    );
+    assert_eq!(sidecar.launch(&sidecar.ticket(), with).await, Ok(()));
+    assert!(sidecar.release_cookbook(Duration::from_secs(5)).await);
+    assert!(!answers(beacon), "the child has exited");
+    assert_eq!(sidecar.live_folder(), None);
+    assert_eq!(sidecar.failure(), Some(SidecarError::Dependency));
+
+    // Still starting: ended, and it never publishes.
+    let ticket = sidecar.ticket();
+    let starting = spec(
+        "release-starting",
+        &folder,
+        port,
+        &[
+            cookbook,
+            alive,
+            ("FAKE_NODE_MODE", "never-healthy".to_string()),
+        ],
+    );
+    let task = tokio::spawn({
+        let sidecar = sidecar.clone();
+        async move { sidecar.launch(&ticket, starting).await }
+    });
+    assert!(wait_for(beacon, Duration::from_secs(10)).await);
+    assert!(sidecar.release_cookbook(Duration::from_secs(5)).await);
+    assert!(!answers(beacon));
+    let result = tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .expect("the start ends")
+        .unwrap();
+    assert_eq!(result, Err(SidecarError::Dependency));
+    assert_eq!(sidecar.live_folder(), None);
+}
+
+// Defect: a wait error or an ignored wait result counts as exit, and the
+// listeners the child uses are released under it.
+#[tokio::test]
+async fn an_unproven_exit_is_never_reported_as_stopped() {
+    let port = free_port();
+    let folder = temp_dir("unproven");
+    let starts_file = folder.join("starts.txt");
+    let sidecar = Sidecar::new();
+    let pairs = [
+        ("COOKBOOK_SERVICE_URL", "http://127.0.0.1:1".to_string()),
+        ("FAKE_NODE_STARTS", starts_file.display().to_string()),
+    ];
+    let launch = spec("unproven", &folder, port, &pairs);
+    assert_eq!(
+        sidecar.launch(&sidecar.ticket(), launch.clone()).await,
+        Ok(())
+    );
+    sidecar.set_exit_unprovable_for_test(true);
+
+    assert!(!sidecar.release_cookbook(Duration::from_secs(2)).await);
+    assert_eq!(sidecar.live_folder(), None, "forwarding is refused anyway");
+    assert!(!sidecar.stop(Duration::from_secs(2)).await);
+    assert_eq!(
+        sidecar.launch(&sidecar.ticket(), launch.clone()).await,
+        Err(SidecarError::NotStopped),
+        "no second agent beside one that may still run"
+    );
+    assert_eq!(starts(&starts_file), 1);
+
+    sidecar.set_exit_unprovable_for_test(false);
+    assert!(sidecar.stop(Duration::from_secs(2)).await);
+    assert!(sidecar.release_cookbook(Duration::from_secs(2)).await);
 }

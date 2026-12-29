@@ -6,6 +6,7 @@
 // exit-after-ms=N  serve, then exit with code 3 after N ms
 // never-healthy    never bind PORT
 // delay-ms=N        bind PORT only after N ms (a cold Node start), then serve
+// no-marker        serve without the agent's start line
 // flood            write FAKE_NODE_FLOOD_MIB MiB to stdout, then serve
 // grandchild       start a copy in `beacon` mode, then serve
 // beacon           only listen on FAKE_NODE_BEACON_PORT
@@ -126,7 +127,10 @@ fn main() {
         .and_then(|value| value.parse().ok())
         .expect("PORT");
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("bind PORT");
-    println!("fake agent listening");
+    // The line the real agent prints once both of its listeners are bound.
+    if mode != "no-marker" {
+        println!("agent started at {port}");
+    }
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
         let mut buf = [0u8; 1024];

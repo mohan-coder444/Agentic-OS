@@ -55,11 +55,12 @@ export function ToastProvider({ children }) {
   const toast = useMemo(
     () => ({
       push,
+      dismiss,
       success: (title, description) => push("success", title, description),
       error: (title, description) => push("error", title, description, 7000),
       info: (title, description) => push("info", title, description),
     }),
-    [push]
+    [push, dismiss]
   );
 
   return (

@@ -147,6 +147,9 @@ const hookRuntime = `
       self.effects.push(effect);
     }
   }
+  export const useMemo = (make, deps) => useCallback(make, deps)();
+  export const createContext = () => ({ Provider: "provider" });
+  export const useContext = () => null;
   export const jsx = (type, props) => ({ type, props });
   export const jsxs = jsx;
   export const Fragment = "fragment";
@@ -182,8 +185,10 @@ const stubs = {
   "react-icons/hi2": icons(
     "HiOutlineArrowPath", "HiOutlineArrowRightStartOnRectangle", "HiOutlineBars3", "HiOutlineBolt",
     "HiOutlineChatBubbleLeftRight", "HiOutlineCpuChip", "HiOutlineCube", "HiOutlineFolderOpen",
-    "HiOutlineLockClosed", "HiOutlinePlay", "HiOutlineSquares2X2"
+    "HiOutlineLockClosed", "HiOutlinePlay", "HiOutlineSquares2X2", "HiOutlineCheckCircle",
+    "HiOutlineExclamationTriangle", "HiOutlineInformationCircle", "HiOutlineXMark"
   ),
+  "./primitives": `export const cx = () => ""; export const IconButton = "button";`,
   "./firebase": `export const auth = {};`,
   "./axios": `export default {
     get: (...args) => globalThis.__test.api.get(...args),
@@ -203,17 +208,15 @@ const stubs = {
     export function Button({ icon, variant, ...props }) { return jsx("button", props); }`,
   "./ui/ThemeToggle": component("ThemeToggle"),
   "../ui/ThemeToggle": component("ThemeToggle"),
-  "./ui/toast": `const toast = Object.fromEntries(["success", "error", "info"].map((tone) =>
-      [tone, (title, description) => globalThis.__test.toasts.push({ tone, title, description })]));
-    export const useToast = () => toast;`,
+  "./ui/toast": `export const useToast = () => globalThis.__test.toast;`,
 };
 
 const bundles = new Map();
-async function load(path) {
+async function load(path, name) {
   if (!bundles.has(path)) {
     const result = await build({
       stdin: {
-        contents: `export { default as Component } from "${path}";\nexport { mount } from "react";`,
+        contents: `export { ${name} as Component } from "${path}";\nexport { mount } from "react";`,
         resolveDir: resolve(root, "src"),
       },
       bundle: true,
@@ -244,8 +247,8 @@ async function load(path) {
 }
 
 let loads = 0;
-async function importComponent(path) {
-  const code = `${await load(path)}\n//${++loads}`;
+async function importComponent(path, name = "default") {
+  const code = `${await load(path, name)}\n//${++loads}`;
   return import(`data:text/javascript;base64,${Buffer.from(code).toString("base64")}`);
 }
 
@@ -263,15 +266,22 @@ async function world({ tauri = true, bridge = {}, api = {} } = {}) {
     signIn: counted("signIn", bridge.signIn || (async () => ({ ok: false, code: "cancelled" }))),
   };
   globalThis.window = { ...(nexus && { nexus }), ...(tauri && { __TAURI_INTERNALS__: {} }) };
+  const toasts = [];
+  const record = (tone) => (title, description) => toasts.push({ tone, title, description });
   globalThis.__test = {
     user: null,
-    toasts: [],
+    toast: {
+      success: record("success"),
+      error: record("error"),
+      info: record("info"),
+      dismiss: () => {},
+    },
     api: {
       get: counted("get", api.get || (async () => Promise.reject(new Error("no session")))),
       post: async () => ({ data: {} }),
     },
   };
-  return { calls, toasts: globalThis.__test.toasts };
+  return { calls, toasts };
 }
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -414,6 +424,57 @@ runCase("App shows the Cookbook warning once, and not after a clean restart", as
   assertEqual(state.toasts.length, 2, "a conflict that is back is reported again");
 });
 
+// The real toast provider, wired to the App, with the notifications on screen.
+async function liveToasts() {
+  const { Component, mount } = await importComponent("./ui/toast.jsx", "ToastProvider");
+  const render = mount(Component, {});
+  globalThis.__test.toast = render().props.value;
+  return {
+    push: (title) => globalThis.__test.toast.info(title),
+    shown: () =>
+      nodes(render())
+        .filter((node) => String(node.props.className).includes("pointer-events-auto"))
+        .map((node) => text(node))
+        .join(" | "),
+  };
+}
+
+runCase("Stop agent removes only the Cookbook notification, also before a quick Start", async () => {
+  const conflict = "Another program is using port 8006.";
+  const failure = "The Cookbook service could not start.";
+  await world();
+  const live = await liveToasts();
+  const { Component, mount } = await importComponent("./App.jsx");
+  const render = mount(Component, {});
+  let gate = render();
+  live.push("Unrelated");
+
+  // Starts from the gate, then stops at once from the signed-out screen.
+  const start = async (warning) => {
+    gate.props.onReady(warning);
+    render();
+    await settle();
+  };
+  const stop = async () => {
+    await render().props.onStopAgent();
+    gate = render();
+  };
+
+  await start(conflict);
+  assertEqual(live.shown(), `Unrelated | Cookbook unavailable${conflict}`, "the conflict is shown");
+  await stop();
+  assertEqual(live.shown(), "Unrelated", "Stop removes the Cookbook notification only");
+  await start("");
+  assertEqual(live.shown(), "Unrelated", "nothing stale after a clean Start");
+  await stop();
+  await start(conflict);
+  await stop();
+  await start(conflict);
+  assertEqual(live.shown(), `Unrelated | Cookbook unavailable${conflict}`, "one, never two");
+  gate.props.onReady(failure);
+  assertEqual(live.shown(), `Unrelated | Cookbook unavailable${failure}`, "replaced, not stacked");
+});
+
 runCase("Stop agent returns to the gate and the next Start checks the session", async () => {
   const session = deferred();
   let probes = 0;
@@ -480,9 +541,78 @@ runCase("a failed Stop keeps the screen, says so safely and can be retried", asy
     assertEqual(failed.props.stopping, false, "ready to retry");
     assert(failed.props.stopError.includes("agent did not stop"), "says what happened");
     assert(!failed.props.stopError.includes("raw"), "no raw error text");
+    assert(failed.props.stopError.includes("Sign-in is paused"), "explains the pause");
+    // Stop already withdrew the agent, so a sign-in now would open a broken workspace.
+    await failed.props.onLogin();
+    await screen.tree.props.onLogin();
+    assertEqual(screen.calls.signIn, 0, "no sign-in until Stop succeeds");
     await failed.props.onStopAgent();
-    assertEqual(screen.render().type.name, "ServicesGate", "the retry reaches the gate");
+    const gate = screen.render();
+    assertEqual(gate.type.name, "ServicesGate", "the retry reaches the gate");
+    gate.props.onReady("");
+    screen.render();
+    await settle();
+    const restarted = screen.render();
+    assertEqual(restarted.props.stopError, "", "no old failure after a restart");
+    await restarted.props.onLogin();
+    assertEqual(screen.calls.signIn, 1, "sign-in works after the restart");
   }
+});
+
+runCase("a second failed Stop keeps sign-in paused", async () => {
+  const screen = await signedOut({ bridge: { stopServices: async () => ({ ok: false }) } });
+  await screen.tree.props.onStopAgent();
+  await screen.render().props.onStopAgent();
+  await screen.render().props.onLogin();
+  assertEqual(screen.calls.stopServices, 2, "retry stays active");
+  assertEqual(screen.calls.signIn, 0, "still no sign-in");
+});
+
+runCase("sign-in works after a clean Stop and after a Cookbook conflict", async () => {
+  const screen = await signedOut({}, "Another program is using port 8006.");
+  await screen.tree.props.onLogin();
+  assertEqual(screen.calls.signIn, 1, "a Cookbook conflict never pauses sign-in");
+  await screen.render().props.onStopAgent();
+  screen.render().props.onReady("");
+  screen.render();
+  await settle();
+  await screen.render().props.onLogin();
+  assertEqual(screen.calls.signIn, 2, "nor does a successful Stop");
+});
+
+runCase("a pending Stop keeps keyboard focus, is announced and runs once", async () => {
+  const stop = deferred();
+  const screen = await signedOut({ bridge: { stopServices: () => stop.promise } });
+  const { Component, mount } = await importComponent("./components/AuthScreen.jsx");
+  const draw = () => mount(Component, screen.render().props)();
+  const status = (tree) => nodes(tree).find((node) => node.props.role === "status");
+
+  assertEqual(text(status(draw())), "", "the status region is there before it speaks");
+  // Enter and Space on a native button arrive as its click.
+  const first = button(draw(), "Stop agent").props.onClick();
+  const pending = draw();
+  const control = button(pending, "Stopping agent");
+  assert(!control.props.disabled, "a disabled button would drop focus");
+  assertEqual(control.props["aria-disabled"], true, "announced as unavailable");
+  assertEqual(text(status(pending)), "Stopping agent.", "pending is announced");
+  control.props.onClick();
+  control.props.onClick();
+  assertEqual(screen.calls.stopServices, 1, "one stop request");
+  stop.resolve({ ok: false });
+  await first;
+  const failed = draw();
+  assert(!button(failed, "Stop agent").props.disabled, "retry enabled");
+  assertEqual(button(failed, "Stop agent").props["aria-disabled"], false, "retry offered");
+  assertEqual(button(failed, "Continue with Google").props.disabled, true, "sign-in paused");
+  assertEqual(text(status(failed)), "", "no pending announcement left");
+});
+
+runCase("the browser sign-in screen is unchanged", async () => {
+  await world({ tauri: false, bridge: null });
+  const { Component, mount } = await importComponent("./components/AuthScreen.jsx");
+  const tree = mount(Component, {})();
+  assert(!button(tree, "Continue with Google").props.disabled, "web sign-in is unchanged");
+  assert(!nodes(tree).some((node) => node.props.role === "status"), "no Stop status in the browser");
 });
 
 runCase("only the Tauri signed-out screen offers Stop agent", async () => {
@@ -509,7 +639,7 @@ runCase("AuthScreen draws the Stop agent control in every state", async () => {
   assert(!nodes(idle).some((node) => node.props.role === "alert"), "no alert at rest");
 
   const pending = draw({ onStopAgent, stopping: true });
-  assertEqual(button(pending, "Stopping agent").props.disabled, true, "pending Stop disabled");
+  assertEqual(button(pending, "Stopping agent").props["aria-disabled"], true, "pending Stop");
   assertEqual(button(pending, "Continue with Google").props.disabled, true, "no sign-in");
 
   const signingIn = draw({ onStopAgent, loggingIn: true });

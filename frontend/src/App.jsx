@@ -22,7 +22,7 @@ import { desktopBridge, isDesktop } from "./ui/desktopBridge";
 import ThemeToggle from "./ui/ThemeToggle";
 import { useToast } from "./ui/toast";
 
-const STOP_FAILED = "The agent did not stop. Try again, or close Nexus AI and open it again.";
+const STOP_FAILED = "The agent did not stop. Sign-in is paused: try Stop agent again, or close Nexus AI and open it again.";
 
 const TABS = [
   { value: "chat", label: "Chat", icon: HiOutlineChatBubbleLeftRight },
@@ -134,11 +134,18 @@ function App() {
   // that arrives before the next render.
   const authBusy = useRef(false);
   const shownWarning = useRef("");
+  const warningToast = useRef(null);
+  // A failed Stop has already withdrawn the agent: signing in would open a
+  // workspace it cannot serve, so sign-in waits for Stop to succeed.
+  const stopFailed = useRef(false);
 
   // Memoised so the gate's own effect does not re-fire on every render of App.
   const handleServicesReady = useCallback(
     (warning = "") => {
-      if (warning && warning !== shownWarning.current) toast.error("Cookbook unavailable", warning);
+      if (warning && warning !== shownWarning.current) {
+        toast.dismiss(warningToast.current);
+        warningToast.current = toast.error("Cookbook unavailable", warning);
+      }
       shownWarning.current = warning;
       setServicesReady(true);
     },
@@ -167,9 +174,9 @@ function App() {
   }, [dispatch, servicesReady]);
 
   const handleLogin = async () => {
-    if (authBusy.current) return; // prevent cancelled-popup-request from double click
+    // The busy check also prevents cancelled-popup-request from a double click.
+    if (authBusy.current || stopFailed.current) return;
     authBusy.current = true;
-    setStopError("");
     setLoginPhase(isDesktop() ? "browser" : "finishing");
     try {
       let idToken;
@@ -255,7 +262,9 @@ function App() {
     setStopError("");
     try {
       const result = await desktopBridge.stopServices();
+      stopFailed.current = !result?.ok;
       if (result?.ok) {
+        toast.dismiss(warningToast.current);
         shownWarning.current = "";
         setBooting(true);
         setServicesReady(false);
@@ -263,6 +272,7 @@ function App() {
         setStopError(STOP_FAILED);
       }
     } catch {
+      stopFailed.current = true;
       setStopError(STOP_FAILED);
     } finally {
       authBusy.current = false;

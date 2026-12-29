@@ -1,12 +1,14 @@
 // Assembles the clean-machine kit from two named builder outputs.
 //
-//   node rust/stage7/testkit/make-kit.mjs --out <dir> --release <name> --earlier <name>
+//   node rust/stage7/testkit/make-kit.mjs --out <dir> --release <name> --earlier <name> [--personal]
 //
 // <name> is a folder directly under C:\nexus-target\stage7-out;
 // NEXUS_KIT_RELEASE and NEXUS_KIT_EARLIER may name them instead. Nothing picks a
 // package for you. <dir> must not exist and lies under the same output root (or
-// the temp directory). Nothing is run, and the project folder written here holds
-// only the made-up values below.
+// the temp directory). Both packages are synthetic test builds unless --personal
+// is given: the release must then be a personal build and the earlier one may be
+// either. KIT-RECORD.json says which the kit holds. Nothing is run, and the
+// project folder written here holds only the made-up values below.
 import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,7 +21,9 @@ import {
   EXTRA_FILE,
   MAIN_BINARY,
   MANIFEST,
+  PERSONAL_RECORD,
   SETUP,
+  SYNTHETIC_RECORD,
   installManifest,
 } from "../build-installer.mjs";
 import { STAGE_OUTPUT_ROOT, assertNoLinkedAncestors, assertStageOutput } from "../stage-payload.mjs";
@@ -30,7 +34,12 @@ const REPO_ROOT = resolve(here, "..", "..", "..");
 const REQUIRED = [MAIN_BINARY, MANIFEST, "sidecar/node/node.exe", "sidecar/agent/index.js"];
 const KIT_SOURCES = ["check-install.ps1", "CHECKLIST.md"];
 const USAGE = "Usage: node rust/stage7/testkit/make-kit.mjs --out <dir> --release <name> --earlier <name>"
-  + " (or NEXUS_KIT_RELEASE and NEXUS_KIT_EARLIER)";
+  + " [--personal] (or NEXUS_KIT_RELEASE and NEXUS_KIT_EARLIER)";
+// How each kind of package is recorded by the builder.
+const KINDS = {
+  synthetic: { ...SYNTHETIC_RECORD, prefix: "LOCAL TEST BUILD", name: "synthetic test build" },
+  personal: { ...PERSONAL_RECORD, prefix: "PERSONAL BUILD", name: "personal build" },
+};
 
 // The project folder used on the disposable machine. Port 9 on loopback has no
 // database behind it, so nothing can sign in or reach a real service.
@@ -50,8 +59,8 @@ const describes = (entry, content) =>
   entry?.size === content.length && entry.sha256 === sha256(content);
 
 // Reads one builder output and refuses it unless it is what checkAndPublish
-// wrote for a clean synthetic build of the expected version.
-function readPackage(packageRoot, name, { version, marker }) {
+// wrote for a clean build of one of the `accepted` kinds and the expected version.
+function readPackage(packageRoot, name, { version, marker, accepted }) {
   require(/^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?$/.test(name),
     `A source package is named by its folder name, not a path: ${name}`);
   const dir = join(resolve(packageRoot), name);
@@ -76,9 +85,10 @@ function readPackage(packageRoot, name, { version, marker }) {
   const record = JSON.parse(content.get("build-record.json"));
   const inventory = JSON.parse(content.get("payload-inventory.json"));
 
-  require(record.signIn === "synthetic" && record.label?.startsWith("LOCAL TEST BUILD") && record.dirty === false
+  const kind = accepted.find((id) => record.signIn === KINDS[id].signIn && record.label?.startsWith(KINDS[id].prefix));
+  require(kind && record.dirty === false
     && /^[0-9a-f]{40}$/.test(record.commit) && record.target === "x86_64-pc-windows-msvc",
-    `${name} is not a clean synthetic test build`);
+    `${name} is not a clean ${accepted.map((id) => KINDS[id].name).join(" or ")}`);
   require(record.version === version, `${name} must be version ${version}`);
   require(record.artifact?.name === SETUP && describes(record.artifact, content.get(SETUP)),
     `The setup in ${name} does not match its build record`);
@@ -107,7 +117,7 @@ function readPackage(packageRoot, name, { version, marker }) {
   require(signed?.status === "Valid" && /(?:^|, )O=Microsoft Corporation(?:,|$)/.test(signed.subject)
     && /^[0-9a-f]{64}$/.test(signed.sha256) && embedded?.sha256 === signed.sha256 && embedded.size === signed.size,
     `No valid Microsoft signature is recorded for the WebView2 bootstrapper in ${name}`);
-  return { dir, content, record };
+  return { dir, content, record, kind };
 }
 
 // The only findings a kit may carry are the names of its own synthetic files,
@@ -119,12 +129,16 @@ export function checkKitSecrets(dir) {
   require(findings.length === 0, `Kit secret check failed: ${JSON.stringify(findings)}`);
 }
 
-export function makeKit({ out, release, earlier, packageRoot = STAGE_OUTPUT_ROOT, repoRoot = REPO_ROOT }) {
+export function makeKit({
+  out, release, earlier, personal = false, packageRoot = STAGE_OUTPUT_ROOT, repoRoot = REPO_ROOT,
+}) {
   const target = assertStageOutput(out, { allowTemporary: true });
   const version = JSON.parse(readFileSync(join(repoRoot, "desktop", "src-tauri", "tauri.conf.json"), "utf8")).version;
   require(version !== EARLIER_VERSION, `The release version must differ from ${EARLIER_VERSION}`);
-  const current = readPackage(packageRoot, release, { version, marker: false });
-  const previous = readPackage(packageRoot, earlier, { version: EARLIER_VERSION, marker: true });
+  const current = readPackage(packageRoot, release,
+    { version, marker: false, accepted: [personal ? "personal" : "synthetic"] });
+  const previous = readPackage(packageRoot, earlier,
+    { version: EARLIER_VERSION, marker: true, accepted: personal ? ["synthetic", "personal"] : ["synthetic"] });
   require(current.record.commit === previous.record.commit,
     "Both packages must come from the same source revision");
   for (const { dir } of [current, previous]) {
@@ -138,6 +152,8 @@ export function makeKit({ out, release, earlier, packageRoot = STAGE_OUTPUT_ROOT
   }
   for (const file of KIT_SOURCES) files.set(file, readFileSync(join(here, file)));
   for (const [file, content] of Object.entries(PROJECT_FILES)) files.set(`project/${file}`, Buffer.from(content));
+  const summary = { kind: current.kind, commit: current.record.commit, release: current.kind, earlier: previous.kind };
+  files.set("KIT-RECORD.json", Buffer.from(`${JSON.stringify(summary, null, 2)}\n`));
   files.set("KIT-SHA256SUMS", [...files].map(([file, content]) => `${sha256(content)}  ${file}\n`).join(""));
 
   mkdirSync(dirname(target), { recursive: true });
@@ -149,6 +165,7 @@ export function makeKit({ out, release, earlier, packageRoot = STAGE_OUTPUT_ROOT
   checkKitSecrets(target);
   return {
     out: target,
+    kind: current.kind,
     commit: current.record.commit,
     release: current.record.artifact,
     earlier: previous.record.artifact,
@@ -158,6 +175,11 @@ export function makeKit({ out, release, earlier, packageRoot = STAGE_OUTPUT_ROOT
 export function parseKitArguments(args, env) {
   const options = { out: undefined, release: env.NEXUS_KIT_RELEASE, earlier: env.NEXUS_KIT_EARLIER };
   for (let index = 0; index < args.length; index += 2) {
+    if (args[index] === "--personal") {
+      options.personal = true;
+      index -= 1;
+      continue;
+    }
     const name = { "--out": "out", "--release": "release", "--earlier": "earlier" }[args[index]];
     require(name && args[index + 1], USAGE);
     options[name] = args[index + 1];
@@ -169,7 +191,7 @@ export function parseKitArguments(args, env) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     const kit = makeKit(parseKitArguments(process.argv.slice(2), process.env));
-    console.log(`Kit: ${kit.out}\ncommit=${kit.commit}`);
+    console.log(`Kit (${KINDS[kit.kind].name}): ${kit.out}\ncommit=${kit.commit}`);
     console.log(`release sha256=${kit.release.sha256}\nearlier sha256=${kit.earlier.sha256}`);
   } catch (error) {
     console.error(error.message);

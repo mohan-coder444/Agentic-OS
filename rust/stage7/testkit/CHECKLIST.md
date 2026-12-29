@@ -14,7 +14,10 @@ stay blocked until these checks pass.
 - The machine has no Node, Docker, Ollama, developer tools or source checkout.
 - Signed-in checks (chat, upload, attendance) are separate work with their own
   approval. Nothing below covers them.
-- The two setups are local test builds: sign-in does not work in them.
+- `KIT-RECORD.json` says what the kit holds. In a `synthetic` package, a local
+  test build, sign-in does not work. A `personal` package, a personal build,
+  carries the owner's public Firebase web configuration, is unsigned and is not
+  for distribution. No check here covers sign-in, with either kind.
 
 ## Before you start
 
@@ -119,7 +122,7 @@ Disconnect the network first.
 
 - [ ] Interactive install, hashes and registration
 - [ ] `/S` install
-- [ ] App reaches the sign-in screen offline with synthetic settings
+- [ ] App reaches the sign-in screen offline with the made-up project folder
 
 ### Smallest window
 

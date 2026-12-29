@@ -2,13 +2,15 @@
 // payload matches the inventory and carries no secret.
 //
 //   node rust/stage7/build-installer.mjs [--version X.Y.Z] [--out <dir>]
-//     [--extra-file removed-later.txt]
+//     [--extra-file removed-later.txt] [--personal]
 //
 // --extra-file makes the earlier test package: version 1.0.0 with one synthetic
 // file that the release does not have, in its own --out directory.
 //
 // NEXUS_TEST_ROOT must name this checkout's synthetic fixture, whose
-// frontend/.env holds made-up Firebase web values. Nothing built here is run.
+// frontend/.env holds made-up Firebase web values. With --personal it must name
+// the owner's folder instead, and only the six public Firebase web values of its
+// frontend/.env are used. Nothing built here is run.
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
@@ -54,6 +56,14 @@ export const ARTIFACTS = [SETUP, "payload-inventory.json", "SHA256SUMS", "build-
 export const EXTRA_FILE = "removed-later.txt";
 export const EXTRA_CONTENT = "Stage 7 synthetic upgrade marker. The release does not contain this file.\n";
 export const EARLIER_VERSION = "1.0.0";
+export const SYNTHETIC_RECORD = {
+  label: "LOCAL TEST BUILD: synthetic Firebase configuration, sign-in does not work",
+  signIn: "synthetic",
+};
+export const PERSONAL_RECORD = {
+  label: "PERSONAL BUILD: the owner's public Firebase web configuration, unsigned, not for distribution",
+  signIn: "configured",
+};
 const CLI_VERSION = "2.11.4";
 const SEVEN_ZIP = "C:\\Program Files\\7-Zip\\7z.exe";
 export const BOOTSTRAPPER = "$PLUGINSDIR/MicrosoftEdgeWebview2Setup.exe";
@@ -181,11 +191,33 @@ function readFixture(supplied, repoRoot) {
   return { root, values };
 }
 
+// The owner's own folder. Nothing but its frontend/.env is read, and no message
+// here carries a value from it.
+function readPersonal(supplied) {
+  if (!supplied || !isAbsolute(supplied)) {
+    throw new Error("--personal needs NEXUS_TEST_ROOT set to an absolute folder");
+  }
+  const root = resolve(supplied);
+  const file = join(root, "frontend", ".env");
+  assertPlainFile(file);
+  if (!statOrNull(file)) throw new Error(`NEXUS_TEST_ROOT has no frontend/.env: ${root}`);
+  const text = readFileSync(file, "utf8");
+  if (/SYNTHETIC FIXTURE/.test(text)) {
+    throw new Error("--personal refuses a frontend/.env marked SYNTHETIC FIXTURE");
+  }
+  const parsed = parseFirebaseEnv(text);
+  const missing = PUBLIC_FIREBASE_VALUES.filter((name) => !parsed[name]);
+  if (missing.length > 0) {
+    throw new Error(`NEXUS_TEST_ROOT frontend/.env has no value for: ${missing.join(", ")}`);
+  }
+  return { root, values: Object.fromEntries(PUBLIC_FIREBASE_VALUES.map((name) => [name, parsed[name]])) };
+}
+
 export function checkBuildGuards(
   env,
   freeBytes,
   outDir,
-  { repoRoot = REPO_ROOT, targetRoot = STAGE7_TARGET, outputRoot = STAGE_OUTPUT_ROOT } = {}
+  { repoRoot = REPO_ROOT, targetRoot = STAGE7_TARGET, outputRoot = STAGE_OUTPUT_ROOT, personal = false } = {}
 ) {
   const shared = [SHARED_TARGET, STAGE7_TARGET].map(pathKey);
   if (env.CARGO_TARGET_DIR && !shared.includes(pathKey(env.CARGO_TARGET_DIR))) {
@@ -214,7 +246,7 @@ export function checkBuildGuards(
   if (statOrNull(localTarget)) throw new Error(`A local target directory exists: ${localTarget}`);
 
   // build-tauri.mjs falls back to another checkout when this is unset.
-  return readFixture(env.NEXUS_TEST_ROOT, repoRoot);
+  return personal ? readPersonal(env.NEXUS_TEST_ROOT) : readFixture(env.NEXUS_TEST_ROOT, repoRoot);
 }
 
 // safety.nsh searches this list without regard to case, and refuses it unless
@@ -373,27 +405,76 @@ function step(message, needed = 0) {
   if (free - needed < MIN_FREE) throw new Error("Less than 8 GiB is free on C:");
 }
 
+// Replaces configuration values in a child's output. No value holds a newline,
+// so passing on whole lines only also catches one split across chunks.
+export function redactor(secrets, emit, found) {
+  const needles = secrets
+    .flatMap((value) => ["utf8", "utf16le"].map((encoding) => Buffer.from(value, encoding).toString("latin1")))
+    .sort((a, b) => b.length - a.length);
+  let pending = "";
+  const pass = (text) => {
+    for (const needle of needles) {
+      if (!text.includes(needle)) continue;
+      found();
+      text = text.replaceAll(needle, "[redacted]");
+    }
+    if (text) emit(Buffer.from(text, "latin1"));
+  };
+  return {
+    write(chunk) {
+      pending += chunk.toString("latin1");
+      const end = pending.lastIndexOf("\n") + 1;
+      pass(pending.slice(0, end));
+      pending = pending.slice(end);
+    },
+    end() {
+      pass(pending);
+      pending = "";
+    },
+  };
+}
+
 // Runs a child and keeps its output in a log that is scanned with the rest.
-function run(command, args, { cwd = REPO_ROOT, env, log, quiet = false }) {
+// None of `secrets` is shown, logged or returned, and a logged one fails the run.
+export function run(
+  command,
+  args,
+  { cwd = REPO_ROOT, env, log, quiet = false, secrets = [], stdout = process.stdout, stderr = process.stderr }
+) {
   return new Promise((done, fail) => {
     const child = spawn(command, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     const chunks = [];
-    child.stdout.on("data", (chunk) => {
-      chunks.push(chunk);
-      if (log) appendFileSync(log, chunk);
-      if (!quiet) process.stdout.write(chunk);
-    });
-    child.stderr.on("data", (chunk) => {
-      if (log) appendFileSync(log, chunk);
-      process.stderr.write(chunk);
-    });
+    let leaked = false;
+    const filters = [[child.stdout, quiet ? null : stdout, chunks], [child.stderr, stderr, null]].map(
+      ([stream, echo, keep]) => {
+        const emit = (chunk) => {
+          keep?.push(chunk);
+          if (log) appendFileSync(log, chunk);
+          echo?.write(chunk);
+        };
+        const filter = secrets.length > 0
+          ? redactor(secrets, emit, () => (leaked = true))
+          : { write: emit, end() {} };
+        stream.on("data", (chunk) => filter.write(chunk));
+        return filter;
+      }
+    );
     child.on("error", fail);
     child.on("close", (code) => {
-      if (code === 0) done(Buffer.concat(chunks).toString("utf8"));
+      for (const filter of filters) filter.end();
+      if (leaked && log) fail(new Error(`A configuration value was found in the output for ${log}`));
+      else if (code === 0) done(Buffer.concat(chunks).toString("utf8"));
       else fail(new Error(`${command} exited with code ${code}`));
     });
   });
 }
+
+// The one child that is told where the configuration is.
+export const frontendBuild = ({ env, root, log }, runner = run) =>
+  runner(process.execPath, [join(REPO_ROOT, "desktop", "build-tauri.mjs"), "--frontend-only"], {
+    env: { ...toolEnv(env), NEXUS_TEST_ROOT: root },
+    log,
+  });
 
 function cargoArtifacts(output) {
   let executable;
@@ -462,10 +543,16 @@ export function parseArguments(args) {
   const base = JSON.parse(readFileSync(join(TAURI_DIR, "tauri.conf.json"), "utf8"));
   const options = { version: base.version, out: STAGE_OUTPUT_ROOT };
   for (let index = 0; index < args.length; index += 2) {
+    if (args[index] === "--personal") {
+      options.personal = true;
+      index -= 1;
+      continue;
+    }
     const name = { "--version": "version", "--out": "out", "--extra-file": "extraFile" }[args[index]];
     if (!name || !args[index + 1]) {
       throw new Error(
         "Usage: node rust/stage7/build-installer.mjs [--version X.Y.Z] [--out <dir>] [--extra-file removed-later.txt]"
+          + " [--personal]"
       );
     }
     options[name] = args[index + 1];
@@ -573,7 +660,7 @@ export async function toolRecords(
 // Everything that can withhold the package runs here, before `out` is created.
 export async function checkAndPublish(release, runner = run) {
   const { version, commit, dirty, out, work, distDir, scriptDir, bundleDir, setup } = release;
-  const { mainBinary, sources, hooks, inventory, env, canaries, allowed, tools } = release;
+  const { mainBinary, sources, hooks, inventory, env, canaries, allowed, tools, personal = false } = release;
   const log = (name) => join(work, "logs", `${name}.log`);
   const total = (files) => files.reduce((sum, file) => sum + file.size, 0);
 
@@ -615,6 +702,14 @@ export async function checkAndPublish(release, runner = run) {
   };
 
   step("Secret scan");
+  // The general scan lets public Google keys through, and a log may hold none.
+  if (personal) {
+    const logs = join(work, "logs");
+    const holding = scanSecrets(logs, allowed, { allowed })
+      .filter((finding) => finding.rule === "known-value")
+      .map((finding) => join(logs, finding.file));
+    if (holding.length > 0) throw new Error(`A configuration value was found in a log: ${holding.join(", ")}`);
+  }
   // `work` holds the stage, the logs and the extracted payload.
   const findings = [work, distDir, scriptDir, bundleDir].flatMap((dir) =>
     scanSecrets(dir, canaries, { allowed }).map((finding) => ({ dir, ...finding }))
@@ -626,8 +721,7 @@ export async function checkAndPublish(release, runner = run) {
   copyFileSync(setup, join(out, SETUP), constants.COPYFILE_EXCL);
   const artifact = fileRecord(join(out, SETUP));
   const record = {
-    label: "LOCAL TEST BUILD: synthetic Firebase configuration, sign-in does not work",
-    signIn: "synthetic",
+    ...(personal ? PERSONAL_RECORD : SYNTHETIC_RECORD),
     commit,
     dirty,
     version,
@@ -670,18 +764,20 @@ export async function reportingLeftovers({ scratch, out, log = console.error }, 
 }
 
 async function build(args) {
-  const { version, out, extraFile } = parseArguments(args);
-  const { root, values } = checkBuildGuards(process.env, driveFree("C:\\"), out);
+  const { version, out, extraFile, personal = false } = parseArguments(args);
+  const { root, values } = checkBuildGuards(process.env, driveFree("C:\\"), out, { personal });
   const cliDir = join(here, "node_modules", "@tauri-apps", "cli");
   const cli = JSON.parse(readFileSync(join(cliDir, "package.json"), "utf8"));
   if (cli.version !== CLI_VERSION) throw new Error(`Run npm ci in rust/stage7: the CLI must be ${CLI_VERSION}`);
   const scratch = [];
   await reportingLeftovers({ scratch, out }, () =>
-    buildPackage({ version, out, extraFile, root, values, cliDir, scratch })
+    buildPackage({ version, out, extraFile, personal, root, values, cliDir, scratch })
   );
 }
 
-async function buildPackage({ version, out, extraFile, root, values, cliDir, scratch }) {
+async function buildPackage({ version, out, extraFile, personal, root, values, cliDir, scratch }) {
+  const secrets = personal ? Object.values(values) : [];
+  const runner = (command, args, options) => run(command, args, { ...options, secrets });
   // Values no artifact may contain. A hit means the shell leaked into a build.
   const canaries = [
     "VITE_NEXUS_CANARY", "VITE_FIREBASE_PRIVATE_CANARY", "NEXUS_CANARY_SECRET", "NEXUS_CANARY_API_KEY",
@@ -696,16 +792,13 @@ async function buildPackage({ version, out, extraFile, root, values, cliDir, scr
   const env = toolEnv(process.env);
   console.log(`Work directory: ${work}`);
 
-  const { commit, dirty } = await sourceState(process.env);
+  const { commit, dirty } = await sourceState(process.env, runner);
 
   step("Frontend");
-  await run(process.execPath, [join(REPO_ROOT, "desktop", "build-tauri.mjs"), "--frontend-only"], {
-    env: { ...env, NEXUS_TEST_ROOT: root },
-    log: log("frontend"),
-  });
+  await frontendBuild({ env: process.env, root, log: log("frontend") }, runner);
 
   step("cargo build --release");
-  const { executable, icon } = cargoArtifacts(await cargoBuild({ env: process.env, log: log("cargo") }));
+  const { executable, icon } = cargoArtifacts(await cargoBuild({ env: process.env, log: log("cargo") }, runner));
 
   step("Stage the sidecar");
   const stage = await stagePayload({ out: join(work, "stage") });
@@ -725,7 +818,7 @@ async function buildPackage({ version, out, extraFile, root, values, cliDir, scr
   const inputs = copyBundleInputs(here, bundled, { created: (path) => scratch.push(path) });
   writeFileSync(config, JSON.stringify(bundleConfig(version, inputs), null, 2), { flag: "wx" });
   const started = Date.now();
-  await tauriBundle({ env: process.env, cliDir, config, log: log("bundle") });
+  await tauriBundle({ env: process.env, cliDir, config, log: log("bundle") }, runner);
   const bundleDir = join(RELEASE_DIR, "bundle", "nsis");
   const setup = join(bundleDir, `${PRODUCT}_${version}_x64-setup.exe`);
   if (statSync(setup).mtimeMs < started - 2000) throw new Error(`The bundler did not write ${setup}`);
@@ -735,7 +828,7 @@ async function buildPackage({ version, out, extraFile, root, values, cliDir, scr
     env: process.env,
     cliDir,
     makensis: join(STAGE7_TARGET, ".tauri", "NSIS", "makensis.exe"),
-  });
+  }, runner);
 
   const sources = payloadSources(stage.inventory.files, inputs);
   const record = await checkAndPublish({
@@ -756,7 +849,8 @@ async function buildPackage({ version, out, extraFile, root, values, cliDir, scr
     canaries,
     allowed: Object.values(values),
     tools,
-  });
+    personal,
+  }, runner);
   // This run's own copy of the bundle inputs.
   rmSync(inputs.root, { recursive: true, force: true });
 

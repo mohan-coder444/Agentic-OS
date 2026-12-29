@@ -63,9 +63,13 @@ const MARKER = "Stage 7 synthetic upgrade marker. The release does not contain t
 const PROJECT = ["project/.env", "project/backend/gateway/.env",
   "project/backend/services/agent/.env", "project/backend/services/auth/.env"];
 const REPO_SECRET = "repo-secret-canary-0123456789";
+const PERSONAL_RECORD = {
+  label: "PERSONAL BUILD: the owner's public Firebase web configuration, unsigned, not for distribution",
+  signIn: "configured",
+};
 
 // A builder output folder as checkAndPublish leaves it.
-function writePackage(root, name, { version, marker }, mutate = () => {}) {
+function writePackage(root, name, { version, marker, personal }, mutate = () => {}) {
   const payload = {
     "nexus-ai-desktop.exe": "main",
     "sidecar/node/node.exe": "node",
@@ -96,6 +100,7 @@ function writePackage(root, name, { version, marker }, mutate = () => {}) {
     },
   };
   record.artifact = { name: "Nexus-AI-Setup.exe", size: record.artifact.size, sha256: record.artifact.sha256 };
+  if (personal) Object.assign(record, PERSONAL_RECORD);
   const world = { record, inventory, setup };
   mutate(world);
   const dir = join(root, name);
@@ -107,10 +112,10 @@ function writePackage(root, name, { version, marker }, mutate = () => {}) {
   return dir;
 }
 
-function world({ release, earlier } = {}) {
+function world({ release, earlier, personalRelease, personalEarlier } = {}) {
   const packageRoot = tempDir();
-  writePackage(packageRoot, RELEASE, { version: "1.0.1", marker: false }, release);
-  writePackage(packageRoot, EARLIER, { version: "1.0.0", marker: true }, earlier);
+  writePackage(packageRoot, RELEASE, { version: "1.0.1", marker: false, personal: personalRelease }, release);
+  writePackage(packageRoot, EARLIER, { version: "1.0.0", marker: true, personal: personalEarlier }, earlier);
   const repoRoot = tempDir();
   put(repoRoot, "desktop/src-tauri/tauri.conf.json", JSON.stringify({ version: "1.0.1" }));
   for (const file of [".env", "backend/gateway/.env", "backend/services/auth/.env", "backend/services/agent/.env",
@@ -167,7 +172,7 @@ test("kit_holds_only_the_known_files_from_the_named_packages", () => {
   const packaged = (dir) => ["Nexus-AI-Setup.exe", "SHA256SUMS", "build-record.json", "payload-inventory.json"]
     .map((file) => `${dir}/${file}`);
   const expected = [...packaged("release"), ...packaged("earlier"), "check-install.ps1", "CHECKLIST.md",
-    "KIT-SHA256SUMS", ...PROJECT].sort();
+    "KIT-RECORD.json", "KIT-SHA256SUMS", ...PROJECT].sort();
   assert.deepEqual(listFiles(kit.out), expected);
   for (const [to, from] of [["release", RELEASE], ["earlier", EARLIER]]) {
     for (const file of ["Nexus-AI-Setup.exe", "SHA256SUMS", "build-record.json", "payload-inventory.json"]) {
@@ -597,4 +602,61 @@ test("setup_guide_matches_the_app", () => {
   assert.ok(guide.includes(`ollama pull ${model}`));
   assert.match(guide, /SmartScreen/);
   assert.match(guide, /Stage 5/);
+});
+
+test("kit_flag_and_package_kind_must_agree", () => {
+  const record = (kit) => JSON.parse(readFileSync(join(kit.out, "KIT-RECORD.json"), "utf8"));
+  const accepted = [
+    [{}, false, "synthetic", "synthetic"],
+    [{ personalRelease: true }, true, "personal", "synthetic"],
+    [{ personalRelease: true, personalEarlier: true }, true, "personal", "personal"],
+  ];
+  for (const [packages, personal, kind, earlier] of accepted) {
+    const kit = world(packages);
+    const made = makeKit({ ...kit, personal });
+    assert.equal(made.kind, kind);
+    assert.deepEqual(record(kit), { kind, commit: COMMIT, release: kind, earlier });
+    assert.match(readFileSync(join(kit.out, "KIT-SHA256SUMS"), "utf8"), /  KIT-RECORD\.json\n/);
+  }
+
+  const refused = {
+    "personal release without the flag": [{ personalRelease: true }, false, /clean synthetic test build/],
+    "personal earlier without the flag": [{ personalEarlier: true }, false, /clean synthetic test build/],
+    "synthetic release with the flag": [{}, true, /clean personal build/],
+    "synthetic release, personal earlier": [{ personalEarlier: true }, true, /clean personal build/],
+    "label of the other kind": [
+      { personalRelease: true, release: (w) => (w.record.label = "LOCAL TEST BUILD: x") }, true, /personal build/],
+    "sign-in of the other kind": [
+      { personalRelease: true, release: (w) => (w.record.signIn = "synthetic") }, true, /personal build/],
+    "dirty personal release": [
+      { personalRelease: true, release: (w) => (w.record.dirty = true) }, true, /clean personal build/],
+    "unknown earlier kind": [
+      { personalRelease: true, earlier: (w) => (w.record.signIn = "firebase") }, true,
+      /clean synthetic test build or personal build/],
+    "a key in a personal package": [
+      { personalRelease: true, release: (w) => (w.record.note = `AIza${"z".repeat(35)}`) }, true, /Secret scan/],
+  };
+  for (const [name, [packages, personal, expected]] of Object.entries(refused)) {
+    const kit = world(packages);
+    assert.throws(() => makeKit({ ...kit, personal }), expected, name);
+    assert.equal(existsSync(kit.out), false, name);
+  }
+});
+
+test("kit_personal_mode_is_an_explicit_flag", () => {
+  assert.deepEqual(parseKitArguments(["--personal", "--out", "k", "--release", "a", "--earlier", "b"], {}),
+    { out: "k", release: "a", earlier: "b", personal: true });
+  assert.equal("personal" in parseKitArguments(["--out", "k", "--release", "a", "--earlier", "b"], {}), false);
+  assert.throws(() => parseKitArguments(["--out", "k", "--personal", "yes"], {}), /Usage/);
+});
+
+test("kit_guides_are_true_for_both_kinds_of_package", () => {
+  const checklist = read("rust/stage7/testkit/CHECKLIST.md").replace(/\s+/g, " ");
+  const guide = read("rust/stage7/SETUP.md").replace(/\s+/g, " ");
+  assert.doesNotMatch(checklist, /The two setups are local test builds/);
+  assert.match(checklist, /KIT-RECORD\.json/);
+  assert.match(checklist, /personal build/i);
+  assert.match(checklist, /No check here covers sign-in/);
+  assert.match(guide, /personal build/i);
+  assert.match(guide, /not for distribution/);
 });

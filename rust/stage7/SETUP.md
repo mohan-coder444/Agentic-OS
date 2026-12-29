@@ -5,8 +5,10 @@ app, its services and the Node agent. It holds no settings, keys or data: you
 keep those in a project folder of your own.
 
 Release and daily installation wait for the clean-machine checks in
-`testkit/CHECKLIST.md`. A local test build says so in its `build-record.json`,
-and sign-in does not work in it.
+`testkit/CHECKLIST.md`. The `build-record.json` delivered with an installer says
+which kind it is. Sign-in does not work in a local test build. A personal build
+carries the owner's public Firebase web configuration; it is unsigned and not for
+distribution.
 
 ## Install
 

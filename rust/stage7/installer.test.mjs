@@ -30,12 +30,14 @@ import {
   copyBundleInputs,
   installManifest,
   installRootLimit,
+  parseArguments,
   reportingLeftovers,
   signature,
   sourceState,
   tauriBundle,
   toolRecords,
 } from "./build-installer.mjs";
+import * as builder from "./build-installer.mjs";
 import { STAGE_OUTPUT_ROOT } from "./stage-payload.mjs";
 import { checkImages, scanSecrets, verifyPayload } from "./verify-payload.mjs";
 
@@ -1348,4 +1350,229 @@ test("a_replacement_without_its_uninstaller_is_not_complete", () => {
   // Both the staging tree and the tree that already has the live name.
   inOrder(body(template(), "Install", "Section"), [/StrCpy \$NexusRoot "\$INSTDIR\.new"\n\s*Call CheckComplete/]);
   inOrder(body(safety(), "RecoverInterrupted"), [/StrCpy \$NexusRoot "\$INSTDIR"\n/, /Call \$\{un\}CheckComplete/]);
+});
+
+// The personal build. Every value below is made up; no real .env is read.
+const PERSONAL = {
+  VITE_FIREBASE_API_KEY: `AIza${"z".repeat(35)}`,
+  VITE_FIREBASE_AUTH_DOMAIN: "made-up-4821.example.invalid",
+  VITE_FIREBASE_PROJECT_ID: "made-up-4821",
+  VITE_FIREBASE_STORAGE_BUCKET: "made-up-4821.bucket.invalid",
+  VITE_FIREBASE_MESSAGING_SENDER_ID: "482100009999",
+  VITE_FIREBASE_APP_ID: "1:482100009999:web:abcdef4821",
+};
+const PERSONAL_VALUES = Object.values(PERSONAL);
+const OTHER = "made-up-private-7733";
+const envText = (values) => Object.entries(values).map(([name, value]) => `${name}=${value}\n`).join("");
+const PERSONAL_ENV = `${envText(PERSONAL)}VITE_FIREBASE_MEASUREMENT_ID=${OTHER}\nSERVER_SECRET=${OTHER}\n`;
+const holdsNoValue = (text, where) => {
+  for (const value of PERSONAL_VALUES) assert.ok(!String(text).includes(value), `${where} holds a value`);
+};
+
+function personalRoot(text = PERSONAL_ENV) {
+  const root = tempDir();
+  put(root, "frontend/.env", text);
+  return root;
+}
+
+function personalGuard() {
+  const world = guardWorld();
+  const { repoRoot, targetRoot, outputRoot } = world;
+  const check = (root, changes = {}, free = enough) =>
+    checkBuildGuards({ NEXUS_TEST_ROOT: root, ...changes }, free, outputRoot,
+      { repoRoot, targetRoot, outputRoot, personal: true });
+  return { ...world, check };
+}
+
+test("personal_is_an_explicit_flag", () => {
+  assert.equal(parseArguments(["--personal"]).personal, true);
+  assert.equal(parseArguments(["--version", "2.0.0", "--personal"]).version, "2.0.0");
+  assert.equal("personal" in parseArguments([]), false);
+  assert.throws(() => parseArguments(["--personal", "yes"]), /Usage/);
+  // Without the flag a real configuration is still refused.
+  const { check } = guardWorld();
+  assert.throws(() => check({ NEXUS_TEST_ROOT: personalRoot() }), /must be the synthetic fixture/);
+});
+
+test("personal_guards_need_an_explicit_real_root", (t) => {
+  const { check, root: fixture } = personalGuard();
+  const good = personalRoot();
+  put(good, "backend/gateway/.env", "JWT_SECRET=x");
+  let result;
+  const touched = touchedPaths(t, () => (result = check(good)));
+  assert.deepEqual(result, { root: good, values: PERSONAL });
+  assert.deepEqual(touched.filter((path) => path.startsWith("readFileSync") && path.includes(good.toLowerCase())),
+    [`readFileSync ${join(good, "frontend", ".env").toLowerCase()}`]);
+
+  const refuses = (root, expected) => assert.throws(() => check(root), (error) => {
+    assert.match(error.message, expected);
+    holdsNoValue(error.message, "error");
+    return true;
+  });
+  refuses(undefined, /NEXUS_TEST_ROOT/);
+  refuses("", /NEXUS_TEST_ROOT/);
+  refuses("relative/root", /NEXUS_TEST_ROOT/);
+  refuses(tempDir(), /frontend\/\.env/);
+  refuses(fixture, /SYNTHETIC FIXTURE/);
+  refuses(personalRoot(`# SYNTHETIC FIXTURE\n${PERSONAL_ENV}`), /SYNTHETIC FIXTURE/);
+  for (const name of Object.keys(PERSONAL)) {
+    const { [name]: dropped, ...rest } = PERSONAL;
+    refuses(personalRoot(envText(rest)), new RegExp(name));
+    refuses(personalRoot(envText({ ...PERSONAL, [name]: "" })), new RegExp(name));
+    refuses(personalRoot(envText({ ...PERSONAL, [name]: '""' })), new RegExp(name));
+  }
+  const linked = tempDir();
+  junction(join(linked, "frontend"), join(good, "frontend"));
+  refuses(linked, /link/);
+
+  // The other guards are the same as for a local test build.
+  assert.throws(() => check(good, {}, enough - 1), /8 GiB/);
+  assert.throws(() => check(good, { CARGO_BUILD_TARGET: "x" }), /CARGO_BUILD_TARGET/);
+});
+
+test("only_the_frontend_step_receives_the_personal_root", async () => {
+  const root = personalRoot();
+  const env = { ...SECRET_ENV, NEXUS_TEST_ROOT: root, ...PERSONAL };
+  const { calls, runner } = fakeRunner(() => "abc123");
+  await builder.frontendBuild({ env, root, log: "f.log" }, runner);
+  await sourceState(env, runner);
+  await cargoBuild({ env, log: "c.log" }, runner);
+  await tauriBundle({ env, cliDir: "C:\\cli", config: "C:\\w\\b.json", log: "b.log" }, runner);
+
+  const [frontend, ...others] = calls;
+  assert.equal(frontend.command, process.execPath);
+  assert.deepEqual(frontend.args, [resolve(repo, "desktop/build-tauri.mjs"), "--frontend-only"]);
+  assert.equal(frontend.options.env.NEXUS_TEST_ROOT, root);
+  holdsNoValue(JSON.stringify(frontend), "frontend step");
+  for (const { options } of others) {
+    assert.equal("NEXUS_TEST_ROOT" in options.env, false);
+    holdsNoValue(JSON.stringify(options.env), "child environment");
+    assert.ok(!JSON.stringify(options.env).includes(JSON.stringify(root).slice(1, -1)));
+  }
+
+  // What the frontend step then hands to Vite.
+  const frontendDir = tempDir();
+  const vite = [];
+  await buildFrontend({
+    env: frontend.options.env, frontendDir, run: async (...args) => vite.push(args), guardDist: async () => {},
+    log: () => {},
+  });
+  const passed = Object.entries(vite[0][3]).filter(([name]) => name.startsWith("VITE_"));
+  assert.deepEqual(Object.fromEntries(passed), PERSONAL);
+  assert.ok(!JSON.stringify(vite[0][3]).includes(OTHER));
+});
+
+test("redactor_catches_a_value_split_at_any_point", () => {
+  const value = PERSONAL.VITE_FIREBASE_APP_ID;
+  const text = `before ${value} after\nlast ${PERSONAL.VITE_FIREBASE_AUTH_DOMAIN}`;
+  const cases = [Buffer.from(text), Buffer.from(text, "utf16le")];
+  for (const whole of cases) {
+    for (let at = 0; at <= whole.length; at += 1) {
+      const out = [];
+      let found = 0;
+      const filter = builder.redactor(PERSONAL_VALUES, (chunk) => out.push(chunk), () => (found += 1));
+      filter.write(whole.subarray(0, at));
+      filter.write(whole.subarray(at));
+      filter.end();
+      const bytes = Buffer.concat(out);
+      for (const encoding of ["utf8", "utf16le"]) {
+        for (const part of [value, PERSONAL.VITE_FIREBASE_MESSAGING_SENDER_ID, PERSONAL.VITE_FIREBASE_PROJECT_ID]) {
+          assert.equal(bytes.includes(Buffer.from(part, encoding)), false, `split at ${at}`);
+        }
+      }
+      assert.ok(found > 0);
+    }
+  }
+});
+
+// A real child (this Node) writing a value in two pieces to each stream.
+async function runPrinting(script, { log, quiet = false } = {}) {
+  const printed = [];
+  const sink = { write: (chunk) => printed.push(Buffer.from(chunk)) };
+  const result = await builder.run(process.execPath, ["-e", script], {
+    env: { SystemRoot: process.env.SystemRoot }, log, quiet, secrets: PERSONAL_VALUES, stdout: sink, stderr: sink,
+  }).then((output) => ({ output }), (error) => ({ error }));
+  return { ...result, console: Buffer.concat(printed).toString("utf8") };
+}
+
+test("a_child_that_prints_a_value_fails_the_build_without_showing_it", async () => {
+  const key = PERSONAL.VITE_FIREBASE_API_KEY;
+  const half = JSON.stringify(key.slice(0, 20));
+  const rest = JSON.stringify(key.slice(20));
+  const split = (stream) => `process.${stream}.write("a " + ${half}); `
+    + `setTimeout(() => process.${stream}.write(${rest} + " b\\n"), 100);`;
+
+  for (const [stream, code] of [["stdout", 0], ["stderr", 0], ["stdout", 3]]) {
+    const log = join(tempDir(), "frontend.log");
+    const run = await runPrinting(`${split(stream)} process.exitCode = ${code};`, { log });
+    assert.equal(run.error?.message, `A configuration value was found in the output for ${log}`);
+    assert.equal(readFileSync(log, "utf8"), "a [redacted] b\n");
+    assert.equal(run.console, "a [redacted] b\n");
+  }
+
+  // Without a log there is nothing to fail for, but nothing is shown either.
+  const quiet = await runPrinting(split("stdout"), { quiet: true });
+  assert.equal(quiet.output, "a [redacted] b\n");
+  assert.equal(quiet.console, "");
+
+  const log = join(tempDir(), "clean.log");
+  const clean = await runPrinting('process.stdout.write("built\\nno newline")', { log });
+  assert.equal(clean.output, "built\nno newline");
+  assert.equal(readFileSync(log, "utf8"), "built\nno newline");
+});
+
+test("every_child_of_a_personal_build_is_redacted", () => {
+  const source = read("rust/stage7/build-installer.mjs");
+  const build = source.slice(source.indexOf("async function buildPackage("));
+  assert.match(build, /const secrets = personal \? Object\.values\(values\) : \[\];/);
+  assert.match(build, /run\(command, args, \{ \.\.\.options, secrets \}\)/);
+  for (const call of [/sourceState\(process\.env, runner\)/, /frontendBuild\([^;]*, runner\)/,
+    /cargoBuild\([^;]*, runner\)/, /tauriBundle\([^;]*, runner\)/, /toolRecords\([\s\S]*?\}, runner\)/,
+    /checkAndPublish\([\s\S]*?\}, runner\)/]) {
+    assert.match(build, call);
+  }
+  assert.doesNotMatch(build, /await run\(/);
+});
+
+function personalRelease(files) {
+  const world = releaseWorld(files);
+  Object.assign(world.release, { personal: true, allowed: PERSONAL_VALUES });
+  return world;
+}
+
+test("personal_record_says_what_it_is_and_holds_no_value_or_source", async () => {
+  const root = personalRoot();
+  const world = personalRelease();
+  // The frontend is meant to carry the public values.
+  put(world.release.distDir, "app.js", `const config = ${JSON.stringify(PERSONAL_VALUES)};`);
+  await world.publish();
+
+  const record = readFileSync(join(world.release.out, "build-record.json"), "utf8");
+  const parsed = JSON.parse(record);
+  assert.equal(parsed.signIn, "configured");
+  assert.equal(parsed.label,
+    "PERSONAL BUILD: the owner's public Firebase web configuration, unsigned, not for distribution");
+  for (const name of readdirSync(world.release.out)) {
+    const text = readFileSync(join(world.release.out, name), "utf8");
+    holdsNoValue(text, name);
+    assert.ok(!text.includes(basename(root)), name);
+  }
+
+  const synthetic = releaseWorld();
+  await synthetic.publish();
+  const plain = JSON.parse(readFileSync(join(synthetic.release.out, "build-record.json"), "utf8"));
+  assert.equal(plain.signIn, "synthetic");
+  assert.equal(plain.label, "LOCAL TEST BUILD: synthetic Firebase configuration, sign-in does not work");
+});
+
+test("a_value_in_a_log_withholds_a_personal_package", async () => {
+  for (const value of PERSONAL_VALUES) {
+    const world = personalRelease();
+    const log = put(world.release.work, "logs/cargo.log", `warning: ${value}\n`);
+    await assert.rejects(world.publish(), (error) => {
+      assert.equal(error.message, `A configuration value was found in a log: ${log}`);
+      return true;
+    });
+    assert.equal(existsSync(world.release.out), false);
+  }
 });

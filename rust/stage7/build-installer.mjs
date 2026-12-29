@@ -11,6 +11,7 @@ import {
   appendFileSync,
   constants,
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -192,6 +193,35 @@ export function checkScript(script, { mainBinary, sources }) {
   }
 }
 
+// `tauri bundle` drops the drive letter from `bundle.resources` and
+// `bundle.icon` and resolves them on the drive it runs from, so its inputs are
+// copied into this checkout.
+export function copyBundleInputs(parent, { sidecar, manifest, icon }) {
+  const root = mkdtempSync(join(parent, ".bundle-"));
+  const inputs = {
+    root,
+    sidecar: join(root, "sidecar"),
+    manifest: join(root, MANIFEST),
+    icon: join(root, "icon.ico"),
+  };
+  cpSync(sidecar, inputs.sidecar, { recursive: true, errorOnExist: true, force: false });
+  copyFileSync(manifest, inputs.manifest, constants.COPYFILE_EXCL);
+  copyFileSync(icon, inputs.icon, constants.COPYFILE_EXCL);
+  return inputs;
+}
+
+export function bundleConfig(version, { sidecar, manifest, icon }) {
+  const slashes = (path) => path.replaceAll("\\", "/");
+  return {
+    version,
+    bundle: {
+      resources: { [`${slashes(sidecar)}/`]: "sidecar/", [slashes(manifest)]: MANIFEST },
+      icon: [icon],
+      windows: { nsis: { installerIcon: icon } },
+    },
+  };
+}
+
 function freeBytes() {
   const { bavail, bsize } = statfsSync("C:\\");
   return bavail * bsize;
@@ -362,15 +392,8 @@ async function build(args) {
 
   step("tauri bundle");
   const config = join(work, "tauri.bundle.json");
-  const resources = {
-    [`${join(stage.root, "sidecar").replaceAll("\\", "/")}/`]: "sidecar/",
-    [manifestPath.replaceAll("\\", "/")]: MANIFEST,
-  };
-  writeFileSync(
-    config,
-    JSON.stringify({ version, bundle: { resources, icon: [icon], windows: { nsis: { installerIcon: icon } } } }, null, 2),
-    { flag: "wx" }
-  );
+  const inputs = copyBundleInputs(here, { sidecar: join(stage.root, "sidecar"), manifest: manifestPath, icon });
+  writeFileSync(config, JSON.stringify(bundleConfig(version, inputs), null, 2), { flag: "wx" });
   const started = Date.now();
   await run(
     process.execPath,
@@ -386,8 +409,8 @@ async function build(args) {
   const scriptDir = join(RELEASE_DIR, "nsis", "x64");
 
   step("Compare the installer script and the extracted payload");
-  const sources = new Map(stage.inventory.files.map((file) => [file.path, join(stage.root, file.path)]));
-  sources.set(MANIFEST, manifestPath);
+  const sources = new Map(stage.inventory.files.map((file) => [file.path, join(inputs.root, file.path)]));
+  sources.set(MANIFEST, inputs.manifest);
   checkScript(readScript(join(scriptDir, "installer.nsi")), { mainBinary: executable, sources });
 
   const extracted = mkdtempSync(join(tmpdir(), "s7x-"));
@@ -471,8 +494,9 @@ async function build(args) {
       .map((name) => `${fileRecord(join(out, name)).sha256}  ${name}\n`)
       .join("")
   );
-  // The extraction is this run's own scratch copy of the payload.
+  // Both are this run's own scratch copies of the payload.
   rmSync(extracted, { recursive: true, force: true });
+  rmSync(inputs.root, { recursive: true, force: true });
 
   step("Done");
   console.log(`${record.label}`);

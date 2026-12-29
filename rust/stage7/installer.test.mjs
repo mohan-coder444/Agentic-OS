@@ -8,10 +8,12 @@ import { afterEach, test } from "node:test";
 import { assertFrontendEnvFiles, buildFrontend } from "../../desktop/build-tauri.mjs";
 import {
   STAGE7_TARGET,
+  bundleConfig,
   bundleEnv,
   cargoEnv,
   checkBuildGuards,
   checkScript,
+  copyBundleInputs,
   installManifest,
 } from "./build-installer.mjs";
 import { STAGE_OUTPUT_ROOT } from "./stage-payload.mjs";
@@ -341,4 +343,22 @@ test("generated_script_must_install_exactly_the_inventory", () => {
   assert.throws(() => check([...lines, '  File "C:\\h.exe"']), /Unexpected File/);
   assert.throws(() => check(lines.map((line) => line.replace("C:\\w\\", "C:\\other\\"))), /source/);
   assert.throws(() => check(lines.map((line) => line.replace("C:\\t\\release", "C:\\x"))), /main binary/);
+});
+
+// `tauri bundle` drops the drive letter of resource and icon paths.
+test("bundle_inputs_are_copied_beside_the_tauri_project", () => {
+  const source = tempDir();
+  const parent = tempDir();
+  put(source, "sidecar/agent/index.js", "agent");
+  const manifest = put(source, "install-manifest.txt", "manifest");
+  const icon = put(source, "out/icon.ico", "icon");
+  const inputs = copyBundleInputs(parent, { sidecar: join(source, "sidecar"), manifest, icon });
+  assert.equal(dirname(inputs.root), parent);
+  assert.equal(readFileSync(join(inputs.root, "sidecar", "agent", "index.js"), "utf8"), "agent");
+  const config = bundleConfig("1.2.3", inputs);
+  const paths = [...Object.keys(config.bundle.resources), ...config.bundle.icon, config.bundle.windows.nsis.installerIcon];
+  assert.equal(paths.length, 4);
+  for (const path of paths) assert.ok(resolve(path).startsWith(inputs.root), path);
+  assert.deepEqual(Object.values(config.bundle.resources), ["sidecar/", "install-manifest.txt"]);
+  assert.match(read("rust/stage7/build-installer.mjs"), /copyBundleInputs\(here, /);
 });

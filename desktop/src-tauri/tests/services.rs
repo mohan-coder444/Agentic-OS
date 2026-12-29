@@ -1804,9 +1804,11 @@ async fn a_vector_service_that_cannot_start_fails_the_gate_instead_of_starting_f
 
 use nexus_desktop::services::{
     AGENT_NOT_RUNNING, Status, agent_owned, change_selection, guard_agent, require_owned_agent,
-    shutdown_for_exit, start_agent,
+    shutdown_for_exit, start_agent, stop_agent,
 };
-use nexus_desktop::sidecar::{AgentEnv, LaunchSpec, Sidecar, SidecarPaths, StartOptions};
+use nexus_desktop::sidecar::{
+    AgentEnv, LaunchSpec, Sidecar, SidecarError, SidecarPaths, StartOptions,
+};
 
 fn free_port() -> u16 {
     std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -2252,4 +2254,84 @@ async fn a_quoted_empty_service_key_is_replaced_at_start() {
         assert_valid_key(key_value(&text).unwrap());
         assert!(text.ends_with("\r\n"));
     }
+}
+
+// Defect: with only the Cookbook TLS port held, the warning names 8004, which
+// is free.
+#[tokio::test]
+async fn a_tls_only_cookbook_conflict_names_the_tls_port_until_it_is_freed() {
+    let ports = CorePorts::free();
+    let held = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, ports.cookbook.1)).unwrap();
+    held.set_nonblocking(true).unwrap();
+    let folder = full_folder("tls-conflict", "synthetic-tls-conflict-key");
+    let core = CoreHandle::new();
+    core.apply_config(offline_core_config(&folder, true));
+    let bind = serve_core(&core, &ports);
+    eventually("chat listens and the Cookbook is busy", || {
+        core.chat_state() == CoreState::Listening && core.cookbook_state() == CoreState::PortBusy
+    })
+    .await;
+
+    let (addrs, _) = four_services().await;
+    let health = Health::new_services(addrs, Duration::from_secs(3), Duration::from_secs(5));
+    let gate = async |config_detail: Option<&str>| {
+        health
+            .status_with_states(
+                GatewayState::Listening,
+                core.auth_state(),
+                core.chat_state(),
+                core.cookbook_listener(),
+                config_detail.map(str::to_string),
+            )
+            .await
+    };
+    let busy = format!(
+        " Cookbook forwarding is disabled: Another program is using port {}.",
+        ports.cookbook.1
+    );
+    let status = gate(None).await;
+    assert!(status.reachable, "the warning does not close the gate");
+    assert_eq!(status.detail, format!("Gateway is running.{busy}"));
+    let status = gate(Some("config unavailable")).await;
+    assert!(!status.reachable);
+    assert_eq!(status.detail, format!("config unavailable{busy}"));
+    assert!(!core.cookbook_owned());
+    eventually("the free HTTP port is not served alone", || {
+        !answers(ports.cookbook.0)
+    })
+    .await;
+    assert!(held.accept().is_err(), "nothing connected to the holder");
+
+    drop(held);
+    eventually("both Cookbook listeners are ours", || core.cookbook_owned()).await;
+    assert!(answers(ports.cookbook.0));
+    assert!(answers(ports.cookbook.1));
+    assert_eq!(gate(None).await.detail, "Gateway is running.");
+    end_core(&core, bind).await;
+}
+
+// Defect: Stop reports success while the agent's exit is unproven, so the
+// screen says it stopped while it may still run.
+#[tokio::test]
+async fn stop_reports_an_unproven_exit_and_succeeds_on_retry() {
+    let folder = full_folder("stop-outcome", "synthetic-stop-key");
+    let sidecar = Sidecar::new();
+    let agent = fake_agent(&folder, None, &[]);
+    assert_eq!(sidecar.launch(&sidecar.ticket(), agent.spec).await, Ok(()));
+
+    sidecar.set_exit_unprovable_for_test(true);
+    assert_eq!(
+        stop_agent(&sidecar, Duration::from_secs(2)).await,
+        Outcome::failed(
+            SidecarError::NotStopped.code(),
+            SidecarError::NotStopped.label()
+        )
+    );
+
+    sidecar.set_exit_unprovable_for_test(false);
+    assert_eq!(
+        stop_agent(&sidecar, Duration::from_secs(5)).await,
+        Outcome::succeeded("stopped", "Nexus AI services stopped.")
+    );
+    assert!(!answers(agent.beacon));
 }

@@ -37,7 +37,7 @@ use nexus_desktop::server::Server;
 use nexus_desktop::services::{
     AUTH_PORT, CHAT_PORT, COOKBOOK_PORT, COOKBOOK_TLS_PORT, DesktopConfigs, GATEWAY_PORT,
     GatewayState, Health, Outcome, Settings, agent_owned, change_selection, guard_agent,
-    guard_gateway, require_owned_agent, shutdown_for_exit, start_agent, start_services,
+    guard_gateway, require_owned_agent, shutdown_for_exit, start_agent, start_services, stop_agent,
     with_agent_details,
 };
 use nexus_desktop::sidecar::{STOP_BOUND, Sidecar, SidecarError, Ticket};
@@ -156,7 +156,7 @@ async fn nexus_status(
         );
         let auth = shell.core.auth_state();
         let chat = shell.core.chat_state();
-        let cookbook = shell.core.cookbook_state();
+        let cookbook = shell.core.cookbook_listener();
         let config_detail =
             shell
                 .desktop_configs
@@ -251,9 +251,9 @@ async fn nexus_stop_services(
     lease: String,
 ) -> Result<Outcome, String> {
     check(&webview, &shell, &lease)?;
-    shell.sidecar.stop(STOP_BOUND).await;
+    let outcome = stop_agent(&shell.sidecar, STOP_BOUND).await;
     shell.health.invalidate();
-    Ok(Outcome::succeeded("stopped", "Nexus AI services stopped."))
+    Ok(outcome)
 }
 
 #[tauri::command]

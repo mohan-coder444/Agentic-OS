@@ -102,6 +102,23 @@ impl CoreState {
     }
 }
 
+/// The Cookbook's HTTP and TLS listeners as the start screen reports them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CookbookListener {
+    pub state: CoreState,
+    /// The port another program holds, while `state` is `PortBusy`.
+    pub busy_port: Option<u16>,
+}
+
+impl From<CoreState> for CookbookListener {
+    fn from(state: CoreState) -> Self {
+        Self {
+            state,
+            busy_port: None,
+        }
+    }
+}
+
 /// Asked before the Cookbook listeners are released: ends whatever was given
 /// their address and returns true only once it can no longer run.
 pub type ReleaseGuard = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
@@ -268,6 +285,7 @@ struct Forwarding {
     auth: CoreState,
     chat: CoreState,
     cookbook: CoreState,
+    cookbook_busy_port: Option<u16>,
 }
 
 fn lock_forwarding(inner: &Inner) -> std::sync::MutexGuard<'_, Forwarding> {
@@ -561,6 +579,7 @@ impl CoreHandle {
                     auth: CoreState::Starting,
                     chat: CoreState::Starting,
                     cookbook: CoreState::Starting,
+                    cookbook_busy_port: None,
                 }),
                 deliver: Mutex::new(()),
             }),
@@ -601,6 +620,16 @@ impl CoreHandle {
 
     pub fn cookbook_state(&self) -> CoreState {
         lock_forwarding(&self.inner).cookbook
+    }
+
+    pub fn cookbook_listener(&self) -> CookbookListener {
+        let forwarding = lock_forwarding(&self.inner);
+        CookbookListener {
+            state: forwarding.cookbook,
+            busy_port: forwarding
+                .cookbook_busy_port
+                .filter(|_| forwarding.cookbook == CoreState::PortBusy),
+        }
     }
 
     /// Publishes all three states as one step, then notifies the
@@ -1091,7 +1120,8 @@ impl CoreHandle {
         servers_stopped.is_ok() && context_stopped.is_ok_and(|stopped| stopped)
     }
 
-    fn publish_cookbook_for(&self, generation: u64, state: CoreState) {
+    fn publish_cookbook_for(&self, generation: u64, listener: impl Into<CookbookListener>) {
+        let listener = listener.into();
         let slots = self.lock_slots();
         if slots.generation != generation {
             return;
@@ -1107,7 +1137,11 @@ impl CoreHandle {
         {
             return;
         }
-        lock_forwarding(&self.inner).cookbook = state;
+        {
+            let mut forwarding = lock_forwarding(&self.inner);
+            forwarding.cookbook = listener.state;
+            forwarding.cookbook_busy_port = listener.busy_port;
+        }
         self.inner
             .cookbook_settled
             .store(generation, Ordering::SeqCst);
@@ -1293,9 +1327,16 @@ impl CoreHandle {
                         }
                         (http, tls) => {
                             let busy = std::io::ErrorKind::AddrInUse;
-                            let state = if http.as_ref().is_err_and(|error| error.kind() == busy)
-                                || tls.as_ref().is_err_and(|error| error.kind() == busy)
-                            {
+                            // The HTTP port is named when both are held.
+                            let busy_port =
+                                if http.as_ref().is_err_and(|error| error.kind() == busy) {
+                                    Some(ports.0)
+                                } else if tls.as_ref().is_err_and(|error| error.kind() == busy) {
+                                    Some(ports.1)
+                                } else {
+                                    None
+                                };
+                            let state = if busy_port.is_some() {
                                 CoreState::PortBusy
                             } else {
                                 CoreState::Failed
@@ -1303,7 +1344,10 @@ impl CoreHandle {
                             // Any successfully bound listeners drop
                             // unserved at the end of this arm.
                             pending = Some((generation, context, tls_material));
-                            self.publish_cookbook_for(generation, state);
+                            self.publish_cookbook_for(
+                                generation,
+                                CookbookListener { state, busy_port },
+                            );
                             attempted_generation = None;
                         }
                     }

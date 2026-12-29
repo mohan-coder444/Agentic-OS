@@ -15,7 +15,7 @@ use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::core::lifecycle::{CoreHandle, CoreState};
+use crate::core::lifecycle::{CookbookListener, CoreHandle, CoreState};
 use crate::core::session_store::{SessionStore, default_sessions_file};
 use crate::core::standalone::DEFAULT_VECTORS_PORT;
 use crate::gateway::config::parse_env;
@@ -262,7 +262,7 @@ impl Health {
         gateway: GatewayState,
         auth: CoreState,
         chat: CoreState,
-        cookbook: CoreState,
+        cookbook: impl Into<CookbookListener>,
         config_detail: Option<String>,
     ) -> Status {
         if let Some(detail) = gateway.unavailable_detail() {
@@ -295,7 +295,9 @@ impl Health {
                 detail,
             };
         }
-        let cookbook_busy = cookbook.busy_detail(COOKBOOK_PORT);
+        let cookbook = cookbook.into();
+        let cookbook_port = cookbook.busy_port.unwrap_or(COOKBOOK_PORT);
+        let cookbook_busy = cookbook.state.busy_detail(cookbook_port);
         // Without a usable configuration the Cookbook cannot start, so only
         // a port held by something else is worth reporting.
         if let Some(detail) = config_detail {
@@ -305,7 +307,7 @@ impl Health {
             };
         }
         let cookbook_warning =
-            cookbook_busy.or_else(|| cookbook.unavailable_detail("Cookbook", COOKBOOK_PORT));
+            cookbook_busy.or_else(|| cookbook.state.unavailable_detail("Cookbook", cookbook_port));
         let mut status = self.status().await;
         status.detail = append_cookbook_warning(status.detail, cookbook_warning.as_deref());
         status
@@ -376,6 +378,15 @@ pub fn require_owned_agent(mut status: Status, owned: bool) -> Status {
     status.detail = format!("{AGENT_NOT_RUNNING}{warning}");
     status.reachable = false;
     status
+}
+
+/// Stops the agent within `bound` and says whether its exit is proven.
+pub async fn stop_agent(sidecar: &Sidecar, bound: Duration) -> Outcome {
+    if !sidecar.stop(bound).await {
+        let error = SidecarError::NotStopped;
+        return Outcome::failed(error.code(), error.label());
+    }
+    Outcome::succeeded("stopped", "Nexus AI services stopped.")
 }
 
 /// Ties the Cookbook listeners to the agent that calls them: it is spawned

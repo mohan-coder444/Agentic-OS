@@ -208,6 +208,11 @@ async fn cookbook_tls_port_held_by_stranger_is_foreign_and_never_forwarded() {
         handle.cookbook_state() == CoreState::PortBusy
     })
     .await;
+    // Both are busy: the HTTP port is the one named.
+    assert_eq!(
+        handle.cookbook_listener().busy_port,
+        Some(cookbook_http_port)
+    );
     let events = tokio::time::timeout(
         Duration::from_secs(10),
         sink.ownership_wait_for(|events| {
@@ -272,6 +277,8 @@ async fn busy_port_is_never_forwarded_and_rebinds_when_free() {
         "a port held by another program was forwarded to"
     );
 
+    assert_eq!(handle.cookbook_listener().busy_port, Some(cookbook_port));
+
     drop(held);
     let auth_and_chat = Ownership {
         auth: true,
@@ -286,6 +293,7 @@ async fn busy_port_is_never_forwarded_and_rebinds_when_free() {
     .expect("auth and chat were not rebound");
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(handle.cookbook_state(), CoreState::PortBusy);
+    assert_eq!(handle.cookbook_listener().busy_port, Some(tls_port));
     assert!(
         sink.ownership_snapshot()
             .iter()

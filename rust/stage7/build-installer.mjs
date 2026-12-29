@@ -3,8 +3,8 @@
 //
 //   node rust/stage7/build-installer.mjs [--version X.Y.Z] [--out <dir>]
 //
-// NEXUS_TEST_ROOT names the folder whose frontend/.env holds the public
-// Firebase web configuration. Nothing built here is ever run.
+// NEXUS_TEST_ROOT must name this checkout's synthetic fixture, whose
+// frontend/.env holds made-up Firebase web values. Nothing built here is run.
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
@@ -13,9 +13,11 @@ import {
   copyFileSync,
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   statSync,
   statfsSync,
@@ -34,6 +36,7 @@ const REPO_ROOT = resolve(here, "..", "..");
 const TAURI_DIR = join(REPO_ROOT, "desktop", "src-tauri");
 const TRIPLE = "x86_64-pc-windows-msvc";
 const SHARED_TARGET = "C:\\nexus-target\\stage3";
+const FIXTURE_ROOT = [".superpowers", "sdd", "2026-12-28-stage-7-installer", "fixture-root"];
 export const STAGE7_TARGET = "C:\\nexus-target\\stage3\\stage7";
 const RELEASE_DIR = join(STAGE7_TARGET, TRIPLE, "release");
 const MIN_FREE = 8 * 1024 ** 3;
@@ -97,7 +100,100 @@ export function cargoEnv(env) {
 // `tauri bundle` reads cargo metadata and looks for the binary in the same place.
 export const bundleEnv = (env) => cargoEnv(env);
 
-export function checkBuildGuards(env, freeBytes, outDir, { repoRoot = REPO_ROOT } = {}) {
+function statOrNull(path) {
+  try {
+    return lstatSync(path);
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+// lstat on every component, the last one included. Nothing past a link is read.
+const assertPlainDirectory = (directory) => assertNoLinkedAncestors(join(directory, "_"));
+
+function assertPlainFile(file) {
+  assertPlainDirectory(dirname(file));
+  const stat = statOrNull(file);
+  if (!stat) return;
+  if (stat.isSymbolicLink() || !stat.isFile()) throw new Error(`Refusing a link or special file: ${file}`);
+  if (stat.nlink > 1) throw new Error(`Refusing a hard link: ${file}`);
+}
+
+// A hard link is allowed only when all of its names are inside the tree, as
+// cargo's own are.
+function assertPlainTree(root) {
+  assertPlainDirectory(root);
+  if (!statOrNull(root)) return;
+  const linked = new Map();
+  const visit = (directory) => {
+    for (const name of readdirSync(directory)) {
+      const path = join(directory, name);
+      const stat = lstatSync(path, { bigint: true });
+      if (stat.isSymbolicLink()) throw new Error(`Refusing a link in a build destination: ${path}`);
+      if (stat.isDirectory()) visit(path);
+      else if (stat.nlink > 1n) {
+        const key = `${stat.dev}:${stat.ino}`;
+        const file = linked.get(key) ?? { path, unseen: stat.nlink };
+        file.unseen -= 1n;
+        linked.set(key, file);
+      }
+    }
+  };
+  visit(root);
+  for (const { path, unseen } of linked.values()) {
+    if (unseen > 0n) throw new Error(`Refusing a hard link that leaves a build destination: ${path}`);
+  }
+}
+
+// Where Vite, cargo and the bundler write. A link there could carry a write,
+// or Vite's emptying of dist, into the live release.
+function assertBuildDestinations(repoRoot, targetRoot, outputRoot) {
+  const inRepo = (path) => join(repoRoot, path);
+  assertPlainTree(targetRoot);
+  for (const tree of ["frontend/dist", "frontend/node_modules/.vite", "frontend/node_modules/.vite-temp",
+    "desktop/src-tauri/gen"]) {
+    assertPlainTree(inRepo(tree));
+  }
+  for (const directory of [outputRoot, inRepo("rust/stage7"), inRepo("frontend/node_modules")]) {
+    assertPlainDirectory(directory);
+  }
+  for (const file of ["desktop/src-tauri/Cargo.toml", "desktop/src-tauri/Cargo.lock", "frontend/.env.desktop",
+    "frontend/.env.example"]) {
+    assertPlainFile(inRepo(file));
+  }
+}
+
+// Only the synthetic fixture is ever read. The paths are compared as text
+// first, so a foreign NEXUS_TEST_ROOT is refused without being looked at.
+function readFixture(supplied, repoRoot) {
+  const root = join(resolve(repoRoot), ...FIXTURE_ROOT);
+  if (!supplied || !isAbsolute(supplied) || resolve(supplied).toLowerCase() !== root.toLowerCase()) {
+    throw new Error(`NEXUS_TEST_ROOT must be the synthetic fixture: ${root}`);
+  }
+  const file = join(root, "frontend", ".env");
+  assertPlainFile(file);
+  if (!statOrNull(file)) throw new Error(`NEXUS_TEST_ROOT has no frontend/.env: ${root}`);
+  const text = readFileSync(file, "utf8");
+  if (!/^#.*SYNTHETIC FIXTURE/m.test(text)) {
+    throw new Error("NEXUS_TEST_ROOT frontend/.env is not marked SYNTHETIC FIXTURE");
+  }
+  const parsed = parseFirebaseEnv(text);
+  const values = Object.fromEntries(
+    PUBLIC_FIREBASE_VALUES.filter((name) => parsed[name]).map((name) => [name, parsed[name]])
+  );
+  if (REQUIRED_FIREBASE_VALUES.some(({ env }) => !values[env])) {
+    throw new Error("NEXUS_TEST_ROOT frontend/.env lacks the public Firebase web configuration");
+  }
+  return { root, values };
+}
+
+export function checkBuildGuards(
+  env,
+  freeBytes,
+  outDir,
+  { repoRoot = REPO_ROOT, targetRoot = STAGE7_TARGET, outputRoot = STAGE_OUTPUT_ROOT } = {}
+) {
   const shared = [SHARED_TARGET, STAGE7_TARGET].map(pathKey);
   if (env.CARGO_TARGET_DIR && !shared.includes(pathKey(env.CARGO_TARGET_DIR))) {
     throw new Error(`Refusing inherited CARGO_TARGET_DIR: ${env.CARGO_TARGET_DIR}`);
@@ -108,9 +204,7 @@ export function checkBuildGuards(env, freeBytes, outDir, { repoRoot = REPO_ROOT 
   if (!(freeBytes >= MIN_FREE)) throw new Error("Less than 8 GiB is free on C:");
 
   const out = resolve(outDir);
-  if (pathKey(out) === pathKey(STAGE_OUTPUT_ROOT)) {
-    assertNoLinkedAncestors(join(out, SETUP));
-  } else {
+  if (pathKey(out) !== pathKey(outputRoot)) {
     assertStageOutput(out);
     for (let parent = dirname(out); pathKey(parent) !== pathKey(STAGE_OUTPUT_ROOT); parent = dirname(parent)) {
       if (["inventory.json", "sidecar", "build-record.json"].some((name) => existsSync(join(parent, name)))) {
@@ -118,36 +212,16 @@ export function checkBuildGuards(env, freeBytes, outDir, { repoRoot = REPO_ROOT 
       }
     }
   }
+  assertBuildDestinations(repoRoot, targetRoot, outputRoot);
   for (const name of ARTIFACTS) {
-    if (existsSync(join(out, name))) throw new Error(`Output already holds ${name}; refusing to overwrite`);
+    if (statOrNull(join(out, name))) throw new Error(`Output already holds ${name}; refusing to overwrite`);
   }
-  assertNoLinkedAncestors(join(STAGE7_TARGET, "release"));
 
   const localTarget = join(repoRoot, "desktop", "src-tauri", "target");
-  if (existsSync(localTarget)) throw new Error(`A local target directory exists: ${localTarget}`);
+  if (statOrNull(localTarget)) throw new Error(`A local target directory exists: ${localTarget}`);
 
   // build-tauri.mjs falls back to another checkout when this is unset.
-  const root = env.NEXUS_TEST_ROOT;
-  if (!root || !isAbsolute(root)) throw new Error("NEXUS_TEST_ROOT must be set to an absolute directory");
-  const values = readPublicFirebase(root).values;
-  const missing = REQUIRED_FIREBASE_VALUES.filter(({ env: name }) => !values[name]);
-  if (missing.length > 0) {
-    throw new Error("NEXUS_TEST_ROOT has no frontend/.env with the public Firebase web configuration");
-  }
-}
-
-function readPublicFirebase(root) {
-  let text = "";
-  try {
-    text = readFileSync(join(root, "frontend", ".env"), "utf8");
-  } catch (error) {
-    if (error.code !== "ENOENT") throw error;
-  }
-  const parsed = parseFirebaseEnv(text);
-  const values = Object.fromEntries(
-    PUBLIC_FIREBASE_VALUES.filter((name) => parsed[name]).map((name) => [name, parsed[name]])
-  );
-  return { values, synthetic: /SYNTHETIC FIXTURE/.test(text) };
+  return readFixture(env.NEXUS_TEST_ROOT, repoRoot);
 }
 
 export function installManifest(sidecarFiles) {
@@ -336,9 +410,7 @@ function parseArguments(args) {
 
 async function build(args) {
   const { version, out } = parseArguments(args);
-  checkBuildGuards(process.env, freeBytes(), out);
-  const root = process.env.NEXUS_TEST_ROOT;
-  const firebase = readPublicFirebase(root);
+  const { root, values } = checkBuildGuards(process.env, freeBytes(), out);
   const cliDir = join(here, "node_modules", "@tauri-apps", "cli");
   const cli = JSON.parse(readFileSync(join(cliDir, "package.json"), "utf8"));
   if (cli.version !== CLI_VERSION) throw new Error(`Run npm ci in rust/stage7: the CLI must be ${CLI_VERSION}`);
@@ -457,7 +529,7 @@ async function build(args) {
 
   step("Secret scan");
   const scanned = [work, join(REPO_ROOT, "frontend", "dist"), extracted, scriptDir, bundleDir];
-  const allowed = Object.values(firebase.values);
+  const allowed = Object.values(values);
   const findings = scanned.flatMap((dir) =>
     scanSecrets(dir, canaries, { allowed }).map((finding) => ({ dir, ...finding }))
   );
@@ -469,10 +541,8 @@ async function build(args) {
   const artifact = fileRecord(join(out, SETUP));
   const total = (files) => files.reduce((sum, file) => sum + file.size, 0);
   const record = {
-    label: firebase.synthetic
-      ? "LOCAL TEST BUILD: synthetic Firebase configuration, sign-in does not work"
-      : "Unsigned private build",
-    signIn: firebase.synthetic ? "synthetic" : "configured",
+    label: "LOCAL TEST BUILD: synthetic Firebase configuration, sign-in does not work",
+    signIn: "synthetic",
     commit,
     dirty,
     version,

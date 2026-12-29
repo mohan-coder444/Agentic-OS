@@ -1,8 +1,18 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import fs, {
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, test } from "node:test";
 import { assertFrontendEnvFiles, buildFrontend } from "../../desktop/build-tauri.mjs";
@@ -103,13 +113,52 @@ test("desktop_binary_is_declared_as_main", () => {
   assert.match(main, /^path = "src\/main\.rs"$/m);
 });
 
+const FIXTURE = ".superpowers/sdd/2026-12-28-stage-7-installer/fixture-root";
+const MARKED_ENV = `# SYNTHETIC FIXTURE\n${PUBLIC_ENV}`;
+const enough = 8 * 1024 ** 3;
+
+// A temp checkout, target and output root for the guard. Nothing real is read.
+function guardWorld() {
+  const base = tempDir();
+  const repoRoot = join(base, "repo");
+  const targetRoot = join(base, "target");
+  const outputRoot = join(base, "out");
+  const root = join(repoRoot, FIXTURE);
+  put(root, "frontend/.env", MARKED_ENV);
+  const check = (changes = {}, free = enough, dir = outputRoot) =>
+    checkBuildGuards({ NEXUS_TEST_ROOT: root, ...changes }, free, dir, { repoRoot, targetRoot, outputRoot });
+  return { base, repoRoot, targetRoot, outputRoot, root, check };
+}
+
+// Every path the action hands to the file system.
+function touchedPaths(t, action) {
+  const seen = [];
+  const spy = (owner, name) => {
+    const real = owner[name];
+    t.mock.method(owner, name, (path, ...rest) => {
+      seen.push(`${name} ${String(path).toLowerCase()}`);
+      return real(path, ...rest);
+    });
+  };
+  spy(fs.realpathSync, "native");
+  for (const name of ["existsSync", "lstatSync", "openSync", "readFileSync", "readdirSync", "statSync"]) spy(fs, name);
+  syncBuiltinESMExports();
+  try {
+    action();
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  return seen;
+}
+
+const junction = (path, target) => {
+  mkdirSync(dirname(path), { recursive: true });
+  symlinkSync(target, path, "junction");
+};
+
 test("guards_refuse_stage5_output_low_disk_and_local_target", () => {
-  const env = { NEXUS_TEST_ROOT: fixtureRoot() };
-  const enough = 8 * 1024 ** 3;
-  const out = join(STAGE_OUTPUT_ROOT, `guard-test-${randomBytes(6).toString("hex")}`);
-  const repoRoot = tempDir();
-  const check = (changes = {}, free = enough, dir = out) =>
-    checkBuildGuards({ ...env, ...changes }, free, dir, { repoRoot });
+  const { repoRoot, check } = guardWorld();
 
   check();
   check({ CARGO_TARGET_DIR: "C:\\nexus-target\\stage3" });
@@ -118,6 +167,7 @@ test("guards_refuse_stage5_output_low_disk_and_local_target", () => {
   for (const dir of ["C:\\nexus-target\\stage3\\release", "C:\\nexus-target\\stage3\\stage7", tempDir()]) {
     assert.throws(() => check({}, enough, dir), /outside/);
   }
+  assert.ok(!STAGE_OUTPUT_ROOT.startsWith(tmpdir()));
   for (const target of ["C:\\nexus-target\\stage3\\release", join(repoRoot, "target")]) {
     assert.throws(() => check({ CARGO_TARGET_DIR: target }), /CARGO_TARGET_DIR/);
   }
@@ -135,6 +185,121 @@ test("guards_refuse_stage5_output_low_disk_and_local_target", () => {
   assert.throws(() => check({ NEXUS_TEST_ROOT: tempDir() }), /NEXUS_TEST_ROOT/);
   mkdirSync(join(repoRoot, "desktop/src-tauri/target"), { recursive: true });
   assert.throws(() => check(), /desktop[\\/]src-tauri[\\/]target/);
+});
+
+test("guards_accept_only_the_synthetic_fixture_root", (t) => {
+  const { base, root, check } = guardWorld();
+  const touched = touchedPaths(t, () => assert.equal(check().root, root));
+  assert.ok(touched.includes(`readFileSync ${join(root, "frontend", ".env").toLowerCase()}`), "the spy sees reads");
+  assert.equal(check({ NEXUS_TEST_ROOT: `${root.toUpperCase()}\\` }).root, root);
+
+  // Same content and marker as the fixture, so only its path can refuse it.
+  for (const name of ["foreign-root", "fixture-root-copy"]) {
+    const foreign = join(base, name);
+    put(foreign, "frontend/.env", MARKED_ENV);
+    const seen = touchedPaths(t, () =>
+      assert.throws(() => check({ NEXUS_TEST_ROOT: foreign }), /NEXUS_TEST_ROOT must be the synthetic fixture/)
+    );
+    assert.deepEqual(seen.filter((path) => path.includes(basename(foreign).toLowerCase())), []);
+  }
+});
+
+test("guards_refuse_a_linked_or_unmarked_fixture", (t) => {
+  const refuses = (arrange, expected) => {
+    const world = guardWorld();
+    const sentinel = join(world.base, "sentinel");
+    put(sentinel, "frontend/.env", MARKED_ENV);
+    put(sentinel, ".env", MARKED_ENV);
+    arrange(world, sentinel);
+    const seen = touchedPaths(t, () => assert.throws(() => world.check(), expected));
+    assert.deepEqual(seen.filter((path) => path.startsWith("readFileSync") && path.endsWith(".env")), []);
+  };
+  refuses(({ root }, sentinel) => {
+    rmSync(root, { recursive: true });
+    junction(root, sentinel);
+  }, /link/);
+  refuses(({ root }, sentinel) => {
+    rmSync(join(root, "frontend"), { recursive: true });
+    junction(join(root, "frontend"), join(sentinel, "frontend"));
+  }, /link/);
+  refuses(({ root }, sentinel) => {
+    rmSync(join(root, "frontend", ".env"));
+    junction(join(root, "frontend", ".env"), sentinel);
+  }, /link/);
+  refuses(({ root }, sentinel) => {
+    rmSync(join(root, "frontend", ".env"));
+    linkSync(join(sentinel, ".env"), join(root, "frontend", ".env"));
+  }, /hard link/);
+
+  const { root, check } = guardWorld();
+  put(root, "frontend/.env", PUBLIC_ENV);
+  assert.throws(() => check(), /NEXUS_TEST_ROOT .*SYNTHETIC FIXTURE/);
+  rmSync(join(root, "frontend", ".env"));
+  assert.throws(() => check(), /NEXUS_TEST_ROOT/);
+});
+
+test("guards_refuse_redirected_build_destinations", (t) => {
+  const release = "x86_64-pc-windows-msvc/release";
+  const places = [
+    ["targetRoot", ""],
+    ["targetRoot", "release"],
+    ["targetRoot", "release/build/deep/er"],
+    ["targetRoot", release],
+    ["targetRoot", `${release}/deps`],
+    ["targetRoot", `${release}/nexus-ai-desktop.exe`],
+    ["targetRoot", `${release}/bundle/nsis`],
+    ["targetRoot", `${release}/nsis/x64`],
+    ["targetRoot", ".tauri/NSIS"],
+    ["repoRoot", "frontend/dist"],
+    ["repoRoot", "frontend/dist/assets"],
+    ["repoRoot", "frontend/node_modules"],
+    ["repoRoot", "frontend/node_modules/.vite"],
+    ["repoRoot", "frontend/node_modules/.vite-temp"],
+    ["repoRoot", "frontend/.env.desktop"],
+    ["repoRoot", "desktop/src-tauri/Cargo.toml"],
+    ["repoRoot", "desktop/src-tauri/gen/schemas"],
+    ["repoRoot", "desktop/src-tauri/target"],
+    ["repoRoot", "rust/stage7"],
+    ["outputRoot", ""],
+    ["outputRoot", "Nexus-AI-Setup.exe"],
+  ];
+  for (const [base, path] of places) {
+    const world = guardWorld();
+    const sentinel = join(world.base, "sentinel");
+    put(sentinel, "nexus-ai-desktop.exe", "live");
+    const link = resolve(world[base], path);
+    junction(link, sentinel);
+    const seen = touchedPaths(t, () =>
+      assert.throws(() => world.check(), /link|already holds|local target/, `${base}/${path}`)
+    );
+    const below = `${link}${sep}`.toLowerCase();
+    assert.deepEqual(seen.filter((entry) => entry.includes(below)), [], `${base}/${path} was followed`);
+  }
+
+  // A dangling link must not pass as an absent file.
+  const world = guardWorld();
+  junction(join(world.outputRoot, "SHA256SUMS"), join(world.base, "gone"));
+  assert.throws(() => world.check(), /already holds SHA256SUMS/);
+});
+
+test("guards_refuse_hard_links_that_leave_a_destination", () => {
+  const exe = "x86_64-pc-windows-msvc/release/nexus-ai-desktop.exe";
+  for (const [base, path] of [
+    ["targetRoot", exe],
+    ["repoRoot", "frontend/dist/index.html"],
+    ["repoRoot", "desktop/src-tauri/Cargo.toml"],
+  ]) {
+    const world = guardWorld();
+    const live = put(world.base, "sentinel/live.bin", "live");
+    mkdirSync(dirname(join(world[base], path)), { recursive: true });
+    linkSync(live, join(world[base], path));
+    assert.throws(() => world.check(), /hard link/, path);
+  }
+  // cargo hard-links its own outputs inside the target.
+  const { targetRoot, check } = guardWorld();
+  const built = put(targetRoot, "release/deps/tool.exe", "tool");
+  linkSync(built, join(targetRoot, "release/tool.exe"));
+  check();
 });
 
 test("child_envs_are_allowlisted_and_isolate_the_target", () => {

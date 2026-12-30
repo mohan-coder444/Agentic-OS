@@ -5,7 +5,11 @@ app, its services and the Node agent. It holds no settings, keys or data: you
 keep those in a project folder of your own.
 
 Release and daily installation wait for the clean-machine checks in
-`testkit/CHECKLIST.md`. The `build-record.json` delivered with an installer says
+`testkit/CHECKLIST.md`, which have not been run. The owner approved a personal
+install ahead of them on 2026-12-30 (see [RESULTS.md](RESULTS.md)). Upgrade,
+repair, interrupted setup and uninstall have not been tried on any machine.
+
+The `build-record.json` delivered with an installer says
 which kind it is. Sign-in does not work in a local test build. A personal build
 carries the owner's public Firebase web configuration; it is unsigned and not for
 distribution.
@@ -154,7 +158,9 @@ names the file.
 ## Going back to Stage 5
 
 Before installing, keep a copy of the Stage 5 program together with its
-`sidecar` folder. To return to it:
+`sidecar` folder. For the 2026-12-30 install on the owner's PC, that copy is in
+`%LOCALAPPDATA%\nexus-rollback-before-stage7\app`. These steps have not been
+run as a rollback exercise. To return to Stage 5:
 
 1. Close Nexus AI Desktop.
 2. Check that no `nexus-ai-desktop` or agent `node` process remains and that

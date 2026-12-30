@@ -179,7 +179,7 @@ The policy was also checked offline in headless Chrome, with the frontend built 
 
 `frontend/scripts/link-guard.test.mjs` (`npm run test:links`) runs the real `bridge.js` in headless Chrome and Edge against a second loopback listener. Without any guard, the cookie arrived from a link click and from a form button in a preview.
 
-Not checked: none of these fixes has been checked in WebView2 or the installed app, against the real gateway or with real Google sign-in. The manual test of the installed app did not exercise them. Sign-in itself happens in the system browser on a separate page whose policy did not change.
+Not checked: none of these fixes has been checked in WebView2 or the installed app, against the real gateway or with real Google sign-in. The manual test of the installed app did not check them. Sign-in itself happens in the system browser on a separate page whose policy did not change.
 
 Still open:
 

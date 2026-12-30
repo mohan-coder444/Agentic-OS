@@ -22,12 +22,12 @@ Of the installer behaviour above, only a fresh silent install has been observed.
 
 The owner approved installing on this PC before the clean-machine check.
 
-- Before the install, the Stage 5 program, its `sidecar` folder, three app data folders and six `.env` files were copied to `%LOCALAPPDATA%\nexus-rollback-before-stage7`: 27,763 files, hash-verified with 0 mismatches. The copy holds secrets, so never commit or share it. Deleting it needs the owner's approval.
+- Before the install, the Stage 5 program, its `sidecar` folder, three app data folders and six configuration files were copied to `%LOCALAPPDATA%\nexus-rollback-before-stage7`: 27,763 files, hash-verified with 0 mismatches. The copy holds secrets, so never commit or share it. Deleting it needs the owner's approval.
 - Setup ran with `/S`, exited 0 and took 44 s.
 - All 17,973 payload files matched, with no extra files. Registration, both shortcuts and the presence of the uninstaller matched. Setup left no temporary folders or transaction record.
 - The app data folders matched their earlier snapshot right after Setup, before the first launch. The linked configuration files were not verified, so their contents were not compared.
 - The first launch reported that port 8005 was in use. An old Docker test project held it. With the owner's approval, its 8 containers were stopped, not removed.
-- After the Stage 5 app was closed and the installed app relaunched, the owner confirmed that the requested manual test worked: start services, sign in if asked, chat. The installed program was serving 4321, 8001, 8002 and 8004 to 8007, and its installed Node sidecar was serving 8003 on both loopback addresses.
+- After the Stage 5 app was closed and the installed app relaunched, the owner confirmed that the requested manual test worked: start services, sign in if asked, chat. The installed program was listening on 4321, 8001, 8002 and 8004 to 8007, and its installed Node sidecar was listening on 8003 on both loopback addresses.
 
 The manual test does not show that a fresh Google sign-in happened, or that any particular service or exchange was tested on its own.
 
@@ -45,7 +45,18 @@ At `fa9c0d9`:
 | Frontend `test:links` | 7/7 in headless Chrome and in Edge |
 | Personal package | Archive and checksum verification passed |
 
-Last run at `c36ef09`. The agent and the `rust/stage5` and `rust/stage7` scripts have not changed since:
+Pre-merge verification on 2026-12-30, for the same application code:
+
+| Check | Result |
+|---|---|
+| `cargo test --locked`, run on docs commit `df3f88e` | 896 passed, 0 failed, 3 ignored, 3 filtered; fmt and clippy clean |
+| Agent `node --test` | 109/109 |
+| Frontend `test:gate` | 20/20 |
+| Link guard in headless Chrome | 7/7 |
+| `rust/stage5` and `rust/stage7` Node tests, with `smoke-tauri-agent.test.mjs` | Passed |
+| Package reverification | 17,980 archive entries, three checksums and both manifests |
+
+Historical results from `c36ef09`:
 
 | Check | Result |
 |---|---|
